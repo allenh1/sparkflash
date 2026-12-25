@@ -2249,17 +2249,21 @@ extern "C" __global__ void __cluster_dims__(1, 1, RELATIVE_WINDOW_RUNS)
 
 #include "shared_attn_mma_sm121.cuh"
 
-// The relative state's width the bias MMA takes (one k-step; d_rel past it is refused), and a
-// row's f32 stride in a warp's bias tile (47 distances used; 52 keeps its reads to two-way bank
-// conflicts).
+// The relative state's width the bias MMA takes (one k-step; d_rel past it is refused), a row's
+// f32 stride in a warp's bias tile (the tile's SHARED_ATTN_KEYS keys; 36 keeps its reads to
+// two-way bank conflicts) and the query heads a kv head the walk is built for.
 #define RELATIVE_MMA_D_REL 16
-#define RELATIVE_MMA_REL_STRIDE 52
+#define RELATIVE_MMA_REL_STRIDE 36
+#define RELATIVE_MMA_GROUPS 6
 // The policy's shared bytes past the body's tiles: the key gains, the value scales, then a bias
-// tile a warp.
+// tile a warp, which holds half the warp's rows at a time (a thread's row g, then its row g + 8).
+// With them a block of RELATIVE_MMA_GROUPS heads on one plane stays under half an SM's shared
+// memory, and the launch bounds below under half its registers: two blocks an SM, where one
+// left the SM idle while its tile landed.
 #define RELATIVE_MMA_GAINS 0u
 #define RELATIVE_MMA_SCALES (4u * SHARED_ATTN_KEYS)
 #define RELATIVE_MMA_REL (8u * SHARED_ATTN_KEYS)
-#define RELATIVE_MMA_REL_BYTES (4u * SHARED_ATTN_Q * RELATIVE_MMA_REL_STRIDE)
+#define RELATIVE_MMA_REL_BYTES (4u * (SHARED_ATTN_Q / 2) * RELATIVE_MMA_REL_STRIDE)
 
 // grid (heads, rows), 32 threads: the query side of the tensor-core walk, relative_attn_query's
 // own result for every (row, head).
@@ -2333,11 +2337,28 @@ struct RelativeAttnPolicy {
     int rel_extent;
     int scale_stride;
     long long scale_first;
-    // This thread's rows' relative state as the bias MMA's A fragment (head and remainder), and
-    // whether the current tile holds a key within rel_extent of any of the block's rows.
+    // This thread's rows' relative state as the bias MMA's A fragment (head and remainder),
+    // whether the current tile holds a key within rel_extent of any of the block's rows, and the
+    // tile's bias products of the thread's row g + 8 until its row g's are read.
     uint32_t rel_hi[4];
     uint32_t rel_lo[4];
     bool band;
+    float held[(SHARED_ATTN_Q + SHARED_ATTN_KEYS) / 8][2];
+
+    // Column d' of row `row` is the bias of the tile's key row + SHARED_ATTN_KEYS - 1 - d': the
+    // tile keeps a row's own keys, at the key (a column no key of the row takes is dropped).
+    __device__ __forceinline__ void bias_store(uint32_t at, int row, int g, int nt, int t4, float c0,
+                                               float c1) const {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int key = row + SHARED_ATTN_KEYS - 1 - (8 * nt + 2 * t4 + e);
+            if (key >= 0 && key < SHARED_ATTN_KEYS) {
+                asm volatile("st.shared.f32 [%0], %1;" ::"r"(
+                                 at + 4u * (uint32_t)(g * RELATIVE_MMA_REL_STRIDE + key)),
+                             "f"(e == 0 ? c0 : c1));
+            }
+        }
+    }
 
     __device__ __forceinline__ void per_key(uint32_t dst, const float* __restrict__ table,
                                             int kv_head, int base, int last) const {
@@ -2410,13 +2431,23 @@ struct RelativeAttnPolicy {
             float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             ob_mma(c, rel_hi, b0, b1);
             ob_mma(c, rel_lo, b0, b1);
-            const uint32_t column = (uint32_t)(8 * nt + 2 * t4);
-            asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(
-                             at + 4u * ((uint32_t)g * RELATIVE_MMA_REL_STRIDE + column)),
-                         "f"(c[0]), "f"(c[1]));
-            asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(
-                             at + 4u * ((uint32_t)(g + 8) * RELATIVE_MMA_REL_STRIDE + column)),
-                         "f"(c[2]), "f"(c[3]));
+            bias_store(at, g, g, nt, t4, c[0], c[1]);
+            held[nt][0] = c[2];
+            held[nt][1] = c[3];
+        }
+        __syncwarp();
+    }
+    // Row g's biases are in the warp's tile when the tile's scores land; row g + 8's take their
+    // place once row g's are read.
+    __device__ __forceinline__ void rows(uint32_t extra, int warp, int half, int g, int t4) const {
+        if (!band || half == 0) {
+            return;
+        }
+        const uint32_t at = extra + RELATIVE_MMA_REL + (uint32_t)warp * RELATIVE_MMA_REL_BYTES;
+        __syncwarp();
+#pragma unroll
+        for (int nt = 0; nt < (SHARED_ATTN_Q + SHARED_ATTN_KEYS) / 8; ++nt) {
+            bias_store(at, g + 8, g, nt, t4, held[nt][0], held[nt][1]);
         }
         __syncwarp();
     }
@@ -2425,10 +2456,8 @@ struct RelativeAttnPolicy {
         const int key = 8 * n + 2 * t4 + (e & 1);
         float logit = scaled * relative_mma_lds(extra + RELATIVE_MMA_GAINS + 4u * key);
         if (band) {
-            const int row = g + 8 * (e >> 1);
             logit += relative_mma_lds(extra + RELATIVE_MMA_REL + (uint32_t)warp * RELATIVE_MMA_REL_BYTES +
-                                     4u * (uint32_t)(row * RELATIVE_MMA_REL_STRIDE + row - key +
-                                                     SHARED_ATTN_KEYS - 1));
+                                     4u * (uint32_t)(g * RELATIVE_MMA_REL_STRIDE + key));
         }
         return logit;
     }
@@ -2470,7 +2499,7 @@ __device__ __forceinline__ void relative_attn_mma_walk(
     int d_rel,
     long long scale_first,
     int scale_stride) {
-    if (kv_heads <= 0 || heads % kv_heads != 0 || heads / kv_heads > RELATIVE_MAX_GROUPS ||
+    if (kv_heads <= 0 || heads % kv_heads != 0 || heads / kv_heads > RELATIVE_MMA_GROUPS ||
         (int)blockDim.x != heads / kv_heads * 32 || d_rel < 0 || d_rel > RELATIVE_MMA_D_REL) {
         return;
     }
@@ -2484,10 +2513,10 @@ __device__ __forceinline__ void relative_attn_mma_walk(
 
 // Grid (ceil(rows / SHARED_ATTN_Q), kv_heads), groups x 32 threads, relative_attn_mma_shared()
 // bytes of dynamic shared memory. head_dim is RELATIVE_MAX_HEAD_DIM; the host refuses the walk
-// for any other width, a group past RELATIVE_MAX_GROUPS or d_rel past RELATIVE_MMA_D_REL.
+// for any other width, a group past RELATIVE_MMA_GROUPS or d_rel past RELATIVE_MMA_D_REL.
 // relative_attn_mma carries q and P on two planes, relative_attn_mma_bf16 on one (its q tile is
 // half as wide in shared memory).
-extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relative_attn_mma(
+extern "C" __global__ void __launch_bounds__(RELATIVE_MMA_GROUPS * 32, 1) relative_attn_mma(
     const float* __restrict__ q_ready,
     const __nv_bfloat16* __restrict__ keys,
     const __nv_bfloat16* __restrict__ values,
@@ -2512,7 +2541,7 @@ extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relati
     relative_attn_mma_walk<2>(q_ready, keys, values, rel_ready, rel_bank, sink, key_gains, value_scales, gate, out, heads, kv_heads, rows, first_position, window, cache_rows, rel_extent, d_rel, scale_first, scale_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relative_attn_mma_bf16(
+extern "C" __global__ void __launch_bounds__(RELATIVE_MMA_GROUPS * 32, 2) relative_attn_mma_bf16(
     const float* __restrict__ q_ready,
     const __nv_bfloat16* __restrict__ keys,
     const __nv_bfloat16* __restrict__ values,

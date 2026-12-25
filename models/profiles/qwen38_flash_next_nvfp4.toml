@@ -1,0 +1,26 @@
+# Qwen3.8-Flash-Next-NVFP4 runtime profile.
+#
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies: a value it never applied was dropped rather than switched on unmeasured (D228).
+# The environment variables in sparkflash_model::profile::ENV_OVERRIDES still override a field.
+
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+family = "qwen4-exp"
+weights = "qwen3.8-flash-next-nvfp4"
+
+[runtime]
+context_tokens = 262144
+
+[prefill]
+# The base serves Qwen3.8's prompt in 8192-row chunks (the owner's 8192, D152, m5qs34: about 2.0k tok/s on a
+# 22,131-token prompt at TP=4). Only the chunk departs from DeepSeek's prefill defaults, which
+# is what m5qs34 ran on.
+chunk = 8192
+measured = "docs/engine/09-qwen-inkling-dense-on-the-base.md"
+
+[speculation]
+# The profile names the release's DFlash 2 block drafter (doc 11 D2, D210): the cached canonical
+# snapshot is selected by kind, and a missing drafter is refused by name. SPARKFLASH_DRAFTER=mtp
+# selects the checkpoint's own MTP head instead, and SPARKFLASH_DRAFT=0 turns drafting off.
+enabled = true
+drafter = "dflash2"

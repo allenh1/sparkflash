@@ -22,6 +22,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use sparkflash_api::MockCodec;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineRequest, InferenceEngine, MockEngine,
 };
@@ -34,7 +35,7 @@ const MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 const FIXED_TIME: u64 = 1_700_000_000;
 
 fn app_with(engine: MockEngine) -> Router {
-    router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME))
+    router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME))
 }
 
 async fn send(app: Router, uri: &str, body: &Value) -> (StatusCode, Vec<u8>) {
@@ -82,6 +83,8 @@ fn sse_events(bytes: &[u8]) -> Vec<(String, Value)> {
 #[derive(Clone, Default)]
 struct RecordingCodec {
     requests: Arc<Mutex<Vec<Value>>>,
+    /// `add_special_tokens` of each `encode_text` call.
+    text_flags: Arc<Mutex<Vec<bool>>>,
 }
 
 impl PromptCodec for RecordingCodec {
@@ -93,7 +96,11 @@ impl PromptCodec for RecordingCodec {
         Ok(vec![11, 12, 13])
     }
 
-    fn encode_text(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
+    fn encode_text(&self, _text: &str, add_special_tokens: bool) -> Result<Vec<u32>, PromptError> {
+        self.text_flags
+            .lock()
+            .expect("codec log")
+            .push(add_special_tokens);
         Ok(vec![11])
     }
 
@@ -109,11 +116,7 @@ impl PromptCodec for RecordingCodec {
 fn codec_app(engine: MockEngine) -> (Router, Arc<Mutex<Vec<Value>>>) {
     let codec = RecordingCodec::default();
     let requests = Arc::clone(&codec.requests);
-    let app = router(
-        AppState::new(Arc::new(engine))
-            .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(Arc::new(codec)),
-    );
+    let app = router(AppState::new(Arc::new(engine), Arc::new(codec)).with_fixed_time(FIXED_TIME));
     (app, requests)
 }
 
@@ -832,11 +835,8 @@ fn recorded_app(engine: MockEngine) -> Recorded {
     let (recorder, engine_requests) = Recorder::new(engine);
     let codec = RecordingCodec::default();
     let prompts = Arc::clone(&codec.requests);
-    let app = router(
-        AppState::new(Arc::new(recorder))
-            .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(Arc::new(codec)),
-    );
+    let app =
+        router(AppState::new(Arc::new(recorder), Arc::new(codec)).with_fixed_time(FIXED_TIME));
     Recorded {
         app,
         engine_requests,
@@ -1120,5 +1120,47 @@ async fn anthropic_parses_dsml_tool_calls_buffered_and_streamed() {
             .iter()
             .any(|(_, data)| { data["delta"]["type"] == "input_json_delta" }),
         "{events:?}"
+    );
+}
+
+/// The `add_special_tokens` flags `/v1/completions` hands the codec for `extra` (doc 11 P2).
+async fn completion_text_flags(extra: Value) -> Vec<bool> {
+    let codec = RecordingCodec::default();
+    let flags = Arc::clone(&codec.text_flags);
+    let app = router(
+        AppState::new(
+            Arc::new(
+                MockEngine::new(MODEL)
+                    .with_capabilities(Capabilities::ALL)
+                    .content(&["ok"]),
+            ),
+            Arc::new(codec),
+        )
+        .with_fixed_time(FIXED_TIME),
+    );
+    let mut body = json!({"model": MODEL, "prompt": "Hello", "max_tokens": 2});
+    for (key, value) in extra.as_object().expect("an object") {
+        body[key] = value.clone();
+    }
+    let (status, bytes) = send(app, "/v1/completions", &body).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    flags.lock().expect("codec log").clone()
+}
+
+#[tokio::test]
+async fn completions_default_add_special_tokens_true_reaches_the_codec() {
+    assert_eq!(completion_text_flags(json!({})).await, vec![true]);
+}
+
+#[tokio::test]
+async fn completions_add_special_tokens_false_is_honoured() {
+    assert_eq!(
+        completion_text_flags(json!({"add_special_tokens": false})).await,
+        vec![false]
     );
 }

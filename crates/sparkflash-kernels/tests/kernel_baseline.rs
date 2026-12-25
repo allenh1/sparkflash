@@ -119,8 +119,8 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
         "the list must name every baseline kernel - the forty-eight entries: the six Milestone 4 \
          kernels, the M7 SwiGLU quantiser epilogue and its weighted routed variant, the task-37 \
          device router, the task-8 routed gate/up GEMM, the serving tail's RMSNorm, the certified \
-         head's device reduce, the CSA2 sequence attention entry, D49's ring-capacity CSA2 entry, \
-         the D37 BF16-activation projection pair, the WS-D columns-only M=1 dense projection, the \
+         head's device reduce, the CSA2 sequence attention entry, the ring-capacity CSA2 entry, \
+         the BF16-activation projection pair, the WS-D columns-only M=1 dense projection, the \
          WS-D decode GEMV, the ref_seam host-weight decode GEMV, the layer-seam mHC cubin, \
          the layer port's kv-path triple in one cubin, and the three S1 device-layer sources \
          (Engram gate/write, the two-direction stream conversion cubin, the routed-MoE \

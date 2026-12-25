@@ -3,7 +3,7 @@
   "why": "Declared before the run that is judged (docs/build/s1-result.md). Kept as the debugger's class table after D55 demoted the boundary diff from gate to debugger: the verdict is the FIRST boundary in execution order that leaves its class, not the count of differing rows, because a composed diff propagates and the count measures the propagation, not the faults.",
   "classes": {
     "bit_exact": "The device op is the host op's arithmetic in the host's order. Zero differing values is the bar; any differing value is a bug, not noise.",
-    "ulp1_f32": "A reduction whose association differs from the host's (D51). Bar: every differing value is within 1 f32 ULP of the host value, and no value changes sign.",
+    "ulp1_f32": "A reduction whose association differs from the host's (D51: performance kernels may reassociate within tolerance). Bar: every differing value is within 1 f32 ULP of the host value, and no value changes sign.",
     "bf16_round": "A boundary the host itself rounds to BF16 (the all-reduced attention delta and the routed-MoE delta). Bar: every differing value is within 1 BF16 code of the host value.",
     "composed": "Not an independent op: the value inherits whatever the boundaries before it did. Judged only through first_differing(), never on its own."
   },

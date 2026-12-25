@@ -19,6 +19,7 @@
 //! token. This trait keeps the concrete tokenizer and the V4.1 rendering rules in the pack while
 //! letting the HTTP surface stay model-agnostic.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -121,6 +122,27 @@ pub fn message_role(message: &Value) -> Option<&str> {
         .map(template_role)
 }
 
+/// What a checkpoint's prompt reads from a request (doc 11, P3b): checked against the layout at
+/// load, and used to refuse an option the prompt would ignore (P5b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptControls {
+    /// Every variable the prompt reads, keyword switches included.
+    pub variables: BTreeSet<String>,
+    /// The variable that switches thinking off when false.
+    pub thinking_switch: Option<String>,
+    /// The reasoning efforts the prompt accepts, from the layout.
+    pub efforts: Option<crate::layout::LayoutEffort>,
+    /// A turn's thinking can be closed without a switch (the generation prompt ends on the
+    /// reasoning block's opener).
+    pub can_close: bool,
+}
+
+/// The spelling that opens a reasoning block, in the formats that have one: the one place a
+/// crate spells it (doc 11 S6).
+pub const THINK_OPEN: &str = "<think>";
+/// The spelling that closes a reasoning block, in the formats that have one.
+pub const THINK_CLOSE: &str = "</think>";
+
 /// What the HTTP surface needs from a model's prompt handling.
 pub trait PromptCodec: Send + Sync {
     /// Render a chat-completion request body and tokenize it.
@@ -132,6 +154,16 @@ pub trait PromptCodec: Send + Sync {
     /// A PromptError when the request does not match the model's template or the tokenizer
     /// fails.
     fn encode_chat(&self, request: &Value) -> Result<Vec<u32>, PromptError>;
+
+    /// The text [PromptCodec::encode_chat] tokenizes for a request, where the codec builds one.
+    ///
+    /// The reply registry renders a probe conversation through it at load to learn which reply
+    /// format the model writes (doc 11 T1). None (the default) is a codec that builds its ids
+    /// without a text step of its own.
+    fn render_text(&self, request: &Value) -> Option<Result<String, PromptError>> {
+        let _ = request;
+        None
+    }
 
     /// Tokenize text with the caller's add_special_tokens choice.
     ///
@@ -161,7 +193,7 @@ pub trait PromptCodec: Send + Sync {
             Ok(tokens) if tokens.len() == 1 => tokens.first().copied(),
             _ => None,
         };
-        let (Some(start), Some(end)) = (single("<think>"), single("</think>")) else {
+        let (Some(start), Some(end)) = (single(THINK_OPEN), single(THINK_CLOSE)) else {
             return false;
         };
         let Some(last) = ids.last_mut().filter(|last| **last == start) else {
@@ -178,7 +210,7 @@ pub trait PromptCodec: Send + Sync {
     /// GLM's generation prompts). A template that writes more after the marker (Qwen's
     /// `<think>\n`) overrides this, or its reasoning reaches the client as answer text.
     fn opens_thinking(&self, ids: &[u32]) -> bool {
-        match self.encode_text("<think>", false) {
+        match self.encode_text(THINK_OPEN, false) {
             Ok(tokens) if tokens.len() == 1 => ids.last() == tokens.first(),
             _ => false,
         }
@@ -189,6 +221,12 @@ pub trait PromptCodec: Send + Sync {
     /// This lives on the prompt codec because both are model-owned front ends selected together
     /// at startup; a model without vision returns None.
     fn vision_codec(&self) -> Option<Arc<dyn crate::vision::VisionCodec>> {
+        None
+    }
+
+    /// What the prompt reads from a request. None keeps today's request handling (DeepSeek's
+    /// scale), as hand-written codecs and dialects do.
+    fn controls(&self) -> Option<&PromptControls> {
         None
     }
 }

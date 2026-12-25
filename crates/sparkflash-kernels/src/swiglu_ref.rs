@@ -411,7 +411,7 @@ mod tests {
         );
     }
 
-    /// Mutation guard for the D8 review's M4a: reinstating the checkpoint weight-grid floor rule in
+    /// Mutation guard for the quantiser review's M4a: reinstating the checkpoint weight-grid floor rule in
     /// [quantise_row] left the suite green, because the existing case quantised at an amax where the
     /// two rules agree. With gate = 1 and up = 2.7 the activation's amax is silu(1) * 2.7 = 1.974,
     /// inside the binade (1.75, 2) where they disagree: the activation ceil rule takes 2^-7 (code

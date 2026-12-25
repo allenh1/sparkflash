@@ -65,7 +65,7 @@ fn descriptor() -> ModelDescriptor {
         weights_id: "toy".to_owned(),
         context_tokens: 8,
         max_output_tokens: 1,
-        vocab_size: 2,
+        vocab_size: Some(2),
         capabilities: Capabilities::default(),
     }
 }
@@ -115,16 +115,18 @@ impl ModelSession for BlockingSession {
 
 fn request(id: &str) -> EngineRequest {
     EngineRequest {
+        tools_offered: false,
+        reply_prefix: None,
         request_id: id.to_owned(),
         model: MODEL.to_owned(),
         prompt_tokens: vec![1],
         logprobs: sparkflash_api::engine::LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens: 1,
         temperature: 0.0,
         top_p: 1.0,
         top_k: 0,
+        min_p: 0.0,
         repetition_penalty: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,

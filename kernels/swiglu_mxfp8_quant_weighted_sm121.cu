@@ -14,7 +14,7 @@
 
 // The WEIGHTED SwiGLU + MX-quantise epilogue: the routed experts' activation operand with the
 // routing weight multiplied in BEFORE the quantiser, which is the model's order. This removes the
-// host combine step the m17a chain carried (DECISIONS D32): the reference maps every value through
+// host combine step the m17a chain carried (the routing-weight host seam): the reference maps every value through
 // bf16(value * routing) and then the activation quantiser, and that rounding is part of the class.
 //
 // The body, the asymmetric clamp, the block scale rule and the trace scope are

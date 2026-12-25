@@ -23,7 +23,7 @@ misleading evidence.
 
 The chain under rehearsal:
 
-    synthetic capture --scripts/d41_floors.py--> D41 gate bars (sparkflash-d41-bars/1)
+    synthetic capture --scripts/d41_floors.py--> parity gate bars (sparkflash-d41-bars/1)
     synthetic dump + sidecar + oracle --scripts/compare_native_vs_vllm.py--> verdict
 
 Failure modes covered (each asserts a non-zero exit and no evidence file, or for a
@@ -34,7 +34,7 @@ flagged run an evidence file whose verdict is not PASS/UNBARED):
   * a missing reference_id (NOT_LIKE_FOR_LIKE, counted)
   * a --positions list the dump or oracle cannot satisfy (and duplicates)
   * a bars file with an unknown bar name
-  * the demo-scale synthetic bars file (not a D41 gate file)
+  * the demo-scale synthetic bars file (not a parity gate file)
   * a capture with a missing required class (d41_floors exits 2, writes nothing)
   * a floors run that emits requires_review (d41_floors exits 3; the consumer refuses its bars)
 
@@ -58,7 +58,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
 REPO = os.path.dirname(SCRIPTS)
-# The consumer and the D41 capture builders live next to their unit tests; this
+# The consumer and the parity capture builders live next to their unit tests; this
 # rehearsal deliberately drives the real scripts, so it imports only constants and
 # fixture builders, never the script internals under test.
 sys.path.insert(0, SCRIPTS)
@@ -357,7 +357,7 @@ class GateRehearsalTest(unittest.TestCase):
         self.assertIn("NOT_LIKE_FOR_LIKE", markdown)
         self.assertIn("UNKNOWN", markdown)
 
-    # -- bars: only a D41 gate file may gate ------------------------------
+    # -- bars: only a parity gate file may gate ------------------------------
 
     def test_an_unknown_bar_name_is_refused(self):
         with open(self.gate_bars, encoding="utf-8") as handle:
@@ -383,10 +383,10 @@ class GateRehearsalTest(unittest.TestCase):
         arguments, out_json = self.compare_arguments(dump, oracle, bars=path)
         result = run_script(COMPARE, arguments)
         self.assertEqual(result.returncode, 2)
-        self.assertIn("not a D41 gate bars file", result.stderr)
+        self.assertIn("not a parity gate bars file", result.stderr)
         self.assert_no_evidence(out_json)
 
-    # -- the D41 side: capture validation and requires_review -------------
+    # -- the parity side: capture validation and requires_review -------------
 
     def write_capture(self, document, name="capture.json"):
         path = self.path(name)

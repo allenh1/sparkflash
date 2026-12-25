@@ -268,7 +268,7 @@ pub mod grouped {
 }
 
 /// The token path's expert bodies (`token_expert_gate_up`/`token_expert_down` and their FP8 and BF16
-/// forms, which Qwen and the shared dense arm launch): one block a run of an expert's slots,
+/// forms): one block a run of an expert's slots,
 /// eight warps of two gate/up rows or four down rows each, and the activation staging they
 /// reserve.
 pub mod token {

@@ -31,23 +31,11 @@ use sparkflash_model::telemetry::{
 };
 
 use crate::loop_abort::{LoopAbort, LoopAbortConfig, LoopAbortDetector};
-use crate::multimodal::ImagePart;
 use crate::telemetry_types::{
     CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache,
     PromptTokensDetails, RequestTimingStats, RoceTransportStats, finite_or_zero,
 };
 use crate::vision::VisionImage;
-
-/// Canonical Hugging Face model id served by this cluster.
-///
-/// Kept as a compatibility constant for the V4.1 default. A selected model's descriptor is the
-/// source of truth on the HTTP path; see [`crate::state::AppState::descriptor`].
-pub const MODEL_ID: &str = sparkflash_model::DEFAULT_MODEL_ID;
-/// Maximum context window of the V4.1 model, in tokens.
-///
-/// A selected model's [`sparkflash_model::ModelDescriptor::context_tokens`] is the source of
-/// truth; this constant is the default used by weight-free tests and the legacy helpers below.
-pub const MODEL_CONTEXT_TOKENS: usize = sparkflash_model::V41_CONTEXT_TOKENS;
 
 /// Environment variable that overrides the sequence length the server actually serves.
 pub const MAX_SEQ_LEN_ENV: &str = "SPARK_MAX_SEQ_LEN";
@@ -59,15 +47,6 @@ pub const MAX_SEQ_LEN_ENV: &str = "SPARK_MAX_SEQ_LEN";
 /// or one wider than the model's), rather than second-guessing an operator who really
 /// wants a deliberately tiny window.
 pub const MIN_SEQ_LEN: usize = 1;
-
-/// Parses a SPARK_MAX_SEQ_LEN value against the V4.1 window.
-///
-/// This is the compatibility wrapper; a model-aware caller uses [`parse_max_seq_len_within`]
-/// with its descriptor's `context_tokens`.
-#[must_use]
-pub fn parse_max_seq_len(raw: &str) -> Option<usize> {
-    parse_max_seq_len_within(raw, MODEL_CONTEXT_TOKENS)
-}
 
 /// Parses a SPARK_MAX_SEQ_LEN value, returning None when it must be ignored.
 ///
@@ -85,12 +64,6 @@ pub fn parse_max_seq_len_within(raw: &str, max_context: usize) -> Option<usize> 
         .parse::<usize>()
         .ok()
         .filter(|value| (MIN_SEQ_LEN..=max_context).contains(value))
-}
-
-/// The maximum sequence length in use for the V4.1 default, per DECISIONS.md D5.
-#[must_use]
-pub fn max_seq_len() -> usize {
-    max_seq_len_for(MODEL_CONTEXT_TOKENS)
 }
 
 /// The maximum sequence length in use for a model with `max_context` tokens.
@@ -114,15 +87,6 @@ pub fn max_seq_len_for(max_context: usize) -> usize {
         }
     }
 }
-/// The recipe-contract upper bound on a requested `max_tokens`.
-///
-/// The recipe uses 393,216 as its protocol upper bound; the actual generation is
-/// still lowered to the context left after the prompt by the router. The CLI's
-/// `--max-tokens` default uses the same ceiling so the serve cap cannot silently
-/// truncate a request the API advertises as legal.
-///
-/// A selected model's descriptor may narrow this; the HTTP path asks the descriptor.
-pub const MODEL_MAX_OUTPUT_TOKENS: usize = sparkflash_model::V41_MAX_OUTPUT_TOKENS;
 /// Value reported in the OpenAI `owned_by` field.
 pub const MODEL_OWNED_BY: &str = "sparkflash";
 
@@ -296,16 +260,8 @@ pub struct EngineRequest {
     /// The logprobs this request asks for. The default asks for none: no log-softmax, no top-k and
     /// no extra event, so a request that did not ask for logprobs pays nothing for the feature.
     pub logprobs: LogprobsRequest,
-    /// Image content parts the router did not prepare, in request order.
-    ///
-    /// These are the parts of a request served without the vision path (the placeholder prompt
-    /// path, or an engine without [`Capabilities::vision`]): there is no canvas and no span for
-    /// them, and [`InferenceEngine::validate_request`] refuses any request that has one with
-    /// [`MissingCapability::vision`] before generation, rather than answer from the text alone or
-    /// charge a visual-token count from an assumed grid.
-    pub images: Vec<ImagePart>,
     /// The prepared images, in prompt order: each span's place in [`Self::prompt_tokens`] and its
-    /// canvas (DECISIONS.md D59). Filled only for an engine that declares [`Capabilities::vision`].
+    /// canvas (D59: the vision path). Filled only for an engine that declares [`Capabilities::vision`].
     pub vision: Vec<VisionImage>,
     /// Hard cap on generated tokens.
     pub max_tokens: usize,
@@ -317,6 +273,10 @@ pub struct EngineRequest {
     /// zero keep that many. vLLM refuses values below -1 (`sampling_params.py`: "top_k must be 0
     /// (disable), or at least 1").
     pub top_k: i32,
+    /// The least probability a candidate keeps, as a fraction of the most likely token's, over the
+    /// tempered distribution and before `top_k`/`top_p` (vLLM v1's order, D193): 0.0 disables it.
+    /// Above zero only on an engine that declares [`Capabilities::min_p`].
+    pub min_p: f32,
     /// Repetition penalty over the prompt and the generated tokens so far: 1.0 disables it, above 1
     /// discourages a repeated token, below 1 encourages it (`sampling_params.py` lines 248-253).
     pub repetition_penalty: f32,
@@ -350,6 +310,14 @@ pub struct EngineRequest {
     /// router has already checked that the request is greedy, asks for logprobs, carries no
     /// penalty, stop string or constraint, and that [`Self::max_tokens`] is its length.
     pub forced_tokens: Vec<u32>,
+    /// Whether the request offered tools. A reply layer lifts the model's calls only then; with
+    /// none offered (or `tool_choice: "none"`) a call's text stays content (D183).
+    pub tools_offered: bool,
+    /// The text a forced tool call opens with, already at the end of the prompt, for a reply
+    /// layer to read the call from (doc 11 T2): the layer's parser starts with it, so the
+    /// engine's continuation is read as that call. None where the router parses the reply (DSML)
+    /// or no call is forced.
+    pub reply_prefix: Option<String>,
 }
 
 /// One element of the normalized decode stream.
@@ -432,7 +400,8 @@ pub struct NodeStats {
 /// Cluster-wide telemetry snapshot returned by `GET /v1/cluster/stats`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClusterStatsSnapshot {
-    /// Model id.
+    /// The served model id. The router stamps it from the served card
+    /// ([`crate::state::AppState::cluster_stats`]); an engine need not know it.
     pub model: String,
     /// Active fabric description.
     pub fabric_mode: String,
@@ -448,8 +417,9 @@ pub struct ClusterStatsSnapshot {
     pub dspark: DSparkStepStats,
     /// Timing snapshot.
     pub timing: RequestTimingStats,
-    /// Maximum sequence length in use: SPARK_MAX_SEQ_LEN, defaulting to
-    /// [`MODEL_CONTEXT_TOKENS`] when it is unset or unusable (DECISIONS.md D5).
+    /// Maximum sequence length in use: SPARK_MAX_SEQ_LEN within the served model's window,
+    /// else that window (DECISIONS.md D5). The router stamps it from the served card
+    /// ([`crate::state::AppState::cluster_stats`]); an engine leaves it 0.
     pub max_seq_len: usize,
 }
 
@@ -504,7 +474,7 @@ impl Default for ClusterStatsSnapshot {
             transport: RoceTransportStats::default(),
             dspark: DSparkStepStats::default(),
             timing: RequestTimingStats::default(),
-            max_seq_len: max_seq_len(),
+            max_seq_len: 0,
         }
     }
 }
@@ -525,7 +495,7 @@ impl ClusterStatsSnapshot {
             rail1_speed_mbps: 200_000,
         };
         Self {
-            model: MODEL_ID.to_owned(),
+            model: String::new(),
             fabric_mode: "Switched200G_DualRail_RoCEnante".to_owned(),
             nodes: vec![
                 node(0, "spark-0", 9.42),
@@ -584,7 +554,7 @@ impl ClusterStatsSnapshot {
                 decode_tok_per_s: 134.2,
                 min_rank_uma_free_gib: 9.42,
             },
-            max_seq_len: max_seq_len(),
+            max_seq_len: 0,
         }
     }
 }
@@ -597,14 +567,14 @@ impl ClusterStatsSnapshot {
 /// Every field defaults to `false`: an engine that has not declared a channel is treated as not
 /// having it, so `GET /v1/models` can never advertise a capability by omission. `vision` is
 /// `true` only for an engine with the tower, aligner and image delimiters loaded (DECISIONS.md
-/// D59, amending D18).
+/// the vision path, D59, which extends the stored-checkpoint plan, D18).
 pub use sparkflash_model::Capabilities;
 
 /// A capability a request can require and an engine can lack.
 ///
 /// This is the vocabulary of the *missing* capability. [`Capabilities`] says what an engine has;
 /// a request that needs a channel the engine lacks is refused with [`MissingCapability`] before any
-/// generation. Vision is the only such channel today.
+/// generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     /// An engine that can turn image parts into visual tokens: the vision tower, the aligner and the
@@ -612,6 +582,8 @@ pub enum Capability {
     Vision,
     /// An engine whose generation loop feeds caller-supplied tokens instead of its own choice.
     ForcedDecoding,
+    /// An engine whose model writes tool calls the server can lift out of its reply.
+    Tools,
 }
 
 impl Capability {
@@ -621,6 +593,7 @@ impl Capability {
         match self {
             Self::Vision => "vision",
             Self::ForcedDecoding => "forced_decoding",
+            Self::Tools => "tools",
         }
     }
 }
@@ -635,8 +608,8 @@ impl std::fmt::Display for Capability {
 ///
 /// Returned by [`InferenceEngine::validate_request`] before any generation, so the HTTP layer can
 /// answer with a client error that names the missing channel instead of streaming an answer computed
-/// from the request's text tokens alone. The channels are [`Capability::Vision`] and
-/// [`Capability::ForcedDecoding`].
+/// from the request's text tokens alone. The channels are [`Capability::Vision`],
+/// [`Capability::ForcedDecoding`] and [`Capability::Tools`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this engine does not implement the {capability} capability: {detail}")]
 pub struct MissingCapability {
@@ -659,17 +632,15 @@ impl MissingCapability {
 
     /// The missing vision capability, with the reason the image path cannot be served.
     ///
-    /// The reason is the one [`Capabilities::vision`] stands for: the image path is 263
-    /// `vision.*`/`aligner.*` tensors plus the three image delimiters, and this engine has not
-    /// loaded them (DECISIONS.md D18, D59).
+    /// The reason is the one [`Capabilities::vision`] stands for: the served model has no vision
+    /// tower, because the checkpoint states none or the catalogue builds no kernel for it.
     #[must_use]
     pub fn vision() -> Self {
         Self {
             capability: Capability::Vision,
-            detail: "the 263 vision/aligner tensors and the three image delimiters are not loaded by \
-                     this engine (DECISIONS.md D18, D59), so an image part cannot be turned into \
-                     visual tokens; the request is refused rather than answered from its text tokens \
-                     alone",
+            detail: "the served model has no vision tower (its startup line names why), so an \
+                     image cannot be turned into visual tokens; the request is refused rather than \
+                     answered from its text tokens alone",
         }
     }
 
@@ -682,6 +653,20 @@ impl MissingCapability {
             detail: "this engine's generation loop feeds only its own choice, so forced_tokens \
                      cannot be honoured; the request is refused rather than answered with \
                      logprobs of tokens it did not ask about",
+        }
+    }
+
+    /// The missing tools capability: the model's own prompt never writes a tool call, so no
+    /// reply format lifts one out of its text (doc 11 T1c). Offered tools would come back as
+    /// prose at best, with finish_reason stop.
+    #[must_use]
+    pub fn tools() -> Self {
+        Self {
+            capability: Capability::Tools,
+            detail: "this model's chat template never writes a tool call, so no reply format \
+                     can lift one out of its text; the request is refused rather than answered \
+                     with calls left as text (SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1 serves it \
+                     with any call text kept as content)",
         }
     }
 }
@@ -738,15 +723,14 @@ pub trait InferenceEngine: Send + Sync {
 
     /// Checks that this engine can serve `request` before any generation.
     ///
-    /// The default implementation refuses, with [`MissingCapability::vision`], a request that
-    /// carries an unprepared image part, or prepared images when [`Self::capabilities`] does not
-    /// declare vision: the refusal and the advertisement are the same fact.
+    /// The default implementation refuses, with [`MissingCapability::vision`], prepared images
+    /// when [`Self::capabilities`] does not declare vision: the refusal and the advertisement are
+    /// the same fact.
     ///
     /// # Errors
     /// [`MissingCapability`] naming the first channel the request needs and the engine lacks.
     fn validate_request(&self, request: &EngineRequest) -> Result<(), MissingCapability> {
-        if !request.images.is_empty() || (!request.vision.is_empty() && !self.capabilities().vision)
-        {
+        if !request.vision.is_empty() && !self.capabilities().vision {
             return Err(MissingCapability::vision());
         }
         if !request.forced_tokens.is_empty() && !self.capabilities().forced_decoding {
@@ -1124,6 +1108,7 @@ impl MockEngine {
                 cached_tokens: plan.global_kv_cached_tokens,
                 uma_cached_tokens: plan.uma_hit_tokens,
                 nvme_cached_tokens: plan.nvme_restored_tokens,
+                pool_cached_tokens: None,
                 // The prepared spans' positions, which a vision engine reports; unprepared parts are
                 // refused by validate_request and never counted.
                 image_tokens: crate::vision::image_tokens(&request.vision),
@@ -1181,8 +1166,6 @@ impl InferenceEngine for MockEngine {
         let mut snapshot = self.cluster.clone();
         snapshot.model = self.model.clone();
         snapshot.kv = self.kv.snapshot();
-        // Refresh the configured window so the endpoint reports the value in use now.
-        snapshot.max_seq_len = max_seq_len();
         snapshot
     }
 
@@ -1211,22 +1194,25 @@ pub fn plan_for(
     KvCacheTelemetry::default().plan_request(prompt_tokens, uma_matched, nvme_matched, swa_tail_hit)
 }
 
-/// A request a response-layer test can drive: a short prompt, a model name and nothing set.
+/// A request a response-layer test can drive: a short prompt, a model name, tools offered (so a
+/// layer lifts calls) and nothing else set.
 ///
 /// The GLM and Qwen response layers both need one, and the two copies had already drifted.
 #[cfg(test)]
 pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
     EngineRequest {
+        tools_offered: true,
+        reply_prefix: None,
         request_id: format!("req-{model}"),
         model: model.to_owned(),
         prompt_tokens: vec![1, 2, 3],
         logprobs: LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens: 64,
         temperature: 1.0,
         top_p: 1.0,
         top_k: 0,
+        min_p: 0.0,
         repetition_penalty: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
@@ -1245,20 +1231,25 @@ pub fn test_request(model: &str, thinking: bool) -> EngineRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The id a mock engine serves under in these tests; no release is meant.
+    const MODEL_ID: &str = "test/mock-model";
     use futures::StreamExt;
 
     fn request() -> EngineRequest {
         EngineRequest {
+            tools_offered: false,
+            reply_prefix: None,
             request_id: "req-1".to_owned(),
             model: MODEL_ID.to_owned(),
             prompt_tokens: vec![1, 2, 3],
             logprobs: LogprobsRequest::default(),
-            images: Vec::new(),
             vision: Vec::new(),
             max_tokens: 64,
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
@@ -1313,10 +1304,11 @@ mod tests {
     #[test]
     fn all_declares_every_text_channel_and_leaves_vision_out() {
         // A struct literal, so a new channel fails to compile until this test says whether `ALL`
-        // covers it. Vision is declared by an engine with the tower loaded, never by `ALL` (D59).
+        // covers it. Vision is declared by an engine with the tower loaded, never by `ALL` (D59: the vision path).
         let every_text_channel = Capabilities {
             constrained: false,
             forced_decoding: false,
+            min_p: false,
             tools: true,
             thinking: true,
             reasoning_effort: true,
@@ -1357,16 +1349,13 @@ mod tests {
             ..Capabilities::ALL
         });
         assert_eq!(vision.validate_request(&request), Ok(()));
-        // An unprepared part has no canvas and no span, whatever the engine declares.
-        request.images = vec![ImagePart::Placeholder];
-        assert!(vision.validate_request(&request).is_err());
     }
 
     #[test]
-    fn a_request_with_an_image_part_is_refused_with_the_missing_capability() {
+    fn a_request_with_an_image_is_refused_with_the_missing_capability() {
         let engine = MockEngine::new(MODEL_ID);
         let mut request = request();
-        request.images = vec![ImagePart::Placeholder];
+        request.vision = vec![prepared_image()];
         let error = engine
             .validate_request(&request)
             .expect_err("no engine in this workspace implements the vision path");
@@ -1375,8 +1364,8 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("vision"), "names the channel: {message}");
         assert!(
-            message.contains("263"),
-            "names the unwired tensors: {message}"
+            message.contains("no vision tower"),
+            "names the missing tower: {message}"
         );
     }
 
@@ -1384,27 +1373,6 @@ mod tests {
     fn a_text_request_passes_the_capability_check() {
         let engine = MockEngine::new(MODEL_ID);
         assert_eq!(engine.validate_request(&request()), Ok(()));
-    }
-
-    #[test]
-    fn a_scripted_request_with_an_image_part_charges_no_fabricated_visual_tokens() {
-        // The mock is handed a request that bypassed the router's refusal. It still charges only the
-        // prompt it was given: there is no 32x32 grid to fall back on (D27).
-        let engine = MockEngine::new(MODEL_ID).content(&["ok"]);
-        let mut request = request();
-        request.images = vec![ImagePart::Placeholder];
-        let events = collect(&engine, request);
-        match events.first() {
-            Some(EngineEvent::Started { prompt_tokens, .. }) => assert_eq!(*prompt_tokens, 3),
-            other => panic!("expected Started, got {other:?}"),
-        }
-        match events.last() {
-            Some(EngineEvent::Finished { usage, .. }) => {
-                assert_eq!(usage.prompt_tokens, 3);
-                assert_eq!(usage.prompt_tokens_details.image_tokens, 0);
-            }
-            other => panic!("expected Finished, got {other:?}"),
-        }
     }
 
     #[test]
@@ -1435,6 +1403,7 @@ mod tests {
                             cached_tokens: 0,
                             uma_cached_tokens: 0,
                             nvme_cached_tokens: 0,
+                            pool_cached_tokens: None,
                             image_tokens: 0,
                         },
                         completion_tokens_details: CompletionTokensDetails {

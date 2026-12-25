@@ -169,7 +169,7 @@ mod tests {
             48,
             "the baseline pins forty-eight kernels: {pins:?}"
         );
-        // m4_abi stays frozen (D26); this test only reads its name list and proves the baseline the
+        // m4_abi stays frozen (D26: the m4 ABI source-text lint is frozen); this test only reads its name list and proves the baseline the
         // chain verifies against covers every kernel the ABI module exposes.
         for (source_name, _source) in crate::m4_abi::KERNELS {
             let name = source_name.strip_suffix(".cu").unwrap_or(source_name);
@@ -179,7 +179,7 @@ mod tests {
             );
         }
         // The device chain's six chain kernels are all pinned; so are the router, gate/up and the
-        // serving tail's RMSNorm (D34).
+        // serving tail's RMSNorm.
         for name in [
             "mega_mhc_sm121",
             "b12x_mxfp8_dense_sm121",

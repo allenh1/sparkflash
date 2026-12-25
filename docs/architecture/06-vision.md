@@ -11,7 +11,7 @@ image-source/span parsing exist (`crates/sparkflash-api/src/multimodal.rs` and t
 `case.rs` image-span handling); they name and count image parts but produce no visual-token ids.
 `GET /v1/models` advertises `multimodal: false`, and a request carrying an image part is refused at
 the engine seam with `unsupported_capability` / `vision` instead of being charged a fabricated token
-count (DECISIONS.md D18 and D27). A raw-body scan (`prompt::find_image_carrier`) backstops the typed
+count (the vision path, DECISIONS.md D59). A raw-body scan (`prompt::find_image_carrier`) backstops the typed
 parsers: an image carrier whose spelling the parser does not know (for example the documented
 `computer_screenshot` output) is refused with the same 400 rather than ignored.
 

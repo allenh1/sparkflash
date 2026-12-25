@@ -46,12 +46,18 @@
 #                          used for V4.1 and for a packed model such as GLM that always runs on device
 #   SPARK_COMM_REDUCE      forwarded to every rank for a packed model (nccl / tcp); a V4.1 device
 #                          image always runs nccl, so it sets this itself
-#   SPARKFLASH_CONVERTED_DIR  directory of `sparkflash convert` rank files on every node (fast boot;
-#                          `sparkflash convert` writes under ~/.cache/sparkflash/converted by default)
-#   SPARKFLASH_MODEL       packed model selector, e.g. glm5.3-flash-fp8: adds --model
-#   SPARKFLASH_CONTEXT     packed model context window: adds --context
-#   SPARKFLASH_CONCURRENCY a packed group's fused lanes: N > 1 adds --concurrency N --fuse-batch,
-#                          1 serves one request at a time (unset: the arm's default)
+#   SPARKFLASH_CONVERTED_DIR  directory of `sparkflash convert` rank files on every node; it must hold
+#                          each rank's file. Unset, each rank looks in the checkpoint's own home
+#                          under ~/.cache/sparkflash/converted, where `sparkflash convert` writes by
+#                          default, and streams the checkpoint when that holds none
+#   SPARKFLASH_SERVED_MODEL_NAME  the id the group answers as: adds --served-model-name. Unset,
+#                          the group answers as the checkpoint's hub id (its directory's name
+#                          outside the hub cache). The checkpoint alone names the weights
+#                          (doc 11 S4, D231); SPARKFLASH_MODEL, which named them a second way,
+#                          is refused by name
+#   SPARKFLASH_CONTEXT     the window every rank allocates: adds --context (else the release's)
+#   SPARKFLASH_CONCURRENCY retired with the packs' fused lanes: every group is the base's, whose
+#                          lanes are SPARKFLASH_LANES; naming it is refused
 #   SPARKFLASH_GROUP_FORM  tp4, the only form: every group, GLM's and Inkling's on the base
 #                          included, is a `--tp4-rank` group. `rank` formed the retired Inkling
 #                          device group and is refused by name
@@ -91,7 +97,7 @@ SSH_OPTS="${SSH_OPTS:--o BatchMode=yes -o ConnectTimeout=8}"
 NODES_RAW="${SPARK_NODES:-}"
 CHECKPOINT="${SPARKFLASH_CHECKPOINT:-}"
 TOKENIZER="${SPARKFLASH_TOKENIZER:-}"
-MODEL="${SPARKFLASH_MODEL:-}"
+SERVED_NAME="${SPARKFLASH_SERVED_MODEL_NAME:-}"
 CONTEXT="${SPARKFLASH_CONTEXT:-}"
 BIN="${SPARKFLASH_BIN:-$REPO_ROOT/target/release/sparkflash}"
 HTTP_BIND="${SPARKFLASH_HTTP_BIND:-0.0.0.0:8000}"
@@ -107,7 +113,6 @@ DEVICE_TOKEN_DERIVED_CLAIM="${SPARKFLASH_DEVICE_TOKEN_DERIVED_CLAIM:-0}"
 CUBINS="${SPARKFLASH_CUBINS:-}"
 NCCL_LIB="${SPARKFLASH_NCCL_LIB:-}"
 CONVERTED_DIR="${SPARKFLASH_CONVERTED_DIR:-}"
-CONCURRENCY="${SPARKFLASH_CONCURRENCY:-}"
 
 read -r -a NODES <<< "$NODES_RAW"
 read -r -a LOCAL_RANKS <<< "${SPARK_LOCAL_RANKS:-}"
@@ -134,10 +139,12 @@ case "${SPARKFLASH_GROUP_FORM:-tp4}" in
     rank) die "SPARKFLASH_GROUP_FORM=rank is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; unset it" ;;
     *) die "SPARKFLASH_GROUP_FORM must be tp4, got '$SPARKFLASH_GROUP_FORM'" ;;
 esac
-if [ -n "$CONCURRENCY" ]; then
-    case "$CONCURRENCY" in ''|*[!0-9]*|0) die "SPARKFLASH_CONCURRENCY must be a positive lane count, got '$CONCURRENCY'" ;; esac
-    [ -n "$MODEL" ] || die "SPARKFLASH_CONCURRENCY sets a packed group's lanes; the V4.1 engine reads SPARKFLASH_LANES"
-fi
+# The packs' fused lanes (--concurrency N --fuse-batch) are gone (doc 11 C3a): every group is the
+# base's, which steps SPARKFLASH_LANES, so the old knob is refused rather than dropped.
+# The checkpoint names the weights and the layout it matches names the model; a selector beside it
+# could only disagree (doc 11 S4, D231), so the old one is refused rather than dropped.
+[ -z "${SPARKFLASH_MODEL:-}" ] || die "SPARKFLASH_MODEL is retired: SPARKFLASH_CHECKPOINT names the weights and SPARKFLASH_SERVED_MODEL_NAME the id they answer as; unset it"
+[ -z "${SPARKFLASH_CONCURRENCY:-}" ] || die "SPARKFLASH_CONCURRENCY is retired: every group serves on the base, whose lanes are SPARKFLASH_LANES; set that instead"
 # Only a start reads the weights; collect, stop and status work without them.
 if [ "$MODE" = print ] || [ "$MODE" = launch ]; then
     [ -n "$CHECKPOINT" ] || die "SPARKFLASH_CHECKPOINT is required"
@@ -177,9 +184,12 @@ rank_env() {
     # rather than hard-coded so a web-driven launch and a hand-written one run the same flags.
     [ -n "${SPARK_MAX_SEQ_LEN:-}" ] && printf ' SPARK_MAX_SEQ_LEN=%s' "$SPARK_MAX_SEQ_LEN"
     [ -n "${SPARKFLASH_LANES:-}" ] && printf ' SPARKFLASH_LANES=%s' "$SPARKFLASH_LANES"
+    # Every rank checks that it can back its lane budget, so a budget set on the launching shell
+    # alone left the workers refusing the default one.
+    [ -n "${SPARKFLASH_LANE_MEMORY_MB:-}" ] && printf ' SPARKFLASH_LANE_MEMORY_MB=%s' "$SPARKFLASH_LANE_MEMORY_MB"
     [ -n "${SPARKFLASH_SERVE_API_KEY:-}" ] && printf ' SPARKFLASH_SERVE_API_KEY=%q' "$SPARKFLASH_SERVE_API_KEY"
     # The build identifier the model card reports, so a served card names the binary that
-    # answered and not just the package version (DECISIONS.md D61).
+    # answered and not just the package version (D61).
     [ -n "${SPARKFLASH_BUILD_ID:-}" ] && printf ' SPARKFLASH_BUILD_ID=%s' "$SPARKFLASH_BUILD_ID"
     # V4.1's external kernels are the only path that turns on the lean head; a packed model
     # (GLM) carries its kernels in the binary but still needs the NCCL library and fabric values.
@@ -194,13 +204,13 @@ rank_env() {
         # operator's choice was the one thing this launcher silently dropped.
         printf ' SPARK_COMM_REDUCE=%s' "$SPARK_COMM_REDUCE"
     fi
-    if [ -n "$CUBINS" ] || [ -n "$MODEL" ]; then
-        [ -n "$NCCL_LIB" ] && printf ' LD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}' "$NCCL_LIB"
-        local var
-        for var in $(compgen -e | grep '^NCCL_' || true); do
-            printf ' %s=%s' "$var" "${!var}"
-        done
-    fi
+    # Every group runs on device over NCCL (doc 11 C2b), so the library and fabric values go to
+    # every rank whatever the model.
+    [ -n "$NCCL_LIB" ] && printf ' LD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}' "$NCCL_LIB"
+    local var
+    for var in $(compgen -e | grep '^NCCL_' || true); do
+        printf ' %s=%s' "$var" "${!var}"
+    done
     # The collective's own knobs. A rank started over ssh inherits only what this function
     # prints, so an exchange configured on the launching shell and not here reaches rank 0 alone -
     # which is exactly what happened: rank 0 opened the exchange and waited for three peers that
@@ -215,8 +225,7 @@ rank_env() {
         printf ' %s=%q' "$var" "${!var}"
     done
     [ -n "${SPARKFLASH_EXCHANGE:-}" ] && printf ' SPARKFLASH_EXCHANGE=%q' "$SPARKFLASH_EXCHANGE"
-    # V4.1 reads the generic name; GLM reads its own. Setting both lets the same plan start
-    # either model without the launcher having to guess which arm will read it.
+    # Every family serves on the base, which reads the one shared name.
     [ -n "$CONVERTED_DIR" ] && printf ' SPARKFLASH_CONVERTED_DIR=%s' "$CONVERTED_DIR"
     # The scheduler's knobs: every rank runs the same ticks, so a prefill or batching setting
     # that only a local rank 0 inherited would split the group's collectives. Every rank reads
@@ -226,8 +235,10 @@ rank_env() {
     # drafter one rank loads and its peers do not makes every rank a different program, and the
     # group's first collective blocks with no error instead of disagreeing out loud
     # (a per-model drafter switch was set for rank 0 only, and a request never produced a step).
-    # GLM's and Inkling's per-model names are refused now: each has a shared name (profile.rs's
-    # REFUSED_ENV).
+    # The per-model names (GLM_, QWEN4_, QWEN_, INKLING_) are not forwarded: every family serves on
+    # the base, each such name is refused with its shared name or as a name no switch reads
+    # (profile.rs's REFUSED_ENV and RETIRED_PREFIXES), and `sparkflash check-env` refuses it on
+    # this host before any rank starts, so no rank can stop alone on one (doc 11 S3c).
     local knob
     #
     # The collective topology belongs here too: SPARKFLASH_RAIL_DEVICES picks the devices the
@@ -243,24 +254,24 @@ rank_env() {
     # chain expands it before opening, so all four ranks can share one environment value without
     # sharing one file. The tick trace stays rank 0's file, as it always was.
     #
-    # The arms' own prefixes (QWEN4, DENSE) are the ones their registrations state
+    # An arm's own switches (the dense route's DENSE_DEVICE) are the ones its registration states
     # (sparkflash_model::ARMS, Source::switches); a test in crates/sparkflash-model/tests/arms.rs
-    # fails when an arm states a prefix this pattern does not forward. GLM and INKLING stay on the
-    # list after their families moved to the base: their names are refused at boot, and a refused
-    # name that reached rank 0 alone would stop rank 0 while its peers waited at the first
-    # collective.
+    # fails when an arm states a switch this pattern does not forward. The shared names the Qwen
+    # crate's aliases became (MTP_FOLD, PROF, PROBE, TRACE) and the packed-weights form
+    # (WEIGHT_FORM) were forwarded under QWEN4 and DENSE before, and still are.
     #
     # SPARKFLASH_NUMERICS_* are diagnostics too (the coverage and monitor dumps): a rank that
     # wrote its dump while its peers did not is a suite with missing inputs, and leaving them out
     # made a GLM coverage sweep produce no file at all (the recorders are constructed per rank).
-    # SPARKFLASH_ON_BASE (a family with a typed pack served on the base) picks the arm, so every
-    # rank must take the same one.
     # SPARKFLASH_UNPINNED_SECOND_SHAPE is the one escape a synthetic second-shape run needs: its
     # cubins are compiled for the fixture's shapes and staged under the released names, so they are
     # not the bytes the baseline pins. It must reach every rank (a rank that refused the staged
     # cubin while its peers loaded it is the same split as a rank that stood down).
+    # The decode levers' names (SEAM, SUFFIX, PREFETCH, TREE, HOSTW, ROUTER, SHARED_FUSED) choose
+    # the kernels a step launches and the tokens it verifies: one rank without them is a different
+    # program from its peers.
     # RUST_BACKTRACE is a diagnostic: a rank's open refusal that panics names its frames.
-    # SPARKFLASH_ACTIVATIONS (the experts' activation rule, doc 09 D127) changes a rank's bits, so a
+    # SPARKFLASH_ACTIVATIONS (the experts' activation rule, D127: activations follow the release's recipe) changes a rank's bits, so a
     # value one rank alone took would split the group's sums.
     # SPARKFLASH_ROWS_DUMP (the first prefill pass's per-layer rows) and SPARKFLASH_WARMUP are a
     # seam check's pair: warm-up is a collective walk, so a rank that skipped it while its peers
@@ -268,7 +279,7 @@ rank_env() {
     # SPARKFLASH_VISION decides whether an epoch opens the vision path, and the tower rank binds
     # the tower's weights when it does: a value that reached rank 0 alone left the tower rank
     # binding a tower the synthetic second-shape checkpoint does not store.
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|DENSE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ON_BASE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|DENSE_DEVICE|WEIGHT_FORM|MTP_FOLD|PROF|PROBE|TRACE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|SEAM|SUFFIX|PREFETCH|TREE|HOSTW|ROUTER|SHARED_FUSED|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0
@@ -280,21 +291,12 @@ rank_env() {
 rank_command() {
     local rank="$1"
     printf '%s serve --checkpoint %s --tokenizer %s' "$BIN" "$CHECKPOINT" "$TOKENIZER"
-    # The V4.1 engine is the default; another four-rank family (GLM, Inkling) is selected by
-    # --model with its checkpoint.
-    [ -n "$MODEL" ] && printf ' --model %s' "$MODEL"
+    # The checkpoint's layout selects the model; the operator may name the id it answers as.
+    [ -n "$SERVED_NAME" ] && printf ' --served-model-name %q' "$SERVED_NAME"
     [ -n "$CONTEXT" ] && printf ' --context %s' "$CONTEXT"
     printf ' --tp4-rank %s --tp4-world-size %s --tp4-peers %s' "$rank" "$WORLD" "$PEERS"
     printf ' --tp4-base-port %s --tp4-control-port %s' "$BASE_PORT" "$CONTROL_PORT"
     [ -n "$CUBINS" ] && printf ' --tp4-device %s' "$CUBINS"
-    if [ -n "$CONCURRENCY" ]; then
-        if [ "$CONCURRENCY" -gt 1 ]; then
-            printf ' --concurrency %s --fuse-batch' "$CONCURRENCY"
-        else
-            # A --tp4-rank group that opens lanes steps four of them unless told otherwise.
-            printf ' --concurrency 1'
-        fi
-    fi
     if [ "$rank" -eq 0 ]; then
         printf ' --bind %s' "$HTTP_BIND"
         if [ -n "$DEVICE_TOKEN_DIR" ]; then
@@ -368,6 +370,10 @@ case "$MODE" in
             *--tp4-rank*) ;;
             *) die "$BIN was built without the tp4-serve feature" ;;
         esac
+        # Every rank refuses the same environment at boot, but a refusal one rank met before its
+        # peers left them waiting at the first collective. Check this host's environment, which
+        # is what every rank is given, before any rank starts.
+        "$BIN" check-env || die "the environment above is refused; no rank was started"
         local_plan="$LOG_ROOT/$RUN_ID/local-commands.txt"
         mkdir -p "$LOG_ROOT/$RUN_ID"
         print_plan > "$local_plan"

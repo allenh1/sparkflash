@@ -61,7 +61,7 @@ import tempfile
 
 SCHEMA = "sparkflash-s2-verdict/1"
 CLOCK_NOTE = ("clock protocol not verified: a row directory does not record its clocks; S2-d's rows are "
-              "native-boost rows (DECISIONS.md D57, which retired the 1500 MHz lock) and the window record must "
+              "native-boost rows (D57: boost-clock collectives gate, which retired the 1500 MHz lock) and the window record must "
               "state the clocks they ran at")
 RANKS = (0, 1, 2, 3)
 LOG_SUFFIXES = (".log", ".err", ".out", ".txt")

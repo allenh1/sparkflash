@@ -16,7 +16,7 @@
 //! (kernels/routed_gate_up_sm121.cu).
 //!
 //! This module is the definition of that kernel's arithmetic. It is not a second implementation of
-//! the engine's f32 expert body: the device operand is quantised (decision D14), so the kernel's
+//! the engine's f32 expert body: the device operand is quantised (D14: W4A8 expert GEMMs), so the kernel's
 //! reference is the same arithmetic the pinned combine kernel and its twin use, with three
 //! differences stated here rather than left implicit:
 //!
@@ -66,7 +66,7 @@ pub const TOP_K: usize = 6;
 pub const FP4_PER_BYTE: usize = 2;
 /// MX blocks per 5120-value row.
 pub const K_BLOCKS: usize = HIDDEN / QUANT_BLOCK;
-/// Activation bytes per value: one, because the A operand is FP8 E4M3 (D14).
+/// Activation bytes per value: one, because the A operand is FP8 E4M3 (D14: W4A8 expert GEMMs).
 pub const ACT_BYTES_PER_VALUE: usize = 1;
 /// ue8m0 scale bytes per activation row and per weight row.
 pub const SCALE_ROW_BYTES: usize = K_BLOCKS;
@@ -76,8 +76,8 @@ pub const WEIGHT_ROW_BYTES: usize = HIDDEN / FP4_PER_BYTE;
 pub const OUTPUT_BYTES_PER_VALUE: usize = 2;
 
 /// The four row strides the kernel walks, as an explicit contract rather than an implicit use of
-/// the constants above: a loader that hands this GEMM a whole-expert 2304-row operand (D2's
-/// reference rule, corrected by D30) or stores the 576-row per-rank slice with a different stride
+/// the constants above: a loader that hands this GEMM a whole-expert 2304-row operand (the
+/// reference's rule; the split is by intermediate width, D30) or stores the 576-row per-rank slice with a different stride
 /// would misindex every row after the first, and this is the Rust-side rejection of that. The
 /// 72-byte scale row is the combine kernel's grid (one scale per 32 values of its padded 640-wide A
 /// operand is 20 bytes; the 72 is the w2 A-operand's K), not this K=5120 GEMM's layout.
@@ -128,7 +128,7 @@ pub fn check_gate_up_layout(layout: GateUpLayout) -> Result<(), String> {
     ] {
         if got != want {
             return Err(format!(
-                "the {name} row stride is {got} bytes, but routed_gate_up_sm121 walks {want}: a loader that hands this GEMM a whole-expert 2304-row operand (D2, corrected by D30) or stores the 576-row per-rank slice differently would misindex every row after the first"
+                "the {name} row stride is {got} bytes, but routed_gate_up_sm121 walks {want}: a loader that hands this GEMM a whole-expert 2304-row operand (the reference's rule; the split is by intermediate width, D30) or stores the 576-row per-rank slice differently would misindex every row after the first"
             ));
         }
     }
@@ -252,7 +252,7 @@ pub fn gate_up(
 /// One output element's f32 accumulation: the block-partial fold, before the bf16 rounding.
 ///
 /// Each 32-value block is summed exactly first, then both ue8m0 scales are applied to that partial
-/// (D14 / `kernel.py:552-553`), and the scaled block contributions are added in ascending K. This is
+/// (W4A8, D14 / `kernel.py:552-553`), and the scaled block contributions are added in ascending K. This is
 /// the ordering the kernel and the twin share, and it is exposed to the tests because it is the
 /// level at which the ordering is observable: the final bf16 rounding can hide differences smaller
 /// than half a bf16 ulp.

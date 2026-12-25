@@ -17,48 +17,34 @@
 //! Converts the released safetensors checkpoint once, offline, into one contiguous file per rank
 //! (`rank-{rank}-of-{world}.bin`) already in the exact device arena layout:
 //! - Dense FP8 weights are B12x-tiled (`TensorLayout::B12x`).
-//! - Routed MoE down-projection (`w2`) weights and scales are padded to the 640-wide K layout
-//!   (`320` packed weight bytes and `20` E8M0 scale bytes per row, `TensorLayout::MoePadded640`).
+//! - Routed MoE down-projection (`w2`) weights and scales keep their stored rows; the 640-wide
+//!   padding this converter once wrote is retired, and a padded file is refused at load (doc 11
+//!   W3a). So is `--no-pad-moe-640`, which chose it: naming it is refused.
 //! - Scales are stored immediately next to their weights.
 //! - A 4096-byte-aligned header block at the start of the file holds the tensor index
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
 //!
-//! A checkpoint whose `config.json` names Qwen4-Exp's model type is converted by its pack
-//! instead ([sparkflash_model_qwen4_exp::convert]), or through the base's converter with `--base`
-//! (W1, until its arm takes the base); GLM-5.3's and Inkling-2's convert through the base's
-//! converter, the same walk over the description's stated splits. A novel architecture converts
-//! into the same container as the Qwen pack, one walk-ordered file a rank of the
-//! `--tp-world-size` world holding that rank's share
-//! ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects both. `--inspect`
-//! tells the three apart by the model a file's index names.
+//! Qwen's, GLM-5.3's and Inkling-2's checkpoints convert through the base's converter, the same
+//! walk over the description's stated splits, and so does a checkpoint no registration names: its
+//! layout is derived from its headers when no file describes it (doc 11 C3a). Dory's arm reads
+//! its safetensors, so its checkpoint has nothing to convert and is refused by name. `--inspect`
+//! refuses the retired formats (the Qwen crate's, Inkling-2's, the shared walk's) by the model a
+//! file's index names.
 //!
 //! `--model ORG/REPO` resolves the snapshot through the hub cache. Dispatch is the checkpoint's
-//! own `Architecture` and the converter its family's `sparkflash_model::ARMS` entry names
-//! ([Converter]): a released family keeps its pack converter, DeepSeek keeps the B12x converter,
-//! and any other resolved architecture goes to the generic dynamic writer
-//! (raw tensors in `Architecture` walk order through the same rank-file container). That writer
-//! is the phase-4 placeholder documented in `docs/arm-reference.md` section 6.
+//! own layout: the world its `[release]` converts at, and its schedule (a recurrent release reads
+//! its safetensors; doc 11 S2b).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparkflash_device::converted::{
-    ConvertOptions, ConvertedPreamble, convert_checkpoint, inspect_converted_rank, read_index,
-    verify_converted_file,
+    ConvertOptions, convert_checkpoint, inspect_converted_rank, read_index, verify_converted_file,
 };
-use sparkflash_engine::parallel_tp::TpLayout;
-use sparkflash_engine::safetensors::SafeTensorsSource;
-use sparkflash_model::{Architecture, Arm as _, Converter, Target};
-use sparkflash_model_qwen4_exp::Qwen4ExpConfig;
-use sparkflash_model_qwen4_exp::convert::{Nvfp4Scalars, convert_rank as qwen_convert_rank};
+use sparkflash_model::{Architecture, Schedule, Target};
 use sparkflash_ops::engine_plan::EnginePlan;
-use sparkflash_weights::rank_file::{
-    SlotFileWriter, SlotIndex, SlotPlan, SlotRecords, WrittenRank,
-};
 
 /// Prints one job-progress line for the web control plane and flushes it so the reader sees it
 /// while the conversion is still running.
@@ -70,15 +56,17 @@ fn emit_progress(done: u64, total: u64, detail: &str) {
 }
 
 /// Usage string for `sparkflash convert`.
-pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--no-pad-moe-640] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
+pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
+
+/// The refusal `--no-pad-moe-640` gets. The flag turned off the 640-wide routed down-projection
+/// rows; no served body reads those rows, so the converter writes only the stored ones (doc 11 W3a)
+/// and the flag has nothing to turn off.
+const NO_PAD_RETIRED: &str = "--no-pad-moe-640 is retired: the converter always writes the routed down projections at their stored rows (the 640-wide padding is retired); drop the flag";
 
 /// The refusal `--expert-split` gets. The flag chose how Inkling-2's own rank files divided the
 /// routed experts; its family converts through the base's converter now, whose rank files split
 /// the experts by the share the checkpoint's layout states, so the flag has nothing to choose.
 const EXPERT_SPLIT_RETIRED: &str = "--expert-split is retired: Inkling-2 converts through the base's converter, whose rank files split the routed experts by the share the layout states";
-
-/// The model name Inkling-2's retired plan-ordered rank files recorded in their index.
-const RETIRED_INKLING_MODEL: &str = "inkling2";
 
 /// Entry point called by `main.rs`.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
@@ -103,14 +91,11 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     let mut checkpoint: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut output_dir: Option<PathBuf> = None;
-    // The V4.1 and GLM packs are four-rank; a Qwen4-Exp checkpoint is TP=1 unless the world is
-    // asked for, so its command from before the sharded converter still writes one file.
+    // The registration's world unless the operator names one.
     let mut world_size: Option<usize> = None;
     let mut ranks: Vec<usize> = Vec::new();
-    let mut pad_moe_640 = true;
     let mut verify = true;
-    // Qwen, until its arm takes the base (S): convert through the base's converter (W) instead of
-    // the crate's pack. The crate still serves from its own conversions.
+    // States the converter every described family already goes through (the base's).
     let mut base = false;
     let mut inspect: Option<PathBuf> = None;
     let mut verify_weights = false;
@@ -157,7 +142,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     ranks.push(rank);
                 }
             }
-            "--no-pad-moe-640" => pad_moe_640 = false,
+            "--no-pad-moe-640" => return Err(NO_PAD_RETIRED.to_owned()),
             // Inkling-2's retired rank-file layout: refused by name, never accepted and dropped.
             "--expert-split" => return Err(EXPERT_SPLIT_RETIRED.to_owned()),
             "--no-verify" => verify = false,
@@ -181,8 +166,8 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         }
         return inspect_file(&path, verify_weights);
     }
-    // The world a Qwen checkpoint's base conversion writes (its registration's, or the flag's).
-    let mut base_world: Option<usize> = None;
+    // The world a described checkpoint's conversion writes (the flag's, else its release's).
+    let mut described_world: Option<usize> = None;
     let mut described = false;
 
     let checkpoint_dir = match (checkpoint, model.as_deref()) {
@@ -194,110 +179,91 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             ));
         }
     };
-    let out_dir = output_dir.unwrap_or_else(|| default_output_dir(&checkpoint_dir));
-    if let Some(text) = checkpoint_config(&checkpoint_dir)? {
+    let out_dir = output_dir
+        .unwrap_or_else(|| sparkflash_weights::home::default_converted_dir(&checkpoint_dir));
+    if checkpoint_config(&checkpoint_dir)?.is_some() {
         described = true;
         let unparsed =
             |error: String| format!("{}: {error}", checkpoint_dir.join("config.json").display());
-        // The plan is the dispatch: the checkpoint's own architecture names its family, and the
-        // family's registration names the converter. A document that does not parse is a
-        // refusal naming the file, never a silent fall-through to DeepSeek's loader.
+        // The plan is the dispatch: the checkpoint's own architecture is matched to its layout.
+        // A document that does not parse is a refusal naming the file, never a silent
+        // fall-through to DeepSeek's loader, and a family with two releases its layouts do not
+        // tell apart is refused before it converts as either.
         let architecture = Architecture::from_checkpoint_dir(&checkpoint_dir)
             .map_err(|error| unparsed(error.to_string()))?;
-        // The registration states how the checkpoint converts: the world the release shards at,
-        // the converter it goes through and what an error calls it. A family with no entry is a
-        // novel one, converted through the shared architecture walk.
-        let conversion = sparkflash_model::arm_for_family(&architecture.family)
-            .map_or(sparkflash_model::Dense.conversion(), |arm| arm.conversion());
-        let world = world_size.unwrap_or(conversion.world_size);
-        if !conversion.released() && world != 1 {
+        sparkflash_model::find_model_for(&architecture).map_err(&unparsed)?;
+        // The layout states how the checkpoint converts: the world its release shards at, and
+        // whether it converts at all. A checkpoint no shipped layout describes is a novel one:
+        // it converts on the base, from the layout derived from its headers (doc 11 C3a).
+        let layout = sparkflash_model::layout::matching(&architecture)
+            .map_err(|error| unparsed(error.to_string()))?;
+        let release = layout.as_ref().and_then(|layout| layout.release.as_ref());
+        if let Some(layout) = layout.as_ref()
+            && layout.schedule == Schedule::Recurrence
+        {
             return Err(format!(
-                "{} (model_type {:?}) is a dynamic host checkpoint, whose raw walk order is TP1; --tp-world-size {world} would write {world} whole copies, not a shard",
+                "{} is a {} checkpoint, whose release reads its safetensors directly (its layout \
+                 {} states the recurrence schedule): there is nothing to convert; serve it from \
+                 the checkpoint",
                 checkpoint_dir.display(),
-                architecture.family
+                release.map_or(architecture.family.as_str(), |release| release
+                    .label
+                    .as_str()),
+                layout.id
             ));
         }
+        if release.is_none() {
+            let value: Value =
+                serde_json::from_str(&checkpoint_config(&checkpoint_dir)?.unwrap_or_default())
+                    .map_err(|error| unparsed(error.to_string()))?;
+            let source = sparkflash_weights::safetensors::open_checkpoint(&checkpoint_dir)
+                .map_err(|error| format!("{}: {error}", checkpoint_dir.display()))?;
+            let refused = |reason: String| {
+                let unsupported = crate::dynamic::unsupported_parts(&architecture);
+                let host = if unsupported.is_empty() {
+                    "the host reference serves it from its safetensors with no conversion \
+                     (SPARKFLASH_DENSE_DEVICE=0)"
+                        .to_owned()
+                } else {
+                    let names: Vec<String> = unsupported.iter().map(ToString::to_string).collect();
+                    format!(
+                        "nor does the host reference run it: it names parts the host reference \
+                         does not support: {}",
+                        names.join(", ")
+                    )
+                };
+                format!(
+                    "{} (model_type {:?}) does not convert on the base: {reason}; {host}",
+                    checkpoint_dir.display(),
+                    architecture.family
+                )
+            };
+            sparkflash_ops::derived_layout::register(&architecture, &value, &source)
+                .map_err(&refused)?;
+            sparkflash_device::converted::described_classes(&architecture).map_err(&refused)?;
+        }
+        // A novel checkpoint converts at one Spark unless the operator names its group's world.
+        let world = world_size.unwrap_or(release.map_or(1, |release| release.world));
         let config_path = checkpoint_dir.join("config.json");
         let _plan = EnginePlan::from_path(&config_path, Target::Sm121, world, 0)
             .map_err(|error| unparsed(format!("the execution plan: {error}")))?;
-        let slot_pack = SlotPack {
-            name: conversion.name,
-            world_size: world,
-            ranks: &ranks,
-            pad_moe_640,
-            verify,
-            allows_no_pad: conversion.takes_no_pad,
-        };
-        match conversion.converter {
-            // DeepSeek, GLM and Inkling convert through the base's converter, below, with or
-            // without --base: the flag states what they already do. Inkling's expert stacks split
-            // by the layout's stated intermediate share, read in their stored order.
-            Converter::DeepSeek | Converter::Glm | Converter::Inkling => {}
-            // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
-            // splits; the PLE table shards stay on disk (the Engram table's placement).
-            Converter::Qwen if base => base_world = Some(world),
-            Converter::Qwen => {
-                let config = Qwen4ExpConfig::from_json(&text)
-                    .map_err(|error| unparsed(error.to_string()))?;
-                return slot_pack.convert::<Nvfp4Scalars>(
-                    &checkpoint_dir,
-                    |source, layout, label| {
-                        qwen_convert_rank(source, &config, layout, &checkpoint_dir, &out_dir, label)
-                    },
-                );
-            }
-            Converter::Walk if base => {
-                return Err(format!(
-                    "--base converts a Qwen checkpoint through the base's converter; {:?} has no base conversion yet",
-                    architecture.family
-                ));
-            }
-            Converter::Walk => {
-                // A novel architecture composed of supported parts: convert it through the
-                // shared architecture walk and the existing walk-ordered rank-file writer.
-                // Phase 4's ArchitectureTensorPlan is merged, but its builder names the released
-                // Qwen/GLM families; a novel family still needs this raw-tensor form: every
-                // tensor the dynamic host path reads, in walk order, in the rank file container.
-                // The limitation is stated in docs/arm-reference.md section 6.
-                let unsupported = crate::dynamic::unsupported_parts(&architecture);
-                if !unsupported.is_empty() {
-                    let names: Vec<String> = unsupported.iter().map(ToString::to_string).collect();
-                    return Err(format!(
-                        "{} (model_type {:?}) names parts the dynamic converter does not support: {}",
-                        checkpoint_dir.display(),
-                        architecture.family,
-                        names.join(", ")
-                    ));
-                }
-                return slot_pack.convert::<DynamicRecords>(
-                    &checkpoint_dir,
-                    |source, layout, label| {
-                        convert_dynamic_rank(
-                            source,
-                            &architecture,
-                            layout,
-                            &checkpoint_dir,
-                            &out_dir,
-                            label,
-                        )
-                    },
-                );
-            }
-        }
+        // Every described checkpoint converts through the base's converter, with or without
+        // --base: the flag states what it already does. Inkling's expert stacks split by the
+        // layout's stated intermediate share, read in their stored order.
+        described_world = Some(world);
     }
     if base && !described {
         return Err(format!(
-            "--base converts a Qwen checkpoint through the base's converter, and {} has no config.json naming one",
+            "--base converts a described checkpoint through the base's converter, and {} has no config.json naming one",
             checkpoint_dir.display()
         ));
     }
-    let world_size = base_world.or(world_size).unwrap_or(4);
+    let world_size = described_world.or(world_size).unwrap_or(4);
     let options = ConvertOptions {
         checkpoint_dir,
         output_dir: out_dir.clone(),
         world_size,
         ranks,
-        pad_moe_640,
         verify,
         progress: Some(emit_progress),
     };
@@ -336,35 +302,6 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// The output directory a conversion gets when the operator names none.
-///
-/// Writing beside the checkpoint used to put rank files inside the Hugging Face cache (and, for a
-/// snapshot, inside the read-only revision directory). The default is the directory the console
-/// names for the same checkpoint under the node's shared converted root
-/// ([sparkflash_weights::home::converted_dir]), so a cache is never modified by a conversion.
-fn default_output_dir(checkpoint: &Path) -> PathBuf {
-    let checkpoint_name = checkpoint.file_name().map_or_else(
-        || "checkpoint".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let scope = match checkpoint
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(std::ffi::OsStr::to_str)
-    {
-        // A hub snapshot: name the output after models--org--repo, not the revision hash.
-        Some("snapshots") => checkpoint
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .map_or(checkpoint_name.clone(), |name| {
-                name.to_string_lossy().into_owned()
-            }),
-        _ => checkpoint_name,
-    };
-    sparkflash_weights::home::converted_dir(&scope, checkpoint)
-}
-
 /// The checkpoint a `--model ORG/REPO` selects, through the one hub resolver.
 fn resolve_convert_model(model: &str) -> Result<PathBuf, String> {
     let id = sparkflash_model::find_model(model)
@@ -382,57 +319,6 @@ fn resolve_convert_model(model: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// What a dynamic rank file records beside its slots. It stores raw checkpoint tensors in the
-/// shared tensor plan's order, so there are no pack-specific scalars to record yet.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct DynamicRecords {}
-
-impl SlotRecords for DynamicRecords {
-    const MODEL: &'static str = "dynamic";
-}
-
-impl ShownRecords for DynamicRecords {
-    fn shown(&self) -> String {
-        String::new()
-    }
-}
-
-/// Converts one rank of a novel architecture by writing every tensor the shared tensor plan names
-/// for it, in the plan's (the forward's) order.
-///
-/// [crate::dynamic::resolve] reads the checkpoint's spelling and
-/// [ArchitectureTensorPlan::named](sparkflash_ops::tensor_plan::ArchitectureTensorPlan::named)
-/// plans it, so an FP8 weight's tile scale follows it and a tied head is the embedding, written
-/// once. The file records raw checkpoint bytes through [SlotPlan]/[SlotFileWriter]; the dynamic
-/// serving path is TP=1, the shape the zero-code acceptance test uses.
-fn convert_dynamic_rank(
-    source: &dyn sparkflash_weights::WeightSource,
-    architecture: &Architecture,
-    layout: TpLayout,
-    _directory: &Path,
-    output_dir: &Path,
-    label: &str,
-) -> Result<WrittenRank, String> {
-    let names = crate::dynamic::resolve(architecture, source)?;
-    let tp = sparkflash_model::TpPlan::new(1, 0).map_err(|error| error.to_string())?;
-    let tensors =
-        sparkflash_ops::tensor_plan::ArchitectureTensorPlan::named(architecture, tp, &names)
-            .map_err(|error| error.to_string())?;
-    let mut plan = SlotPlan::default();
-    let mut payloads = Vec::with_capacity(tensors.len());
-    for name in tensors.names() {
-        let bytes = source.read(name).map_err(|error| error.to_string())?;
-        plan.place(name, bytes.len());
-        payloads.push((name.to_owned(), bytes));
-    }
-    let index = plan.into_index(layout, label, DynamicRecords {});
-    let mut writer = SlotFileWriter::create(output_dir, index)?;
-    for (name, bytes) in payloads {
-        writer.put(&name, bytes.len(), &bytes)?;
-    }
-    writer.finish()
-}
-
 /// The checkpoint's `config.json`, or `None` when it has none. A checkpoint with no
 /// `config.json` is DeepSeek's.
 fn checkpoint_config(dir: &Path) -> Result<Option<String>, String> {
@@ -447,135 +333,17 @@ fn checkpoint_config(dir: &Path) -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
-/// How a convert or inspect line shows what a pack's rank file records beside its slots.
-trait ShownRecords: SlotRecords {
-    /// The records, as the line shows them after the weight count.
-    fn shown(&self) -> String;
-}
-
-impl ShownRecords for Nvfp4Scalars {
-    fn shown(&self) -> String {
-        format!(", {} NVFP4 scale pairs", self.nvfp4_scalars.len())
-    }
-}
-
-/// A conversion that writes walk-ordered rank files (the Qwen4-Exp pack and the shared walk).
-struct SlotPack<'a> {
-    /// The model, as an error names it.
-    name: &'static str,
-    world_size: usize,
-    /// The ranks to write; every rank when empty, and each below `world_size`.
-    ranks: &'a [usize],
-    pad_moe_640: bool,
-    verify: bool,
-    /// Whether the pack has no 640-padded layout, so `--no-pad-moe-640` is meaningful rather
-    /// than a DeepSeek layout this pack does not implement.
-    allows_no_pad: bool,
-}
-
-impl SlotPack<'_> {
-    /// Converts each rank of the checkpoint in `dir` with `convert` one at a time, so one rank's
-    /// share is all the converter holds, and reads each file back: its index always, every
-    /// digest when `verify` asks. A world or rank the model does not split over is the pack's to
-    /// refuse.
-    fn convert<X: ShownRecords>(
-        &self,
-        dir: &Path,
-        convert: impl Fn(&SafeTensorsSource, TpLayout, &str) -> Result<WrittenRank, String>,
-    ) -> Result<Vec<String>, String> {
-        if !self.pad_moe_640 && !self.allows_no_pad {
-            return Err(format!(
-                "--no-pad-moe-640 is DeepSeek's routed-expert layout, and this checkpoint is {}",
-                self.name
-            ));
-        }
-        let world_size = self.world_size;
-        let ranks = TpLayout::selected_ranks(world_size, self.ranks)
-            .map_err(|error| format!("{}: {error}", self.name))?;
-        let source = sparkflash_weights::safetensors::open_checkpoint(dir)
-            .map_err(|error| format!("{}: {error}", dir.display()))?;
-        let label = dir.file_name().map_or_else(
-            || dir.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let mut lines = Vec::new();
-        for rank in ranks {
-            let layout = TpLayout { rank, world_size };
-            let failed = |error: String| format!("{} rank {rank}/{world_size}: {error}", self.name);
-            let started = Instant::now();
-            let converted = convert(&source, layout, &label).map_err(failed)?;
-            let index = if self.verify {
-                SlotIndex::<X>::verify(&converted.path, layout)
-            } else {
-                SlotIndex::<X>::read(&converted.path, layout).map(|(_, index)| index)
-            }
-            .map_err(failed)?;
-            lines.push(format!(
-                "sparkflash convert: {} rank {rank}/{world_size}: wrote {} ({} bytes, {} weights{}, header_hash={:#018x}, file_digest={:#018x}, verified={}, {} ms)",
-                X::MODEL,
-                converted.path.display(),
-                converted.file_bytes,
-                converted.slots,
-                index.extra.shown(),
-                converted.header_hash,
-                converted.file_digest,
-                self.verify,
-                started.elapsed().as_millis(),
-            ));
-        }
-        Ok(lines)
-    }
-}
-
-/// One walk-ordered rank file's index, checked as the rank and world its preamble names, and
-/// with `verify_weights` every slot's digest.
-fn inspect_slot_file<X: ShownRecords>(
-    path: &Path,
-    preamble: ConvertedPreamble,
-    verify_weights: bool,
-) -> Result<Vec<String>, String> {
-    let layout = TpLayout {
-        rank: preamble.rank,
-        world_size: preamble.world,
-    };
-    let index = if verify_weights {
-        SlotIndex::<X>::verify(path, layout)?
-    } else {
-        SlotIndex::<X>::read(path, layout)?.1
-    };
-    Ok(vec![format!(
-        "sparkflash convert inspect {}: {} rank {}/{}, {} weights{} from {}, data_offset={}, padded_data_bytes={}, header_hash={:#018x}, file_digest={:#018x}, weights_verified={verify_weights}",
-        path.display(),
-        index.model,
-        index.rank,
-        index.world,
-        index.slots.len(),
-        index.extra.shown(),
-        index.source,
-        preamble.data_offset,
-        preamble.padded_data_bytes,
-        preamble.header_hash,
-        index.file_digest,
-    )])
-}
-
 fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String> {
-    let (preamble, index): (_, Value) = read_index(path)?;
+    let (_, index): (_, Value) = read_index(path)?;
     let model = index.get("model").and_then(Value::as_str);
-    // The crystal's walk format (`WalkSpecs`) has no writer in this build: GLM converts on the
-    // base now, so a file from that format is refused by name rather than read with its
-    // selftest type from a crate that is on its way out.
-    if model == Some(Nvfp4Scalars::MODEL) {
-        return inspect_slot_file::<Nvfp4Scalars>(path, preamble, verify_weights);
-    }
-    if model == Some(DynamicRecords::MODEL) {
-        return inspect_slot_file::<DynamicRecords>(path, preamble, verify_weights);
-    }
-    // Inkling-2's plan-ordered format went with its crate: its family converts on the base now,
-    // so a file from that format is refused by name rather than misread as the base's.
-    if model == Some(RETIRED_INKLING_MODEL) {
+    // The base's rank index names no model. A walk-ordered index that does is from a retired
+    // crate's format (Qwen3.8's, Inkling-2's or the shared dynamic walk's, doc 11 C-del and
+    // C3a): nothing serves from it, so it is refused by name rather than misread as the base's.
+    if let Some(model) = model {
         return Err(format!(
-            "{} is an Inkling-2 rank file in the retired plan-ordered format; reconvert the checkpoint (sparkflash convert), which writes the base's ranks",
+            "{} is a rank file in a retired format (its index names the model {model:?}), which \
+             nothing serves from; reconvert the checkpoint (sparkflash convert), which writes \
+             the base's ranks",
             path.display()
         ));
     }
@@ -584,7 +352,7 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
         verify_converted_file(path)?;
     }
     Ok(vec![format!(
-        "sparkflash convert inspect {}: rank {}/{}, {} tensors ({} B12x, {} 640-padded MoE), data_offset={}, allocated_bytes={}, padded_data_bytes={}, header_hash={:#018x}, file_digest={:#018x}, weights_verified={verify_weights}",
+        "sparkflash convert inspect {}: rank {}/{}, {} tensors ({} B12x, {} 640-padded MoE), data_offset={}, allocated_bytes={}, padded_data_bytes={}, header_hash={:#018x}, file_digest={:#018x}, weights_verified={verify_weights}, plan_hash={:#018x}, layout_digest={:#018x}",
         path.display(),
         header.rank,
         header.world,
@@ -596,6 +364,8 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
         header.padded_data_bytes,
         preamble.header_hash,
         header.file_digest,
+        header.plan_hash,
+        header.layout_digest(),
     )])
 }
 
@@ -603,6 +373,28 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
+    /// configurations: the base writes their tensors from the layout).
+    const QWEN_TINY: &str =
+        include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny/config.json");
+    const QWEN_TINY_FP8: &str =
+        include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny-fp8/config.json");
+
+    /// Write a tiny Qwen3.8 checkpoint into `directory`: `document` with its `text_config`
+    /// fields overridden, every tensor its layout plans (`write_described_checkpoint`).
+    fn qwen_tiny(directory: &std::path::Path, document: &str, overrides: &[(&str, u64)]) {
+        let mut config: serde_json::Value =
+            serde_json::from_str(document).expect("the tiny parses");
+        for (field, value) in overrides {
+            config["text_config"][*field] = (*value).into();
+        }
+        fs::write(directory.join("config.json"), config.to_string()).expect("the config writes");
+        let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory)
+            .expect("the tiny Qwen parses");
+        sparkflash_engine::checkpoint::write_described_checkpoint(directory, &architecture, 7, 1)
+            .expect("the tiny writes");
+    }
 
     fn write_tiny_safetensors(dir: &Path) {
         let tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
@@ -659,6 +451,13 @@ mod tests {
         }
         let index_text = format!("{{\"metadata\":{{}},\"weight_map\":{{{weight_map}}}}}");
         fs::write(dir.join("model.safetensors.index.json"), index_text).expect("write index");
+        // The released configuration, so each tensor is planned by the class its layout row
+        // states (doc 11 W2b): a checkpoint with no description has no rows.
+        fs::write(
+            dir.join("config.json"),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
+        )
+        .expect("write config.json");
     }
 
     #[test]
@@ -684,6 +483,8 @@ mod tests {
         let inspect_lines = run_lines(&["--inspect", rank0.to_str().unwrap(), "--verify-weights"])
             .expect("inspect rank 0");
         assert!(inspect_lines[0].contains("weights_verified=true"));
+        assert!(inspect_lines[0].contains("plan_hash=0x"));
+        assert!(inspect_lines[0].contains("layout_digest=0x"));
     }
 
     /// `--base` sends a Qwen checkpoint through the base's converter (W1): the base's rank files
@@ -692,16 +493,17 @@ mod tests {
     #[test]
     fn base_converts_a_qwen_checkpoint_through_the_base_converter() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
-            num_key_value_heads: 4,
-            linear_num_key_heads: 4,
-            linear_num_value_heads: 4,
-            // The MTP stage's FP8 experts split in 128-row tiles (doc 09 D1): two ranks need two.
-            moe_intermediate_size: 256,
-            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
-        };
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
-            .expect("the fixture writes");
+        // The MTP stage's FP8 experts split in 128-row tiles (doc 09 D1): two ranks need two.
+        qwen_tiny(
+            directory.path(),
+            QWEN_TINY,
+            &[
+                ("num_key_value_heads", 4),
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 4),
+                ("moe_intermediate_size", 256),
+            ],
+        );
         let output = tempfile::tempdir().expect("an output directory");
         let lines = run_lines(&[
             "--checkpoint",
@@ -744,9 +546,8 @@ mod tests {
     /// rank-file layout, is refused by name rather than accepted and dropped.
     #[test]
     fn an_inkling_checkpoint_converts_through_the_base_converter() {
-        const CONFIG: &str = include_str!(
-            "../../sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
-        );
+        const CONFIG: &str =
+            include_str!("../../sparkflash-engine/tests/fixtures/inkling-tiny/config.json");
         const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let directory = tempfile::tempdir().expect("a temporary directory");
         // The tiny's 32-wide experts hold one MXFP8 scale column a down row, which no split
@@ -759,7 +560,7 @@ mod tests {
             .expect("the groups write");
         let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory.path())
             .expect("Inkling parses");
-        sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint(
+        sparkflash_engine::checkpoint::write_described_checkpoint(
             directory.path(),
             &architecture,
             7,
@@ -810,31 +611,83 @@ mod tests {
         );
     }
 
-    /// A checkpoint whose `config.json` names Qwen4-Exp is the Qwen pack's to convert: TP=1 by
-    /// default, and one file a rank of the world `--tp-world-size` names. `--inspect` reads a
-    /// rank file by the model and layout its own index names.
+    /// The Qwen3.8 NVFP4 release converts through the base's converter (doc 11 C1): its
+    /// registration names the base, so the rank file is the base's, with its plan hash.
     #[test]
-    fn a_qwen_checkpoint_and_rank_file_go_to_the_qwen_pack() {
+    fn the_qwen_nvfp4_release_converts_on_the_base() {
         let directory = tempfile::tempdir().expect("a temporary directory");
-        // Four heads, four key-value heads and a 128-wide expert split over 1, 2 and 4 ranks.
-        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
-            num_key_value_heads: 4,
-            linear_num_key_heads: 4,
-            linear_num_value_heads: 4,
-            moe_intermediate_size: 128,
-            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
-        };
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
-            .expect("the fixture writes");
+        qwen_tiny(
+            directory.path(),
+            QWEN_TINY,
+            &[
+                ("num_key_value_heads", 4),
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 4),
+            ],
+        );
         let output = tempfile::tempdir().expect("an output directory");
         let lines = run_lines(&[
             "--checkpoint",
             directory.path().to_str().unwrap(),
             "--output-dir",
             output.path().to_str().unwrap(),
+            "--tp-world-size",
+            "1",
         ])
-        .expect("the Qwen fixture converts");
-        assert!(lines[0].contains("qwen4-exp rank 0/1"), "{}", lines[0]);
+        .expect("the NVFP4 fixture converts on the base");
+        assert!(
+            lines[0].starts_with("sparkflash convert: rank 0/1: wrote"),
+            "{}",
+            lines[0]
+        );
+        let file = output.path().join("rank-0-of-1.bin");
+        let inspected =
+            run_lines(&["--inspect", file.to_str().unwrap()]).expect("the base rank file inspects");
+        assert!(inspected[0].contains("plan_hash="), "{}", inspected[0]);
+    }
+
+    /// The Qwen3.8 FP8 release converts through the base's converter too (doc 11 C2a): the rank
+    /// files are the base's at the world `--tp-world-size` names, the retired padding flag and a
+    /// world of no ranks are refused by name, and a rank outside the world is refused.
+    #[test]
+    fn the_qwen_fp8_release_converts_on_the_base() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        // Four heads, four key-value heads and a 256-wide expert split over 1 and 2 ranks of
+        // whole 128-column FP8 tiles.
+        qwen_tiny(
+            directory.path(),
+            QWEN_TINY_FP8,
+            &[
+                ("num_key_value_heads", 4),
+                ("linear_num_key_heads", 4),
+                ("linear_num_value_heads", 4),
+                ("moe_intermediate_size", 256),
+            ],
+        );
+        let output = tempfile::tempdir().expect("an output directory");
+        let lines = run_lines(&[
+            "--checkpoint",
+            directory.path().to_str().unwrap(),
+            "--output-dir",
+            output.path().to_str().unwrap(),
+            "--tp-world-size",
+            "1",
+        ])
+        .expect("the FP8 fixture converts on the base");
+        assert!(
+            lines[0].starts_with("sparkflash convert: rank 0/1: wrote"),
+            "{}",
+            lines[0]
+        );
+        let file = output.path().join("rank-0-of-1.bin");
+        let inspected = run_lines(&["--inspect", file.to_str().unwrap(), "--verify-weights"])
+            .expect("the base rank file inspects");
+        assert!(inspected[0].contains("plan_hash="), "{}", inspected[0]);
+        assert!(
+            inspected[0].contains("weights_verified=true"),
+            "{}",
+            inspected[0]
+        );
         let error = run_lines(&[
             "--checkpoint",
             directory.path().to_str().unwrap(),
@@ -842,18 +695,8 @@ mod tests {
             output.path().to_str().unwrap(),
             "--no-pad-moe-640",
         ])
-        .expect_err("Qwen4-Exp has no 640-wide padding");
-        assert!(error.contains("this checkpoint is Qwen4-Exp"), "{error}");
-        let file = output.path().join("rank-0-of-1.bin");
-        assert!(file.is_file());
-        let inspected = run_lines(&["--inspect", file.to_str().unwrap(), "--verify-weights"])
-            .expect("the rank file inspects");
-        assert!(inspected[0].contains("qwen4-exp"), "{}", inspected[0]);
-        assert!(
-            inspected[0].contains("weights_verified=true"),
-            "{}",
-            inspected[0]
-        );
+        .expect_err("the retired padding flag is refused by name");
+        assert!(error.contains("--no-pad-moe-640 is retired"), "{error}");
 
         let sharded = tempfile::tempdir().expect("a sharded output directory");
         let lines = run_lines(&[
@@ -867,7 +710,8 @@ mod tests {
             "1",
         ])
         .expect("rank 1 of 2 converts");
-        assert!(lines[0].contains("qwen4-exp rank 1/2"), "{}", lines[0]);
+        assert!(lines[0].contains("rank 1/2"), "{}", lines[0]);
+        assert!(sharded.path().join("rank-1-of-2.bin").is_file());
         let error = run_lines(&[
             "--checkpoint",
             directory.path().to_str().unwrap(),
@@ -890,19 +734,6 @@ mod tests {
             "1,2",
         ])
         .expect_err("rank 2 of a world of 2");
-        assert!(
-            error.contains("Qwen4-Exp: rank 2 is outside world_size 2"),
-            "{error}"
-        );
-        let rank = sharded.path().join("rank-1-of-2.bin");
-        assert!(rank.is_file());
-        let inspected = run_lines(&["--inspect", rank.to_str().unwrap(), "--verify-weights"])
-            .expect("the sharded rank file inspects");
-        assert!(inspected[0].contains("rank 1/2"), "{}", inspected[0]);
-        assert!(
-            inspected[0].contains("weights_verified=true"),
-            "{}",
-            inspected[0]
-        );
+        assert!(error.contains("rank 2"), "{error}");
     }
 }

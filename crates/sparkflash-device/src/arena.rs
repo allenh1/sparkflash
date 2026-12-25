@@ -48,9 +48,6 @@ use serde::{Deserialize, Serialize};
 use sparkflash_kernels::cuda_driver::{
     Cuda, Deviceptr, DirectReadReport, HostMapped, RegisteredMmap, read_file_parallel_into_slice,
 };
-use sparkflash_kernels::mxfp4_ref::{
-    MOE_SCALE_BYTES_PER_ROW, MOE_STORED_CODE_ROW, MOE_STORED_SCALE_ROW, MOE_WEIGHT_BYTES_PER_ROW,
-};
 use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
 
 use crate::resident::{Placement, ResidentGroup, ResidentPlan, ResidentShard};
@@ -108,7 +105,8 @@ pub enum TensorLayout {
     /// The B12x micro-tile order the dense FP8 kernels walk, applied once at load.
     B12x,
     /// Routed MoE down-projection (`w2`) padded to the 640-wide K layout (`320` packed weight
-    /// bytes or `20` E8M0 scale bytes per output row).
+    /// bytes or `20` E8M0 scale bytes per output row). Retired (doc 11 W3a): nothing writes it,
+    /// and it stays only so an old file's header reads and is refused by name.
     MoePadded640,
     /// A tiled share's read rows with the zero fill past them ([crate::resident::ShareFill]).
     PaddedShare,
@@ -761,6 +759,27 @@ impl ResidentArena {
         self.slices.get(name)
     }
 
+    /// Names `target`'s slice a second time as `alias`: one stored matrix two names read, such as
+    /// a head tied to its embedding. The slice keeps its own name, so a check against the plan
+    /// still finds the tensor that was stored.
+    ///
+    /// # Errors
+    /// An `alias` the arena already holds, or a `target` it does not.
+    pub fn alias(&mut self, alias: &str, target: &str) -> Result<(), String> {
+        if self.slices.contains_key(alias) {
+            return Err(format!(
+                "{alias}: the arena already holds it, so it cannot name {target}"
+            ));
+        }
+        let slice = self
+            .slices
+            .get(target)
+            .cloned()
+            .ok_or_else(|| format!("{alias}: the arena holds no {target} for it to name"))?;
+        self.slices.insert(alias.to_owned(), slice);
+        Ok(())
+    }
+
     /// One tensor's device pointer.
     #[must_use]
     pub fn device_ptr(&self, name: &str) -> Option<Deviceptr> {
@@ -884,6 +903,10 @@ pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
 
 /// The resident groups whose device kernels walk B12x tiles: the attention projections and the
 /// shared expert. Every other group keeps its stored rows, whatever its format.
+///
+/// The group is the layout row's statement ([crate::resident::layout_class]), so this reads which
+/// body the row says reads the tensor, not its name: an MTP stage's projections are filed
+/// as attention and shared-expert rows and tiled, its heads as `mtp-heads` and read stored.
 #[must_use]
 pub fn b12x_group(group: ResidentGroup) -> bool {
     matches!(
@@ -974,71 +997,6 @@ pub fn untile_b12x(tiled: &[u8], cols: usize, inner: usize) -> Result<Vec<u8>, S
         }
     }
     Ok(raw)
-}
-
-/// Whether a resident tensor is a routed MoE down-projection (`w2.weight` or `w2.scale`) that
-/// `sparkflash convert` pre-pads to the 640-wide K layout (`320` packed weight bytes or `20` E8M0
-/// scale bytes per output row).
-///
-/// Returns `Some((rows, unpadded_row_bytes, padded_row_bytes))`.
-#[must_use]
-pub fn moe_padded_640_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
-    if planned.group != ResidentGroup::ExpertsRow {
-        return None;
-    }
-    let [rows, row_bytes] = planned.shard_shape.as_slice() else {
-        return None;
-    };
-    if *rows == 0 {
-        return None;
-    }
-    if planned.name.ends_with(".w2.weight")
-        && planned.dtype == "I8"
-        && *row_bytes == MOE_STORED_CODE_ROW
-    {
-        return Some((*rows, MOE_STORED_CODE_ROW, MOE_WEIGHT_BYTES_PER_ROW));
-    }
-    if planned.name.ends_with(".w2.scale")
-        && planned.dtype == "F8_E8M0"
-        && *row_bytes == MOE_STORED_SCALE_ROW
-    {
-        return Some((*rows, MOE_STORED_SCALE_ROW, MOE_SCALE_BYTES_PER_ROW));
-    }
-    None
-}
-
-/// Pads each row of a routed MoE down-projection shard (`w2.weight` or `w2.scale`) from its
-/// stored 576-wide K row (`288` code bytes or `18` scale bytes) to the 640-wide K row (`320` code
-/// bytes or `20` scale bytes) expected by `b12x_mxfp4_moe_sm121`.
-///
-/// # Errors
-/// Returns an error if `raw.len() != rows * unpadded_row_bytes` or `padded_row_bytes < unpadded_row_bytes`.
-pub fn pad_moe_rows_640(
-    raw: &[u8],
-    rows: usize,
-    unpadded_row_bytes: usize,
-    padded_row_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if padded_row_bytes < unpadded_row_bytes {
-        return Err(format!(
-            "pad_moe_rows_640: padded_row_bytes {padded_row_bytes} < unpadded_row_bytes {unpadded_row_bytes}"
-        ));
-    }
-    let expected = rows.saturating_mul(unpadded_row_bytes);
-    if raw.len() != expected {
-        return Err(format!(
-            "pad_moe_rows_640: expected {expected} bytes ({rows} x {unpadded_row_bytes}), got {}",
-            raw.len()
-        ));
-    }
-    let mut out = vec![0u8; rows.saturating_mul(padded_row_bytes)];
-    for row in 0..rows {
-        let src_start = row * unpadded_row_bytes;
-        let dst_start = row * padded_row_bytes;
-        out[dst_start..dst_start + unpadded_row_bytes]
-            .copy_from_slice(&raw[src_start..src_start + unpadded_row_bytes]);
-    }
-    Ok(out)
 }
 
 /// Orders a group's tensor indices so that every `.weight` tensor is immediately followed by its

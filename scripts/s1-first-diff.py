@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DEBUGGER, not a gate (D55): the S1 device arm's attribution report - the FIRST differing layer.
+"""DEBUGGER, not a gate (D55: teacher-forced, relative gate bars): the S1 device arm's attribution report - the FIRST differing layer.
 
 Use this when `scripts/numerical-gate.sh` has already failed, or when a slice claims bit identity
 and you need the layer that broke. It judges no row: the amended gate (D54/D55) is what decides a

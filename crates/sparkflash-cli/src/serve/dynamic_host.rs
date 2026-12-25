@@ -15,11 +15,12 @@
 //! The dynamic host backend: a model-independent reference forward over the parts the dynamic
 //! path supports.
 //!
-//! A checkpoint that is not one of the released presets is served on the device by the shared
-//! dense arm (`sparkflash_model_dense`) when it is the dense grouped-query decoder that arm
-//! executes; everything else, and an operator who opts out (`SPARKFLASH_DENSE_DEVICE=0`), lands
-//! here. This module is the honest host path the issue allows when a device serve is unavailable,
-//! and the reference the dense arm's per-layer parity report is taken against: it runs [Architecture]'s layer walk over a [WeightSource] with f32 arithmetic, on the CPU. It
+//! A checkpoint that is not one of the released presets serves on the base when its derived
+//! layout opens there (doc 11 C3); one the base refuses, and an operator who opts out
+//! (`SPARKFLASH_DENSE_DEVICE=0`), lands here. This module is the honest host path the issue allows
+//! when a device serve is unavailable, and the reference the base's parity gate is taken against
+//! (`tests/base_parity.rs`): it runs [Architecture]'s layer walk over a [WeightSource] with f32
+//! arithmetic, on the CPU. It
 //! is a correctness and bring-up path, not a performance claim; every weight is read per step, so
 //! it is meant for the tiny synthetic checkpoints the zero-code test writes.
 //!
@@ -30,7 +31,7 @@
 
 use std::sync::Arc;
 
-use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, Score};
+use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, OutputGate, Score};
 use sparkflash_model::{
     Architecture, BackendError, ModelBackend, ModelDescriptor, ModelSession, Sampling, StepOutput,
 };
@@ -204,10 +205,18 @@ fn validate_shapes(
                     o,
                     q_norm,
                     k_norm,
+                    g: _,
                 },
             ) => {
                 let heads = layer.attention.heads;
                 let head_dim = layer.attention.head_dim;
+                if let Some(gate @ (OutputGate::OwnHeads | OutputGate::OwnChannels)) = output_gate {
+                    return Err(format!(
+                        "layer {layer_index} gates its output from a projection of its own ({}); \
+                         this host path runs Qwen's query-carried gate only",
+                        gate.name()
+                    ));
+                }
                 if heads == 0 || head_dim == 0 || *kv_heads == 0 {
                     return Err(format!(
                         "layer {layer_index} has an empty GQA geometry: heads={heads}, kv_heads={kv_heads}, head_dim={head_dim}"
@@ -218,7 +227,8 @@ fn validate_shapes(
                         "layer {layer_index} has {heads} query heads and {kv_heads} key/value heads, which do not divide"
                     ));
                 }
-                let query_width = heads * head_dim * if *output_gate { 2 } else { 1 };
+                let gated = *output_gate == Some(OutputGate::QueryChannels);
+                let query_width = heads * head_dim * if gated { 2 } else { 1 };
                 let kv_width = *kv_heads * head_dim;
                 check(q, &[query_width, hidden])?;
                 check(k, &[kv_width, hidden])?;
@@ -469,7 +479,7 @@ impl HostSession {
                         names,
                         &layer.attention,
                         *kv_heads,
-                        *output_gate,
+                        *output_gate == Some(OutputGate::QueryChannels),
                         &attention_input,
                         cache,
                         self.position,
@@ -717,6 +727,7 @@ fn gqa_attention(
         o,
         q_norm,
         k_norm,
+        ..
     } = &names.attention
     else {
         return Err("a GQA layer carries another attention's tensors".to_owned());
@@ -1382,7 +1393,7 @@ mod tests {
         let attention = Attention {
             kind: AttentionKind::Gqa {
                 kv_heads,
-                output_gate: true,
+                output_gate: Some(OutputGate::QueryChannels),
             },
             heads,
             head_dim,
@@ -1392,6 +1403,7 @@ mod tests {
                 rotated_dims: head_dim,
                 scaling: None,
                 mrope_section: None,
+                mrope_interleaved: false,
             },
             compression: None,
             indexer: None,
@@ -1405,6 +1417,7 @@ mod tests {
                 o: "o".to_owned(),
                 q_norm: Some("q_norm".to_owned()),
                 k_norm: Some("k_norm".to_owned()),
+                g: None,
             },
             post_norm: "post_norm".to_owned(),
             ffn: FfnNames::Dense(ExpertNames {

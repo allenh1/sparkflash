@@ -165,7 +165,8 @@ pub struct AppState {
     fixed_time_unix: Option<u64>,
     max_logprobs: usize,
     sse_keep_alive: Option<Duration>,
-    tokenizer: Option<Arc<dyn PromptCodec>>,
+    /// The prompt codec every route sizes and tokenizes its prompt through (doc 11 P6).
+    codec: Arc<dyn PromptCodec>,
     api_key: Option<Arc<str>>,
     cors: Option<CorsConfig>,
     device_token_source: Option<Arc<dyn DeviceTokenSource>>,
@@ -186,12 +187,22 @@ pub struct AppState {
     numerics: Option<Arc<NumericsIdentity>>,
     /// The advertised knobs with the values this process resolved, for the card's `settings`.
     settings: Arc<[sparkflash_model::settings::Resolved]>,
+    /// The format the served model writes its replies in (doc 11 T1). The router parses DSML
+    /// itself and only for a DSML reply; every other format is a layer around [Self::engine].
+    reply: crate::reply::Reply,
+    /// How a request's unnamed sampling members are filled (the request, then generation_config, then DeepSeek's defaults, D174).
+    sampling: Arc<sparkflash_model::SamplingPolicy>,
+    /// How a video or audio content part is treated (doc 11 V2): refused by name unless
+    /// the operator opts out.
+    media: crate::media::MediaPolicy,
 }
 
 impl AppState {
-    /// Builds state around an engine with a fresh metric registry.
+    /// Builds state around an engine and the checkpoint's prompt codec, with a fresh metric
+    /// registry. The router has no prompt path of its own (doc 11 P6): a test that serves no
+    /// checkpoint passes [crate::MockCodec].
     #[must_use]
-    pub fn new(engine: Arc<dyn InferenceEngine>) -> Self {
+    pub fn new(engine: Arc<dyn InferenceEngine>, codec: Arc<dyn PromptCodec>) -> Self {
         let model = Arc::new(ModelDescriptor::for_id(engine.model_id()));
         Self {
             engine,
@@ -202,7 +213,7 @@ impl AppState {
             fixed_time_unix: None,
             max_logprobs: crate::server::DEFAULT_MAX_LOGPROBS,
             sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
-            tokenizer: None,
+            codec,
             api_key: None,
             cors: Some(CorsConfig::any()),
             device_token_source: None,
@@ -213,7 +224,60 @@ impl AppState {
             build_id: Some(crate::build::id().into()),
             numerics: None,
             settings: Arc::from(Vec::new()),
+            reply: crate::reply::Reply::router_default(),
+            sampling: Arc::default(),
+            media: crate::media::MediaPolicy::REFUSE,
         }
+    }
+
+    /// Treats video and audio content parts under `policy` (doc 11 V2): every serve path
+    /// installs [crate::media::MediaPolicy::from_env]; the default refuses them.
+    #[must_use]
+    pub const fn with_media(mut self, policy: crate::media::MediaPolicy) -> Self {
+        self.media = policy;
+        self
+    }
+
+    /// How video and audio content parts are treated.
+    #[must_use]
+    pub const fn media(&self) -> crate::media::MediaPolicy {
+        self.media
+    }
+
+    /// Fills a request's unnamed sampling members from `policy`: the served checkpoint's stated
+    /// defaults and its card's thinking recipe (doc 11 G2/G3, D174: sampling defaults: request, generation_config, DeepSeek's).
+    ///
+    /// Every serve path installs the served model's policy here. A state that installs none
+    /// serves the defaults every model shares (temperature 1, top_p 1, top_k 0) with no recipe,
+    /// which is vLLM's reading of a request with no checkpoint defaults.
+    #[must_use]
+    pub fn with_sampling(mut self, policy: Arc<sparkflash_model::SamplingPolicy>) -> Self {
+        self.sampling = policy;
+        self
+    }
+
+    /// The sampling policy requests are resolved with.
+    #[must_use]
+    pub fn sampling(&self) -> &sparkflash_model::SamplingPolicy {
+        &self.sampling
+    }
+
+    /// Serves `reply`: the engine is read through its format's layer, and the router parses
+    /// DSML only when `reply` is DSML. `layer` says what the engine already splits itself.
+    ///
+    /// Every serve path names its reply here; a state that names none parses DSML at the router,
+    /// as DeepSeek's serving always has.
+    #[must_use]
+    pub fn with_reply(mut self, reply: crate::reply::Reply, layer: crate::reply::Layer) -> Self {
+        self.engine = reply.layer(self.engine, layer);
+        self.reply = reply;
+        self
+    }
+
+    /// The format the served model's replies are read in.
+    #[must_use]
+    pub fn reply(&self) -> crate::reply::Reply {
+        self.reply
     }
 
     /// Records the checkpoint path this process loaded, for the model card.
@@ -224,7 +288,7 @@ impl AppState {
     /// Every `AppState` a serve command builds must call this: the reference engine, the host
     /// TP=4 path (`run_tp4`) and the device TP=4 path (`serve/device.rs`) each construct their own
     /// state, and a site that forgets reports the released model id for a served finetune
-    /// (DECISIONS.md D38, D61). The build identity needs no such call: [Self::new] starts at the
+    /// (vLLM parity only on the same weights, D38; the card names the weights that answered, D61). The build identity needs no such call: [Self::new] starts at the
     /// commit `build.rs` embedded, and [Self::with_build_id] only replaces it when an operator
     /// names one.
     #[must_use]
@@ -344,22 +408,11 @@ impl AppState {
         self
     }
 
-    /// Attaches the checkpoint tokenizer and V4.1 chat template.
-    ///
-    /// A production `sparkflash serve` always attaches one, so /v1/completions prompt text
-    /// becomes the checkpoint's token ids and /v1/chat/completions renders the released
-    /// server's template. Leaving it off keeps the Milestone 1 placeholder path that the
-    /// weight-free router tests pin (`prompt.rs`).
+    /// The prompt codec: the checkpoint's template or dialect, its tokenizer and its image front
+    /// end.
     #[must_use]
-    pub fn with_tokenizer(mut self, tokenizer: Arc<dyn PromptCodec>) -> Self {
-        self.tokenizer = Some(tokenizer);
-        self
-    }
-
-    /// The attached tokenizer seam, if any.
-    #[must_use]
-    pub fn tokenizer(&self) -> Option<&Arc<dyn PromptCodec>> {
-        self.tokenizer.as_ref()
+    pub fn codec(&self) -> &Arc<dyn PromptCodec> {
+        &self.codec
     }
 
     /// Pins the `created`/`created_at` timestamp so tests can assert exact bytes.
@@ -496,6 +549,16 @@ impl AppState {
         &self.model.id
     }
 
+    /// The engine's cluster telemetry under the served card's id and window: the router, not
+    /// the engine, owns what the model is called and how long a sequence it serves (doc 11 S4).
+    #[must_use]
+    pub fn cluster_stats(&self) -> crate::engine::ClusterStatsSnapshot {
+        let mut snapshot = self.engine.cluster_stats();
+        snapshot.model.clone_from(&self.model.id);
+        snapshot.max_seq_len = self.max_seq_len();
+        snapshot
+    }
+
     /// The maximum sequence length this process serves.
     ///
     /// SPARK_MAX_SEQ_LEN still overrides the descriptor's context, but only within that model's
@@ -548,41 +611,37 @@ mod tests {
 
     #[test]
     fn ids_are_monotonic_and_deterministic() {
-        let state = AppState::new(Arc::new(MockEngine::new("m")));
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.next_id("chatcmpl-dsv41-"), "chatcmpl-dsv41-00000000");
         assert_eq!(state.next_id("chatcmpl-dsv41-"), "chatcmpl-dsv41-00000001");
     }
 
     #[test]
     fn fixed_time_overrides_the_wall_clock() {
-        let state = AppState::new(Arc::new(MockEngine::new("m"))).with_fixed_time(1_700_000_000);
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
+            .with_fixed_time(1_700_000_000);
         assert_eq!(state.now_unix(), 1_700_000_000);
     }
 
     #[test]
     fn the_default_descriptor_takes_its_id_from_the_engine() {
-        let state = AppState::new(Arc::new(MockEngine::new("m")));
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.model_id(), "m");
         assert_eq!(state.descriptor().id, "m");
-        assert_eq!(
-            state.descriptor().context_tokens,
-            sparkflash_model::V41_CONTEXT_TOKENS
-        );
-        assert_eq!(
-            state.max_output_tokens(),
-            sparkflash_model::V41_MAX_OUTPUT_TOKENS
-        );
+        assert_eq!(state.descriptor().context_tokens, 1_048_576);
+        assert_eq!(state.max_output_tokens(), 393_216);
     }
 
     #[test]
     fn the_build_identity_defaults_to_the_embedded_commit_and_an_override_replaces_it() {
-        let state = AppState::new(Arc::new(MockEngine::new("m")));
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec));
         assert_eq!(state.build_id(), Some(crate::build::id().as_str()));
         // The serve paths pass the optional SPARKFLASH_BUILD_ID override; unset is `None`, which
         // must keep the embedded commit rather than clear it.
-        let state = AppState::new(Arc::new(MockEngine::new("m"))).with_build_id(None);
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
+            .with_build_id(None);
         assert_eq!(state.build_id(), Some(crate::build::id().as_str()));
-        let state = AppState::new(Arc::new(MockEngine::new("m")))
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
             .with_build_id(Some("operator-build".to_owned()));
         assert_eq!(state.build_id(), Some("operator-build"));
     }
@@ -597,14 +656,14 @@ mod tests {
             weights_id: "tiny-dense".to_owned(),
             context_tokens: 4096,
             max_output_tokens: 1024,
-            vocab_size: 32_000,
+            vocab_size: Some(32_000),
             capabilities: Default::default(),
         };
-        let state = AppState::new(Arc::new(MockEngine::new("m")))
+        let state = AppState::new(Arc::new(MockEngine::new("m")), Arc::new(crate::MockCodec))
             .with_model_descriptor(Arc::new(descriptor));
         assert_eq!(state.model_id(), "tiny-dense");
         assert_eq!(state.max_seq_len(), 4096);
         assert_eq!(state.max_output_tokens(), 1024);
-        assert_eq!(state.descriptor().vocab_size, 32_000);
+        assert_eq!(state.descriptor().vocab_size, Some(32_000));
     }
 }

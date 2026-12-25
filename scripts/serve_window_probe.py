@@ -689,7 +689,7 @@ def write_fallback_evidence(arc_dir: str, result: dict, window: dict, base_url: 
         "## What this does not claim",
         "",
         "No device token was served: this is the refusal path. The window is UNMEASURED for",
-        "serving purposes (m1y34 is a measured perf row, not an accepted D41 claim), and no",
+        "serving purposes (m1y34 is a measured perf row, not an accepted parity claim), and no",
         "tok/s, TTFT or certified-token claim is made.",
         "",
     ]

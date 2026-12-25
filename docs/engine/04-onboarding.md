@@ -321,7 +321,7 @@ concurrency or at one request, and each arm's report records the numbers. The sh
 the typed operands and their `compile_fail` pins stay, and DeepSeek's `opt_gemv_mma` path is the
 one tensor-core decode in service.
 
-One rule still comes with the shared bodies, learned on Qwen (D68): **where a few-row body runs, a
+One rule still comes with the shared bodies, learned on Qwen (D68: every Qwen3.8 forward on the tensor-core image): **where a few-row body runs, a
 part has one arithmetic image per precision, and it is the tile's.** A few-row body may be a
 different kernel, but it must reproduce the tile's bits, and the generated tests in mechanism 6
 check it. The row GEMV is the reference arithmetic every such route is measured against.
@@ -543,8 +543,9 @@ The order puts speed for the next model first (phases 1, 3, 4), then the approve
 #### Phase 0: the gap table
 
 `sparkflash arms --ledger` generated this table at the phase-0 tip; it opens no device. The rows
-are `sparkflash_model::ARM_LEDGERS`, the same declaration each arm's `FusedArm::ledger` returns
-at boot, and an arm that leaves a row out is refused at boot. Paste the command's output here
+are the ledger files the binary carries (`models/ledgers/*.toml` since doc 11 S2b; then the
+`ARM_LEDGERS` table), the same declaration a serve prints at boot, and a ledger that leaves a row
+out is refused. Paste the command's output here
 when a row changes.
 
 | arm | numerics | lanes | chunked prefill | tensor-core prompt | tensor-core decode | drafting | joint rounds | multi-token runs | prefix reuse | rewind | stored-format arithmetic | group |
@@ -615,8 +616,8 @@ forgotten site is a compile error.
 `sparkflash_model::ARMS` is now the serving-arm table: eight entries (DeepSeek, Qwen NVFP4,
 Qwen FP8, Qwen3.6-35B-A3B, GLM, Dory, Inkling, and the shared dense arm). Each `Arm` supplies
 the console name and served model id, its registry weight selectors, the `model_type` spellings its carried profile
-answers for, the profile TOML, the default context, its ledger declaration (reusing
-`ARM_LEDGERS`), the tokenizer/chat-template id, and the conversion defaults. `sparkflash arms
+answers for, the profile TOML, the default context, its ledger declaration (then
+`ARM_LEDGERS`, now `models/ledgers/*.toml`), the tokenizer/chat-template id, and the conversion defaults. `sparkflash arms
 --list` prints that table; `--ledger` is unchanged. `MODELS` stays the registry, and a test
 holds every arm's selectors to it.
 

@@ -27,10 +27,11 @@
 //! in the exact device arena layout:
 //!
 //! - Dense FP8 weights are already B12x-tiled (`TensorLayout::B12x`).
-//! - Routed MoE down-projection (`w2`) weights and scales are already padded to the 640-wide K
-//!   layout (`320` packed FP4 bytes and `20` E8M0 scale bytes per output row,
-//!   `TensorLayout::MoePadded640`), eliminating the "+25.2 GiB/rank boot repack" noted in
-//!   `resident_weights.rs`.
+//! - Routed MoE down-projection (`w2`) weights and scales are held at their stored width (`288`
+//!   packed FP4 bytes and `18` E8M0 scale bytes per output row), which the stored-row combine
+//!   kernel reads directly. The 640-wide padding the converter once wrote
+//!   (`TensorLayout::MoePadded640`) is retired (doc 11 W3a): a file that holds it is refused at
+//!   load, by name, and is reconverted.
 //! - Scales are stored immediately next to their weights (`foo.weight` followed by `foo.scale`).
 //! - A small index (`name -> offset, length, layout, digest`) and `header_hash` + `file_digest`
 //!   sit in a 4096-byte-aligned header block at the start of the file.
@@ -56,14 +57,14 @@ pub use sparkflash_weights::rank_file::{
     read_index,
 };
 use sparkflash_weights::rank_file::{
-    FNV_OFFSET, PayloadDigest, RankFileWriter, data_offset_for, fold_digest, verify_payloads,
+    FNV_OFFSET, PayloadDigest, RankFileWriter, data_offset_for, fnv1a, fold_digest, verify_payloads,
 };
 use sparkflash_weights::tp::TpLayout;
 
 use crate::arena::{
     AllocationMode, ArenaAllocator, ArenaEvidence, ArenaSlice, DIRECT_CHUNK_BYTES,
     DIRECT_CONCURRENCY, GroupArena, ResidentArena, TensorLayout, align_up, b12x_layout, elapsed_ms,
-    moe_padded_640_layout, order_scales_next_to_weights, pad_moe_rows_640, tile_b12x,
+    order_scales_next_to_weights, tile_b12x,
 };
 use crate::resident::{HeaderEntry, Placement, ResidentGroup, ResidentPlan};
 
@@ -134,7 +135,8 @@ pub struct ConvertedRankHeader {
     pub data_offset: u64,
     /// Count of B12x-tiled tensors.
     pub tiled_tensors: usize,
-    /// Count of 640-wide padded MoE `w2` tensors (`w2.weight` + `w2.scale`).
+    /// Count of 640-wide padded MoE `w2` tensors. Always 0 from this converter (the padding is
+    /// retired, doc 11 W3a); a file with any is refused at load.
     pub padded_moe_tensors: usize,
     /// FNV-1a 64 digest of all tensor digests in slab order.
     pub file_digest: u64,
@@ -142,6 +144,28 @@ pub struct ConvertedRankHeader {
     pub groups: Vec<ConvertedGroupEntry>,
     /// All resident tensors in slab order (with scales immediately adjacent to their weights).
     pub tensors: Vec<ConvertedTensorEntry>,
+}
+
+impl ConvertedRankHeader {
+    /// FNV-1a 64 over the index with every value that depends on the weights' bytes set to its
+    /// placeholder: the tensor and group digests, the file digest and the data offset. Two files
+    /// with equal layout digests hold the same tensors in the same places, groups, layouts,
+    /// dtypes and shapes; unlike [`ResidentPlan::plan_hash`] it sees B12x tiling, 640 padding and
+    /// the group order.
+    #[must_use]
+    pub fn layout_digest(&self) -> u64 {
+        let mut layout = self.clone();
+        layout.file_digest = u64::MAX;
+        layout.data_offset = DATA_ALIGN_BYTES as u64;
+        for tensor in &mut layout.tensors {
+            tensor.digest = u64::MAX;
+        }
+        for group in &mut layout.groups {
+            group.digest = u64::MAX;
+        }
+        // A struct of numbers, strings and enums always serialises.
+        serde_json::to_vec(&layout).map_or(u64::MAX, |bytes| fnv1a(&bytes))
+    }
 }
 
 /// Summary of one converted rank file in `sparkflash-converted-manifest.json`.
@@ -167,7 +191,7 @@ pub struct ConvertedRankSummary {
     pub tensors: usize,
     /// B12x-tiled tensor count.
     pub tiled_tensors: usize,
-    /// 640-wide padded MoE `w2` tensor count.
+    /// 640-wide padded MoE `w2` tensor count: always 0 (the padding is retired, doc 11 W3a).
     pub padded_moe_tensors: usize,
     /// FNV-1a 64 hash of the serialized index header.
     pub header_hash: String,
@@ -186,7 +210,8 @@ pub struct ConvertedManifest {
     pub version: u32,
     /// TP world size.
     pub world_size: usize,
-    /// Whether routed MoE `w2` experts were padded to 640-wide K.
+    /// Always `false`: a routed `w2` is held at its stored width, and the 640-wide padding the
+    /// converter once wrote is retired (doc 11 W3a). Kept so a manifest keeps its shape.
     pub pad_moe_640: bool,
     /// Converted rank summaries.
     pub ranks: Vec<ConvertedRankSummary>,
@@ -219,9 +244,6 @@ pub struct ConvertOptions {
     pub world_size: usize,
     /// Specific ranks to convert (empty means all `0..world_size`).
     pub ranks: Vec<usize>,
-    /// Pad routed MoE `w2.weight` and `w2.scale` rows from 576-wide (`288`/`18` bytes) to
-    /// 640-wide (`320`/`20` bytes) during conversion (default `true`).
-    pub pad_moe_640: bool,
     /// Verify the written file digest after writing (default `true`).
     pub verify: bool,
     /// Optional `(done, total, detail)` sink for a longer conversion. The CLI prints these as
@@ -238,7 +260,6 @@ impl ConvertOptions {
             output_dir: output_dir.into(),
             world_size: 4,
             ranks: Vec::new(),
-            pad_moe_640: true,
             verify: true,
             progress: None,
         }
@@ -299,6 +320,9 @@ struct DescribedHeader {
     /// The stated rank splits by base name, each with the runs a column split's rows stack when
     /// it states several.
     splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The class each tensor's layout row states, by the name the plan reads it by
+    /// ([described_classes]).
+    classes: BTreeMap<String, crate::resident::RowClass>,
     /// The stored formats for the projections that state one (the attention path and the FFN),
     /// dense then expert.
     formats: Option<(
@@ -347,6 +371,8 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     if let Some(tensors) = sparkflash_model::layout::described_tensors(&architecture)
         .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?
     {
+        described.classes = classes_of(&tensors)
+            .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?;
         for tensor in tensors {
             let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
             use crate::resident::ShareKind;
@@ -383,7 +409,7 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
             }
             // A key/value split's rows are whole heads (a scale plane's, whole heads of blocks):
             // a rank reads the heads its query heads read, a count under the world shared.
-            // A block-scale plane's rows are blocks the heads' rows may share (doc 09 D142).
+            // A block-scale plane's rows are blocks the heads' rows may share.
             if let (TensorSplit::KvRows, Some(heads), Some(&extent)) =
                 (tensor.split, tensor.kv_heads, tensor.shape.first())
             {
@@ -403,13 +429,8 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                 };
                 described.tiles.insert(base_name.to_owned(), tile);
             }
-            let rule = match tensor.split {
-                TensorSplit::Whole => crate::shard::ShardRule::Replicated,
-                TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => {
-                    crate::shard::ShardRule::Column
-                }
-                TensorSplit::Columns => crate::shard::ShardRule::Row,
-                _ => continue,
+            let Some(rule) = crate::shard::ShardRule::stated(tensor.split) else {
+                continue;
             };
             described
                 .splits
@@ -417,6 +438,123 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
         }
     }
     Ok(described)
+}
+
+/// The class each tensor of `architecture`'s description states ([crate::resident::RowClass]),
+/// by the name the rank-file plan reads it by: its slot, else its name, and a stacked tensor's
+/// per-expert slot once per expert. A tower's tensor is [crate::resident::RowClass::Outside]; a
+/// tensor in a file of its own (a drafter's) is no name of the checkpoint and has no entry. Empty for an architecture no layout describes, so its
+/// every tensor is refused by name.
+///
+/// # Errors
+/// The description does not expand, a row states no class ([crate::resident::layout_class]), or
+/// two rows state one name as two classes.
+pub fn described_classes(
+    architecture: &sparkflash_model::Architecture,
+) -> Result<BTreeMap<String, crate::resident::RowClass>, String> {
+    let tensors = sparkflash_model::layout::described_tensors(architecture)
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    classes_of(&tensors)
+}
+
+/// [described_classes] over a description's expanded tensors.
+fn classes_of(
+    tensors: &[sparkflash_model::layout::LayoutTensor],
+) -> Result<BTreeMap<String, crate::resident::RowClass>, String> {
+    let mut classes = BTreeMap::new();
+    for tensor in tensors {
+        insert_class(&mut classes, tensor)?;
+    }
+    // A block-scaled weight's stored companions ([sparkflash_model::layout::SCALE_COMPANIONS])
+    // are planned beside it by its row: the block scale cut as its weight, a tensor-wide factor
+    // whole in its weight's group. A companion the layout states a row for keeps that row.
+    for tensor in tensors {
+        use sparkflash_model::layout::LayoutDtype;
+        if tensor.file.is_some()
+            || !matches!(tensor.dtype, LayoutDtype::Dense | LayoutDtype::Expert)
+        {
+            continue;
+        }
+        for name in planned_names(tensor) {
+            let Some(base) = name.strip_suffix(".weight") else {
+                continue;
+            };
+            let Some(crate::resident::RowClass::Filed(class)) = classes.get(&name).copied() else {
+                continue;
+            };
+            for (_, read) in sparkflash_model::layout::SCALE_COMPANIONS {
+                let companion = match class.rule {
+                    Some(_) if read != "scale" && !class.stated => {
+                        crate::resident::Classification {
+                            rule: Some(crate::shard::ShardRule::Replicated),
+                            ..class
+                        }
+                    }
+                    _ => class,
+                };
+                classes
+                    .entry(format!("{base}.{read}"))
+                    .or_insert(crate::resident::RowClass::Filed(companion));
+            }
+        }
+    }
+    Ok(classes)
+}
+
+/// The names the rank-file plan reads `tensor` by: its slot, else its name, once per expert for
+/// a per-expert slot.
+fn planned_names(tensor: &sparkflash_model::layout::LayoutTensor) -> Vec<String> {
+    use sparkflash_model::layout::SlotExperts;
+    let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
+    match tensor.slot_experts {
+        Some(SlotExperts::Stacked { experts } | SlotExperts::Shared { experts }) => (0..experts)
+            .map(|expert| base_name.replace("{expert}", &expert.to_string()))
+            .collect(),
+        None => vec![base_name.to_owned()],
+    }
+}
+
+/// `entries`, each with the class `architecture`'s description states for it
+/// ([described_classes]); a name no row states stays [crate::resident::RowClass::NoRow], which
+/// the plan refuses by name.
+///
+/// # Errors
+/// As [described_classes].
+pub fn with_described_classes(
+    architecture: &sparkflash_model::Architecture,
+    entries: impl IntoIterator<Item = HeaderEntry>,
+) -> Result<Vec<HeaderEntry>, String> {
+    let classes = described_classes(architecture)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let class = classes.get(&entry.name).copied().unwrap_or_default();
+            entry.with_class(class)
+        })
+        .collect())
+}
+
+fn insert_class(
+    classes: &mut BTreeMap<String, crate::resident::RowClass>,
+    tensor: &sparkflash_model::layout::LayoutTensor,
+) -> Result<(), String> {
+    // A tensor in a file of its own (a drafter's) is no name of the checkpoint the plan reads: its
+    // `norm.weight` is not the model's.
+    if tensor.file.is_some() {
+        return Ok(());
+    }
+    let class = crate::resident::RowClass::of(tensor).map_err(|error| error.to_string())?;
+    for name in planned_names(tensor) {
+        if let Some(other) = classes.insert(name.clone(), class)
+            && other != class
+        {
+            return Err(format!(
+                "{name}: two layout rows state it, as {other:?} and {class:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The rank splits and share tiles a checkpoint's description states, by layout slot: what the
@@ -430,6 +568,7 @@ pub fn described_shares(checkpoint_dir: &Path) -> Result<DescribedShares, String
     Ok(DescribedShares {
         splits: described.splits,
         tiles: described.tiles,
+        classes: described.classes,
     })
 }
 
@@ -440,6 +579,9 @@ pub struct DescribedShares {
     pub splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
     /// The tile each tiled share is stated in (a padded expert share or a tile run).
     pub tiles: BTreeMap<String, crate::resident::SplitTile>,
+    /// The class each tensor's layout row states, by the name the plan reads it by
+    /// ([described_classes]).
+    pub classes: BTreeMap<String, crate::resident::RowClass>,
 }
 
 /// The stored format a checkpoint tensor binds as, from its safetensors dtype word: `routed` is
@@ -476,13 +618,14 @@ pub fn load_checkpoint_headers_once(
 ) -> Result<(SafeTensorsSource, Vec<HeaderEntry>), String> {
     let index_path = checkpoint_dir.join("model.safetensors.index.json");
     // The source answers to the layout's slots, so its own index is the one to walk.
-    let source = sparkflash_model::layout::open_checkpoint(checkpoint_dir, &index_path)
+    let source = sparkflash_model::layout::open_checkpoint_stored(checkpoint_dir, &index_path)
         .map_err(|error| format!("open checkpoint {}: {error}", checkpoint_dir.display()))?;
     source
         .preload_headers()
         .map_err(|error| format!("preload headers in {}: {error}", checkpoint_dir.display()))?;
     let DescribedHeader {
         splits,
+        classes,
         formats,
         expert_ranges,
         tiles,
@@ -517,6 +660,7 @@ pub fn load_checkpoint_headers_once(
                         .unwrap_or_default(),
                 )
                 .with_tile(tiles.get(name).copied())
+                .with_class(classes.get(name).copied().unwrap_or_default())
                 .with_stacked(
                     source
                         .stacked_run(name)
@@ -543,7 +687,6 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
             rank,
             options.world_size,
             &options.output_dir,
-            options.pad_moe_640,
             options.verify,
             options.progress,
         )?;
@@ -553,7 +696,7 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
         format: "sparkflash-converted-checkpoint".to_string(),
         version: CONVERTED_VERSION,
         world_size: options.world_size,
-        pad_moe_640: options.pad_moe_640,
+        pad_moe_640: false,
         ranks: summaries,
         tables: place_table_shards(&source, &table_shards, &options.output_dir)?,
     };
@@ -619,86 +762,51 @@ fn place_table_shards(
         .collect()
 }
 
-/// Converts a single rank into `output_dir/rank-{rank}-of-{world}.bin`.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub fn convert_rank_with_source(
-    source: &SafeTensorsSource,
-    entries: Vec<HeaderEntry>,
+/// One resident tensor's place in a planned rank file and how its stored bytes become its payload.
+pub(crate) struct PlannedSlot {
+    name: String,
+    group: ResidentGroup,
+    stored_bytes: u64,
+    layout: TensorLayout,
+    b12x: Option<(usize, usize)>,
+    fill: Option<crate::resident::ShareFill>,
+    payload_bytes: usize,
+    dtype: String,
+    stored_shape: Vec<usize>,
+    shard_shape: Vec<usize>,
+}
+
+/// A rank file planned from its [`ResidentPlan`] before any weight byte is read: every tensor's
+/// slot, the group order the slab follows, and the header the file will carry with placeholder
+/// digests and data offset. [`convert_rank_with_source`] writes exactly this plan, so the planned
+/// header's [`ConvertedRankHeader::layout_digest`] is the written file's.
+pub struct PlannedRankFile {
+    pub(crate) slots: Vec<PlannedSlot>,
+    pub(crate) by_group: BTreeMap<ResidentGroup, Vec<usize>>,
+    /// The file's index with every digest unknown (`u64::MAX`) and the smallest data offset.
+    pub header: ConvertedRankHeader,
+}
+
+/// Plans rank `rank` of `world`'s converted file from `plan`: each resident tensor at its stored
+/// width, B12x-tiled where the plan tiles it, a padded share at its padded extent.
+///
+/// # Errors
+/// A shard the plan both holds as a padded share and tiles, or one whose bytes do not fit `usize`.
+pub fn plan_rank_file(
+    plan: &ResidentPlan,
     rank: usize,
     world: usize,
-    output_dir: &Path,
-    pad_moe_640: bool,
-    verify: bool,
-    progress: Option<fn(u64, u64, &str)>,
-) -> Result<ConvertedRankSummary, String> {
-    let started = Instant::now();
-    let plan = ResidentPlan::plan(rank, world, entries)
-        .map_err(|error| format!("plan rank {rank}/{world}: {error}"))?;
-    let shard_plan = plan
-        .shard_plan()
-        .map_err(|error| format!("shard plan rank {rank}/{world}: {error}"))?;
-
-    struct PlannedSlot {
-        planned_index: usize,
-        name: String,
-        group: ResidentGroup,
-        stored_bytes: u64,
-        layout: TensorLayout,
-        b12x: Option<(usize, usize)>,
-        moe_pad: Option<(usize, usize, usize)>,
-        fill: Option<crate::resident::ShareFill>,
-        payload_bytes: usize,
-        dtype: String,
-        stored_shape: Vec<usize>,
-        shard_shape: Vec<usize>,
-    }
-
+) -> Result<PlannedRankFile, String> {
     let planned_shards = plan.shards();
-    // The 640-wide MXFP4 kernel reads a down projection's codes and its ue8m0 plane together, so
-    // the pair pads together or not at all. The scale row alone (18 ue8m0 bytes) is also an MXFP8
-    // expert's at 2304 columns over four ranks, whose E4M3 codes that kernel never reads; the code
-    // row alone (288 bytes) is also an NVFP4 expert's at 2304 columns over four ranks, whose E4M3
-    // plane (36 bytes a row) it never reads either.
-    let resident_pads = |planned: &crate::resident::ResidentShard| {
-        pad_moe_640
-            && planned.placement == Placement::Resident
-            && moe_padded_640_layout(planned).is_some()
-    };
-    let padded_scales: std::collections::BTreeSet<&str> = planned_shards
-        .iter()
-        .filter(|planned| resident_pads(planned))
-        .filter_map(|planned| planned.name.strip_suffix(".scale"))
-        .collect();
-    let padded_weights: std::collections::BTreeSet<&str> = planned_shards
-        .iter()
-        .filter(|planned| {
-            resident_pads(planned)
-                && planned
-                    .name
-                    .strip_suffix(".weight")
-                    .is_some_and(|stem| padded_scales.contains(stem))
-        })
-        .map(|planned| planned.name.as_str())
-        .collect();
     let mut raw_slots: Vec<PlannedSlot> = Vec::new();
-    for (index, planned) in planned_shards.iter().enumerate() {
+    for planned in planned_shards {
         if planned.placement != Placement::Resident {
             continue;
         }
         let b12x = b12x_layout(planned).map(|(cols, inner, _block)| (cols, inner));
-        let pads =
-            |planned: &crate::resident::ResidentShard| match planned.name.strip_suffix(".scale") {
-                Some(stem) => padded_weights.contains(format!("{stem}.weight").as_str()),
-                None => padded_weights.contains(planned.name.as_str()),
-            };
-        let moe_pad = if pad_moe_640 && pads(planned) {
-            moe_padded_640_layout(planned)
-        } else {
-            None
-        };
-        if planned.fill.is_some() && (b12x.is_some() || moe_pad.is_some()) {
+        if planned.fill.is_some() && b12x.is_some() {
             return Err(format!(
-                "{}: a padded share is held in its stored order, and the plan also tiles or pads it",
+                "{}: a padded share is held in its stored order, and the plan also tiles it",
                 planned.name
             ));
         }
@@ -714,25 +822,17 @@ pub fn convert_rank_with_source(
                 b12x_buffer_bytes(cols, inner),
                 planned.shard_shape.clone(),
             )
-        } else if let Some((rows, _unpadded, padded_row)) = moe_pad {
-            (
-                TensorLayout::MoePadded640,
-                rows * padded_row,
-                vec![rows, padded_row],
-            )
         } else {
             let len = usize::try_from(planned.shard_bytes)
                 .map_err(|_| format!("{}: shard bytes do not fit usize", planned.name))?;
             (TensorLayout::Stored, len, planned.shard_shape.clone())
         };
         raw_slots.push(PlannedSlot {
-            planned_index: index,
             name: planned.name.clone(),
             group: planned.group,
             stored_bytes: planned.shard_bytes,
             layout,
             b12x,
-            moe_pad,
             fill: planned.fill,
             payload_bytes,
             dtype: planned.dtype.clone(),
@@ -761,7 +861,6 @@ pub fn convert_rank_with_source(
     let mut total_stored_bytes = 0u64;
     let mut total_payload_bytes = 0u64;
     let mut tiled_tensors = 0usize;
-    let mut padded_moe_tensors = 0usize;
 
     for (group, indices) in &by_group {
         let group_slab_offset = slab_cursor;
@@ -772,8 +871,6 @@ pub fn convert_rank_with_source(
             if slot.layout == TensorLayout::B12x {
                 group_tiled += 1;
                 tiled_tensors += 1;
-            } else if slot.layout == TensorLayout::MoePadded640 {
-                padded_moe_tensors += 1;
             }
             total_stored_bytes = total_stored_bytes.saturating_add(slot.stored_bytes);
             total_payload_bytes = total_payload_bytes.saturating_add(slot.payload_bytes as u64);
@@ -816,11 +913,52 @@ pub fn convert_rank_with_source(
         padded_data_bytes,
         data_offset: DATA_ALIGN_BYTES as u64,
         tiled_tensors,
-        padded_moe_tensors,
+        padded_moe_tensors: 0,
         file_digest: u64::MAX,
-        groups: group_entries.clone(),
-        tensors: tensor_entries.clone(),
+        groups: group_entries,
+        tensors: tensor_entries,
     };
+    Ok(PlannedRankFile {
+        slots: raw_slots,
+        by_group,
+        header: placeholder_header,
+    })
+}
+
+/// Converts a single rank into `output_dir/rank-{rank}-of-{world}.bin`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn convert_rank_with_source(
+    source: &SafeTensorsSource,
+    entries: Vec<HeaderEntry>,
+    rank: usize,
+    world: usize,
+    output_dir: &Path,
+    verify: bool,
+    progress: Option<fn(u64, u64, &str)>,
+) -> Result<ConvertedRankSummary, String> {
+    let started = Instant::now();
+    let plan = ResidentPlan::plan(rank, world, entries)
+        .map_err(|error| format!("plan rank {rank}/{world}: {error}"))?;
+    let shard_plan = plan
+        .shard_plan()
+        .map_err(|error| format!("shard plan rank {rank}/{world}: {error}"))?;
+
+    let PlannedRankFile {
+        slots: raw_slots,
+        by_group,
+        header: placeholder_header,
+    } = plan_rank_file(&plan, rank, world)?;
+    let mut group_entries = placeholder_header.groups.clone();
+    let mut tensor_entries = placeholder_header.tensors.clone();
+    let ConvertedRankHeader {
+        stored_bytes: total_stored_bytes,
+        payload_bytes: total_payload_bytes,
+        allocated_bytes,
+        padded_data_bytes,
+        tiled_tensors,
+        padded_moe_tensors,
+        ..
+    } = placeholder_header;
     let placeholder_json = serde_json::to_vec(&placeholder_header)
         .map_err(|error| format!("serialise header placeholder: {error}"))?;
     let data_offset = data_offset_for(placeholder_json.len());
@@ -855,7 +993,6 @@ pub fn convert_rank_with_source(
             let entry = &mut tensor_entries[tensor_cursor];
             tensor_cursor += 1;
 
-            let _ = &planned_shards[slot.planned_index];
             let stored_len = usize::try_from(slot.stored_bytes)
                 .map_err(|_| format!("{}: stored bytes do not fit usize", slot.name))?;
             shard_plan
@@ -866,11 +1003,6 @@ pub fn convert_rank_with_source(
                 Some(
                     tile_b12x(raw, cols, inner)
                         .map_err(|error| format!("convert tile {}: {error}", slot.name))?,
-                )
-            } else if let Some((rows, unpadded_row, padded_row)) = slot.moe_pad {
-                Some(
-                    pad_moe_rows_640(raw, rows, unpadded_row, padded_row)
-                        .map_err(|error| format!("convert pad {}: {error}", slot.name))?,
                 )
             } else if let Some(fill) = slot.fill {
                 Some(
@@ -1009,6 +1141,7 @@ pub fn load_converted_rank_arena(
     path: &Path,
     expected_rank: usize,
     expected_world: usize,
+    expected_plan_hash: u64,
     options: ConvertedLoadOptions,
 ) -> Result<(ResidentArena, ConvertedLoadReport), String> {
     let (preamble, header) = inspect_converted_rank(path)?;
@@ -1018,6 +1151,31 @@ pub fn load_converted_rank_arena(
             path.display(),
             header.rank,
             header.world
+        ));
+    }
+    // A file converted for another plan places other tensors at its offsets: refuse it rather
+    // than bind its bytes under this build's names.
+    if header.plan_hash != expected_plan_hash {
+        return Err(format!(
+            "{}: converted for plan {:#018x}, and this build plans {expected_plan_hash:#018x} for \
+             rank {expected_rank}/{expected_world}; reconvert (sparkflash convert), or serve from \
+             the checkpoint (runtime.converted_dir = \"\", SPARKFLASH_CONVERTED_DIR=\"\")",
+            path.display(),
+            header.plan_hash
+        ));
+    }
+    // The 640-wide down-projection rows are retired (doc 11 W3a): no kernel reads them now.
+    let padded = header
+        .tensors
+        .iter()
+        .filter(|entry| entry.layout == TensorLayout::MoePadded640)
+        .count()
+        .max(header.padded_moe_tensors);
+    if padded > 0 {
+        return Err(format!(
+            "{}: holds routed down projections padded to the retired 640-wide rows \
+             (padded_moe_tensors {padded}); reconvert",
+            path.display()
         ));
     }
     let padded_len = usize::try_from(header.padded_data_bytes)
@@ -1202,6 +1360,17 @@ mod tests {
         ];
 
         write_checkpoint_shards(dir, &[("model-00001-of-00001.safetensors", tensors)]);
+        write_released_deepseek_config(dir);
+    }
+
+    /// The released DeepSeek configuration, so a synthetic checkpoint under its names is described
+    /// as the release is: each tensor planned by the class its layout row states (doc 11 W2).
+    fn write_released_deepseek_config(dir: &Path) {
+        fs::write(
+            dir.join("config.json"),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
+        )
+        .expect("write config.json");
     }
 
     /// One tensor of a synthetic shard: name, dtype word, shape, stored bytes.
@@ -1317,6 +1486,7 @@ mod tests {
                 ("model-00002-of-00002.safetensors", tables),
             ],
         );
+        write_released_deepseek_config(dir);
         table
     }
 
@@ -1451,8 +1621,132 @@ mod tests {
         );
     }
 
+    /// The plan hash this build plans `ckpt` with at `rank`/`world`: what the serve passes the load.
+    fn planned_hash(ckpt: &Path, rank: usize, world: usize) -> u64 {
+        let (_source, entries) = load_checkpoint_headers_once(ckpt).expect("the headers");
+        ResidentPlan::plan(rank, world, entries)
+            .expect("the plan")
+            .plan_hash()
+    }
+
     #[test]
-    fn convert_writes_b12x_and_640_padded_moe_with_scales_adjacent_and_loads_via_parallel_pread() {
+    fn a_rank_file_from_another_plan_is_refused_by_name() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let path = out_dir.path().join("rank-0-of-4.bin");
+        let hash = planned_hash(ckpt_dir.path(), 0, 4);
+        let error = load_converted_rank_arena(
+            &mut TestAllocator::new(),
+            &path,
+            0,
+            4,
+            hash ^ 1,
+            ConvertedLoadOptions::default(),
+        )
+        .map(|_| ())
+        .expect_err("another plan's file is refused");
+        for needle in [
+            format!("{hash:#018x}"),
+            format!("{:#018x}", hash ^ 1),
+            "reconvert".to_owned(),
+            "serve from the checkpoint".to_owned(),
+        ] {
+            assert!(error.contains(&needle), "{needle}: {error}");
+        }
+        load_converted_rank_arena(
+            &mut TestAllocator::new(),
+            &path,
+            0,
+            4,
+            hash,
+            ConvertedLoadOptions::default(),
+        )
+        .expect("this plan's file loads");
+    }
+
+    /// A rank file written with the retired 640-wide down-projection rows is refused at load, by
+    /// name, even under this build's plan hash (which cannot see the padding).
+    #[test]
+    fn a_padded_rank_file_is_refused_by_name() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let path = out_dir.path().join("rank-0-of-4.bin");
+        // Forge what the retired converter wrote: the down projection marked 640-padded.
+        let (preamble, mut header) = inspect_converted_rank(&path).expect("inspect");
+        let w2 = header
+            .tensors
+            .iter_mut()
+            .find(|entry| entry.name == "layers.0.ffn.experts.0.w2.weight")
+            .expect("the down projection");
+        w2.layout = TensorLayout::MoePadded640;
+        let index = serde_json::to_vec(&header).expect("the index");
+        let mut bytes = fs::read(&path).expect("read");
+        assert!(PREAMBLE_BYTES + index.len() <= DATA_ALIGN_BYTES);
+        let forged = ConvertedPreamble {
+            index_len: index.len() as u64,
+            header_hash: crate::arena::fnv1a(&index),
+            ..preamble
+        };
+        bytes[..PREAMBLE_BYTES].copy_from_slice(&forged.encode());
+        bytes[PREAMBLE_BYTES..PREAMBLE_BYTES + index.len()].copy_from_slice(&index);
+        fs::write(&path, &bytes).expect("write the forged file");
+        let error = load_converted_rank_arena(
+            &mut TestAllocator::new(),
+            &path,
+            0,
+            4,
+            planned_hash(ckpt_dir.path(), 0, 4),
+            ConvertedLoadOptions::default(),
+        )
+        .map(|_| ())
+        .expect_err("a padded file is refused");
+        assert!(error.contains("retired 640-wide rows"), "{error}");
+        assert!(error.contains("reconvert"), "{error}");
+    }
+
+    /// The planned header's layout digest is the written file's, and it sees the B12x choices the
+    /// plan hash cannot (doc 11 W0a).
+    #[test]
+    fn the_layout_digest_of_the_planned_header_equals_the_written_file() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        write_synthetic_checkpoint(ckpt_dir.path());
+        let (_source, entries) =
+            load_checkpoint_headers_once(ckpt_dir.path()).expect("the synthetic headers");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        convert_checkpoint(&options).expect("convert_checkpoint");
+        let (_preamble, written) =
+            inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
+        let plan = ResidentPlan::plan(0, 4, entries).expect("the plan");
+        let planned = plan_rank_file(&plan, 0, 4).expect("the planned file");
+        assert_eq!(written.layout_digest(), planned.header.layout_digest());
+        assert_eq!(written.plan_hash, plan.plan_hash());
+        let mut untiled = planned.header.clone();
+        let tiled = untiled
+            .tensors
+            .iter_mut()
+            .find(|entry| entry.layout == TensorLayout::B12x)
+            .expect("a tiled tensor");
+        tiled.layout = TensorLayout::Stored;
+        assert_eq!(untiled.plan_hash, written.plan_hash);
+        assert_ne!(
+            untiled.layout_digest(),
+            written.layout_digest(),
+            "the layout digest sees the tiling"
+        );
+    }
+
+    #[test]
+    fn convert_writes_b12x_and_stored_moe_rows_with_scales_adjacent_and_loads_via_parallel_pread() {
         let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
         let out_dir = tempfile::tempdir().expect("out_dir");
         write_synthetic_checkpoint(ckpt_dir.path());
@@ -1462,13 +1756,16 @@ mod tests {
         let manifest = convert_checkpoint(&options).expect("convert_checkpoint");
         assert_eq!(manifest.ranks.len(), 2);
         assert_eq!(manifest.ranks[0].tiled_tensors, 1);
-        assert_eq!(manifest.ranks[0].padded_moe_tensors, 2);
+        assert_eq!(manifest.ranks[0].padded_moe_tensors, 0);
+        assert!(!manifest.pad_moe_640);
 
         // The fixture's files are pinned byte for byte: the writer is shared with other packs, and
         // a change to what it writes would leave the rank files already on the nodes unreadable.
+        // These are the bytes the converter wrote with `--no-pad-moe-640` before the padding was
+        // retired (doc 11 W3a).
         for (name, digest) in [
-            ("rank-0-of-4.bin", 0x6b9e_df21_bb59_5859),
-            ("rank-1-of-4.bin", 0xe9fd_f80e_895d_e563),
+            ("rank-0-of-4.bin", 0x3fb8_48c0_a743_6f70),
+            ("rank-1-of-4.bin", 0x392f_7ffb_a31e_e199),
         ] {
             let bytes = fs::read(out_dir.path().join(name)).expect("read the rank file");
             assert_eq!(
@@ -1501,13 +1798,13 @@ mod tests {
             .collect();
         assert_eq!(moe_entries.len(), 2);
         assert_eq!(moe_entries[0].name, "layers.0.ffn.experts.0.w2.weight");
-        assert_eq!(moe_entries[0].layout, TensorLayout::MoePadded640);
-        assert_eq!(moe_entries[0].shard_shape, vec![4, 320]);
-        assert_eq!(moe_entries[0].bytes, 4 * 320);
+        assert_eq!(moe_entries[0].layout, TensorLayout::Stored);
+        assert_eq!(moe_entries[0].shard_shape, vec![4, 288]);
+        assert_eq!(moe_entries[0].bytes, 4 * 288);
         assert_eq!(moe_entries[1].name, "layers.0.ffn.experts.0.w2.scale");
-        assert_eq!(moe_entries[1].layout, TensorLayout::MoePadded640);
-        assert_eq!(moe_entries[1].shard_shape, vec![4, 20]);
-        assert_eq!(moe_entries[1].bytes, 4 * 20);
+        assert_eq!(moe_entries[1].layout, TensorLayout::Stored);
+        assert_eq!(moe_entries[1].shard_shape, vec![4, 18]);
+        assert_eq!(moe_entries[1].bytes, 4 * 18);
 
         // Load into ResidentArena via parallel direct I/O.
         let mut allocator = TestAllocator::new();
@@ -1516,6 +1813,7 @@ mod tests {
             &rank0_path,
             0,
             4,
+            planned_hash(ckpt_dir.path(), 0, 4),
             ConvertedLoadOptions {
                 chunk_bytes: 4096,
                 concurrency: 4,
@@ -1531,14 +1829,14 @@ mod tests {
                 .slice("layers.0.ffn.experts.0.w2.weight")
                 .expect("w2 weight")
                 .bytes,
-            4 * 320
+            4 * 288
         );
         assert_eq!(
             arena
                 .slice("layers.0.ffn.experts.0.w2.scale")
                 .expect("w2 scale")
                 .bytes,
-            4 * 20
+            4 * 18
         );
     }
 
@@ -1547,7 +1845,7 @@ mod tests {
         let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
         let out_dir = tempfile::tempdir().expect("out_dir");
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json");
+            .join("../sparkflash-engine/tests/fixtures/glm-tiny/config.json");
         let cfg_text = fs::read_to_string(&fixture).expect("read glm-tiny config");
         fs::write(ckpt_dir.path().join("config.json"), &cfg_text).expect("write config.json");
 
@@ -1737,6 +2035,7 @@ mod tests {
             &rank0_path,
             0,
             4,
+            planned_hash(ckpt_dir.path(), 0, 4),
             ConvertedLoadOptions {
                 chunk_bytes: 4096,
                 concurrency: 2,

@@ -434,6 +434,11 @@ __device__ __forceinline__ unsigned int __reduce_add_sync(unsigned int mask, uns
     return value;
 }
 
+__device__ __forceinline__ unsigned int __reduce_max_sync(unsigned int mask, unsigned int value) {
+    (void)mask;
+    return value;
+}
+
 __device__ __forceinline__ unsigned int __ballot_sync(unsigned int mask, bool predicate) {
     (void)mask;
     return predicate ? 0xffffffffu : 0u;
@@ -464,6 +469,17 @@ __device__ __forceinline__ unsigned int __byte_perm(unsigned int x, unsigned int
         result |= (unsigned int)((pair >> (8 * pick)) & 0xFFu) << (8 * i);
     }
     return result;
+}
+
+// The funnel shift the seven-bit decode copies use (kernels/opt_gemv_sm121.cu): shift the
+// (hi:lo) pair right by shift & 31 and return the low 32 bits.
+__device__ __forceinline__ unsigned int __funnelshift_r(unsigned int lo, unsigned int hi,
+                                                         unsigned int shift) {
+    shift &= 31u;
+    if (shift == 0u) {
+        return lo;
+    }
+    return (lo >> shift) | (hi << (32u - shift));
 }
 
 __device__ __forceinline__ unsigned int atomicOr(unsigned int *address, unsigned int value) {
@@ -524,6 +540,12 @@ __device__ __forceinline__ float __fadd_rn(float a, float b) {
 // declarations exist only so the -fsyntax-only probe can type-check the kernel; they carry no
 // semantics here and nvcc uses its own definitions.
 __device__ __forceinline__ float __fsqrt_rn(float value) {
+    (void)value;
+    return value;
+}
+
+// The vision attention's correctly-rounded reciprocal root for a head width other than 64.
+__device__ __forceinline__ float __frsqrt_rn(float value) {
     (void)value;
     return value;
 }

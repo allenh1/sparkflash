@@ -46,67 +46,63 @@ struct Exemption {
 /// converts it and deletes its lines.
 const EXEMPTIONS: &[Exemption] = &[
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
+        file: "src/tp4_forward/dfly2.rs",
+        sites: 1,
+        why: "the DFly2 drafter's cubins, loaded by name: not converted yet, phase 7 runs by arm",
+    },
+    Exemption {
+        crate_name: "sparkflash-forward",
+        file: "src/tp4_forward/stated_dfly2.rs",
+        sites: 1,
+        why: "the DFly2 drafter's cubins, loaded by name: not converted yet, phase 7 runs by arm",
+    },
+    Exemption {
+        crate_name: "sparkflash-forward",
         file: "src/tp4_forward.rs",
-        sites: 13,
-        why: "not converted yet: phase 7 runs by arm",
+        sites: 18,
+        why: "not converted yet: phase 7 runs by arm (the two past 16 are the segmented select's \
+              opt_select_rows_seg and opt_select_rows_merge, diagnostics.select_segments)",
     },
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/tp4_forward/rows.rs",
-        sites: 2,
-        why: "not converted yet: phase 7 runs by arm",
+        sites: 4,
+        why: "not converted yet: phase 7 runs by arm (the two past 2 are the seven-bit planes' \
+              opt_bulk_fp4_pack and the certified index scorer opt_mma_index_scores_cert)",
     },
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/moe_device.rs",
         sites: 1,
         why: "the row-scaled expert body is loaded by symbol until the catalogue names it",
     },
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
-        file: "src/tp4_forward/dfly2.rs",
-        sites: 1,
-        why: "the drafter's cubin is loaded by name: DFly2 is a Rust arm, not yet a description",
-    },
-    Exemption {
-        crate_name: "sparkflash-deepseek-forward",
-        file: "src/tp4_forward/stated_dfly2.rs",
-        sites: 1,
-        why: "the stated drafter reads its body by name for the same reason",
-    },
-    Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/nvfp4_prefill.rs",
         sites: 8,
         why: "the NVFP4 wrappers are new bodies the catalogue does not name yet; each loads its own cubin symbol",
     },
     Exemption {
-        crate_name: "sparkflash-model-qwen4-exp",
-        file: "examples/nvfp4_expert_qwen.rs",
-        sites: 4,
-        why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
-    },
-    Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/tp4_forward/vision.rs",
         sites: 1,
         why: "not converted yet: phase 7 runs by arm",
     },
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/tp4_forward/draft.rs",
         sites: 1,
         why: "not converted yet: phase 7 runs by arm",
     },
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/tp4_forward/bulk.rs",
         sites: 1,
         why: "not converted yet: phase 7 runs by arm",
     },
     Exemption {
-        crate_name: "sparkflash-deepseek-forward",
+        crate_name: "sparkflash-forward",
         file: "src/tp4_tail.rs",
         sites: 1,
         why: "not converted yet: phase 7 runs by arm",
@@ -150,7 +146,7 @@ fn lookups() -> BTreeMap<(String, String), usize> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("sparkflash-model-") || name == "sparkflash-deepseek-forward" {
+            if name.starts_with("sparkflash-model-") || name == "sparkflash-forward" {
                 Some((name, entry.path()))
             } else {
                 None
@@ -240,18 +236,13 @@ fn a_converted_model_crate_does_not_look_a_kernel_up_by_string() {
 #[test]
 fn a_converted_arm_holds_no_string_lookup() {
     let found = lookups();
-    for arm in [
-        "sparkflash-model-dense",
-        "sparkflash-model-qwen4-exp",
-        "sparkflash-model-dory",
-    ] {
-        // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
-        // measures by name and holds no handle of its own. The ban is on launches.
-        assert!(
-            !found
-                .keys()
-                .any(|(crate_name, file)| crate_name == arm && !file.starts_with("examples/")),
-            "{arm} looks a kernel up by string; its launches must hold a bound handle"
-        );
-    }
+    let arm = "sparkflash-model-dory";
+    // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
+    // measures by name and holds no handle of its own. The ban is on launches.
+    assert!(
+        !found
+            .keys()
+            .any(|(crate_name, file)| crate_name == arm && !file.starts_with("examples/")),
+        "{arm} looks a kernel up by string; its launches must hold a bound handle"
+    );
 }

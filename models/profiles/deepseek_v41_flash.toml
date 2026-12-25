@@ -1,0 +1,28 @@
+# DeepSeek-V4.1-Flash (TP=4) runtime profile.
+#
+# Every setting here is installed whole at boot (doc 11 S3). The file states only what the device
+# serve applies: a value it never applied was dropped rather than switched on unmeasured (D228).
+# The environment variables in sparkflash_model::profile::ENV_OVERRIDES still override a field.
+
+model = "deepseek-ai/DeepSeek-V4.1-Flash"
+family = "deepseek-v41"
+weights = "deepseek-v4.1-flash"
+
+[runtime]
+context_tokens = 1048576
+
+[speculation]
+enabled = true
+
+# The drafter's kernel variants are left unset, which is the set the arm was qualified with:
+# `DrafterProfile` defaults every one of them to true, and `logits` staying unset keeps the tiled
+# head (naming a head-logits kernel turns it off for the untiled tensor-core path). Writing them
+# out named the same kernels the defaults already select, and an arm profile that names an
+# arithmetic switch is a change the numerics gate judges - so they are defaults, not settings.
+
+[sampling]
+# The V4.1 model card's thinking recipe (deepseek-recipe 0.2, task-63): a thinking request samples
+# at temperature 1.0 with top_p raised to at least 0.95. A request naming a greedy temperature
+# stays greedy unless SPARKFLASH_THINKING_SAMPLING=recipe.
+thinking_temperature = 1.0
+thinking_top_p_floor = 0.95

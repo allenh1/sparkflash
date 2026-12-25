@@ -25,6 +25,8 @@ gif = "0.14"
 image-webp = "0.2"
 png = "0.18"
 sha2 = { workspace = true }
+# The resolved image processor and the model contract the front end implements.
+sparkflash-model = { workspace = true }
 thiserror = { workspace = true }
 zune-core = "0.5"
 zune-jpeg = "0.5"

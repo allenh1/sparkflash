@@ -24,16 +24,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::commands::{
     CommandSpec, ServeAction, SyncTarget, SyncWhat, convert_command, download_command,
     inspect_command, local_hostname, prepare_command, prepared_probe_command, serve_action_command,
     sync_command,
 };
-use crate::config::{
-    MAX_CONCURRENCY, MODEL_PROFILES, QWEN_CONTEXT_TOKENS, QWEN_ENGINE_ID, QWEN_MODEL_ID,
-    QWEN_WEIGHTS_ID, SUPPORTED_ENGINES, SUPPORTED_WEIGHTS, SparkConfig,
-};
+use crate::config::{MAX_CONCURRENCY, SOLO_WORLD_SIZE, SparkConfig, releases};
 use crate::discovery::{DiscoveryReport, NodeDiscovery, SshProbe, report_nodes};
 use crate::fit::Cluster;
 use crate::hf::{self, CachedModel, RemoteModel};
@@ -295,7 +293,10 @@ impl WebState {
             return Ok(());
         }
         let config = self.usable_config()?;
-        if config.is_solo() || !config.binary_path().is_file() {
+        // A plan whose every rank is this Spark has nothing to copy: the binary, kernels and
+        // NCCL it launches are this process's own.
+        let all_local = config.cluster.nodes.iter().all(|node| node.local);
+        if config.is_solo() || all_local || !config.binary_path().is_file() {
             return Ok(());
         }
         let jobs = self.jobs.list();
@@ -518,6 +519,14 @@ fn sync_targets(web: &WebState, config: &SparkConfig) -> Vec<SyncTarget> {
         .collect()
 }
 
+/// The reader of rank 0's telemetry for `config`, presenting the serving node's key when one is
+/// configured and readable. An unreadable key file is reported where a launch is asked for; the
+/// readings then go without it and say what rank 0 answers.
+#[must_use]
+pub fn telemetry_source(config: &SparkConfig) -> TelemetrySource {
+    TelemetrySource::new(&config.web.serve_url).with_key(config.serve_key().ok().flatten())
+}
+
 /// Builds the web router.
 pub fn router(state: WebState) -> Router {
     Router::new()
@@ -528,6 +537,7 @@ pub fn router(state: WebState) -> Router {
         .route("/api/state", get(state_snapshot))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/reload", post(reload_config))
+        .route("/api/config/schema", get(config_schema))
         .route("/api/discover", post(discover))
         .route("/api/inspect", post(inspect_nodes))
         .route("/api/network/apply", post(apply_network))
@@ -553,7 +563,11 @@ pub fn router(state: WebState) -> Router {
 /// Refuses a request whose `Host` this listener does not answer to (a DNS-rebound page), and a
 /// state-changing request without [`ACTION_HEADER`] (a cross-site form or `fetch`).
 async fn guard(State(web): State<WebState>, request: Request, next: Next) -> Response {
-    let allowed = web.config().web.allowed_hosts;
+    let config = web.config();
+    if let Some(refusal) = agent_refusal(&config, &request) {
+        return refusal;
+    }
+    let allowed = config.web.allowed_hosts;
     if let Some(host) = request_host(request.headers())
         && !host_allowed(host, &web.hostname, &allowed)
     {
@@ -573,6 +587,52 @@ async fn guard(State(web): State<WebState>, request: Request, next: Next) -> Res
         );
     }
     next.run(request).await
+}
+
+/// The header the console presents the agent's secret in.
+pub const AGENT_SECRET_HEADER: &str = "x-sparkflash-agent-secret";
+
+/// Why an agent does not answer `request`: `None` when this listener is not an agent
+/// (`web.agent_secret_file` is empty) or the request presents the secret.
+///
+/// An agent answers nothing without the secret: not its health, and not the built-in page,
+/// which could not present one. A secret file that cannot be used refuses every call instead of
+/// opening the listener.
+fn agent_refusal(config: &SparkConfig, request: &Request) -> Option<Response> {
+    let secret = match config.agent_secret() {
+        Ok(None) => return None,
+        Ok(Some(secret)) => secret,
+        Err(error) => {
+            return Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("this agent cannot check its callers: {}", error.message),
+            ));
+        }
+    };
+    if !request.uri().path().starts_with("/api/") {
+        return Some(api_error(
+            StatusCode::NOT_FOUND,
+            "this listener is the console's agent; open the console instead",
+        ));
+    }
+    let presented = request
+        .headers()
+        .get(AGENT_SECRET_HEADER)
+        .map(axum::http::HeaderValue::as_bytes)
+        .unwrap_or_default();
+    // Digests of both, compared whole, so the time taken says nothing about the secret.
+    let differing = Sha256::digest(presented)
+        .iter()
+        .zip(Sha256::digest(secret.as_bytes()).iter())
+        .fold(0u8, |sum, (left, right)| sum | (left ^ right));
+    (differing != 0).then(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            format!(
+                "this agent answers only its console: present the secret in {AGENT_SECRET_HEADER}"
+            ),
+        )
+    })
 }
 
 /// The request's host name without its port; `None` when it sent no usable `Host`.
@@ -666,6 +726,13 @@ struct CheckpointView {
     cached: Option<CachedModel>,
     /// Why it does not resolve.
     error: Option<String>,
+    /// The release the checkpoint serves as, as its matched shipped layout states it; None runs
+    /// it on the CPU host reference.
+    release: Option<String>,
+    /// Whether a launch reads per-rank converted files.
+    requires_conversion: bool,
+    /// Whether the release's group steps fused lanes, with the drafting and lane-memory knobs.
+    lane_group: bool,
 }
 
 impl CheckpointView {
@@ -691,6 +758,9 @@ impl CheckpointView {
             cache: cache.map(|dir| dir.display().to_string()),
             cached,
             error: resolved.err().map(|error| error.to_string()),
+            release: config.serving().map(|serving| serving.release.id),
+            requires_conversion: config.requires_conversion(),
+            lane_group: config.is_lane_group(),
         }
     }
 }
@@ -708,48 +778,51 @@ struct Limits {
 
 #[derive(Serialize)]
 struct Supported {
-    weights: &'static [&'static str],
-    engines: &'static [&'static str],
-    /// Every model family this build can configure, including one not downloaded yet.
+    /// Every release this build serves, as the shipped layouts state them, including one not
+    /// downloaded yet.
     models: Vec<SupportedModel>,
-    /// The one-node TP=1 profile the Setup page offers as "run on this Spark only".
-    solo: SoloDefaults,
+    /// The release the Setup page offers as "run on this Spark only": the first release whose
+    /// layout launches a lane group of one.
+    solo: Option<String>,
 }
 
 #[derive(Serialize)]
 struct SupportedModel {
-    id: &'static str,
-    weights: &'static str,
-    engine: &'static str,
+    /// The release's hub id.
+    id: String,
+    /// The release it is: itself (a cached entry names the release it serves as here too).
+    release: String,
+    /// The release's label, for example `Qwen`.
+    label: String,
+    /// The world its layout launches on.
+    world_size: usize,
     context_tokens: usize,
     requires_conversion: bool,
-    /// Whether the family's group steps concurrent requests as fused lanes, with the drafting
+    /// Whether the release's group steps concurrent requests as fused lanes, with the drafting
     /// and lane-memory knobs.
     lane_group: bool,
     /// Whether the lane group drafts when `runtime.drafting` is the default: its carried
-    /// profile's `speculation.enabled` (GLM's MTP layer and Inkling's DSpark drafter both do).
+    /// profile's `speculation.enabled`.
     drafts_by_default: bool,
-    /// Whether the group reads `runtime.prefill_chunk` (every lane group: the base reads one
-    /// prefill chunk for each family it serves).
+    /// Whether the group reads `runtime.prefill_chunk` (every lane group).
     prefill_chunk: bool,
 }
 
-#[derive(Serialize)]
-struct SoloDefaults {
-    weights: &'static str,
-    engine: &'static str,
-    id: &'static str,
-    context_tokens: usize,
-}
-
-/// Whether the family the weights select drafts by default: its carried profile's
-/// `speculation.enabled`. A family with no profile, or one that does not parse, does not.
-fn drafts_by_default(weights: &str) -> bool {
-    sparkflash_model::arm_for_weights(weights)
-        .and_then(|arm| arm.profile_toml())
-        .and_then(|toml| sparkflash_model::ModelProfile::from_toml(toml).ok())
-        .and_then(|profile| profile.speculation.enabled)
-        .unwrap_or(false)
+impl SupportedModel {
+    fn of(serving: &sparkflash_model::layout::Serving) -> Self {
+        let lane_group = serving.lanes();
+        Self {
+            id: serving.release.id.clone(),
+            release: serving.release.id.clone(),
+            label: serving.release.label.clone(),
+            world_size: serving.world(),
+            context_tokens: serving.release.context_tokens,
+            requires_conversion: serving.converts(),
+            lane_group,
+            drafts_by_default: lane_group && serving.drafts_by_default(),
+            prefill_chunk: lane_group,
+        }
+    }
 }
 
 async fn state_snapshot(State(web): State<WebState>) -> Json<StateView> {
@@ -785,27 +858,11 @@ async fn state_snapshot(State(web): State<WebState>) -> Json<StateView> {
         checkpoint,
         limits,
         supported: Supported {
-            weights: SUPPORTED_WEIGHTS,
-            engines: SUPPORTED_ENGINES,
-            models: MODEL_PROFILES
+            models: releases().iter().map(SupportedModel::of).collect(),
+            solo: releases()
                 .iter()
-                .map(|profile| SupportedModel {
-                    id: profile.id,
-                    weights: profile.weights,
-                    engine: profile.engine,
-                    context_tokens: profile.context_tokens,
-                    requires_conversion: profile.requires_conversion,
-                    lane_group: profile.lane_group,
-                    drafts_by_default: profile.lane_group && drafts_by_default(profile.weights),
-                    prefill_chunk: profile.lane_group,
-                })
-                .collect(),
-            solo: SoloDefaults {
-                weights: QWEN_WEIGHTS_ID,
-                engine: QWEN_ENGINE_ID,
-                id: QWEN_MODEL_ID,
-                context_tokens: QWEN_CONTEXT_TOKENS,
-            },
+                .find(|serving| serving.lanes() && serving.world() == SOLO_WORLD_SIZE)
+                .map(|serving| serving.release.id.clone()),
         },
     })
 }
@@ -818,6 +875,17 @@ async fn get_config(State(web): State<WebState>) -> Json<ConfigView> {
         load_error: state.load_error.clone(),
         config: state.config.clone(),
     })
+}
+
+/// What the console draws the cluster's settings from: the schema, the facts that hold for the
+/// saved configuration, and the defaults a reset returns to.
+async fn config_schema(State(web): State<WebState>) -> Json<serde_json::Value> {
+    let config = web.config();
+    Json(serde_json::json!({
+        "schema": crate::schema::SCHEMA,
+        "facts": crate::schema::facts(&config),
+        "defaults": SparkConfig::default(),
+    }))
 }
 
 async fn put_config(State(web): State<WebState>, Json(body): Json<serde_json::Value>) -> Response {
@@ -868,8 +936,7 @@ fn save_and_adopt(web: &WebState, config: SparkConfig) -> Result<(), (StatusCode
         state.load_error = None;
         state.exists = true;
     }
-    *web.telemetry.write().expect("telemetry lock") =
-        Arc::new(TelemetrySource::new(&config.web.serve_url));
+    *web.telemetry.write().expect("telemetry lock") = Arc::new(telemetry_source(&config));
     Ok(())
 }
 
@@ -882,8 +949,7 @@ async fn reload_config(State(web): State<WebState>) -> Response {
                 state.load_error = None;
                 state.exists = true;
             }
-            *web.telemetry.write().expect("telemetry lock") =
-                Arc::new(TelemetrySource::new(&config.web.serve_url));
+            *web.telemetry.write().expect("telemetry lock") = Arc::new(telemetry_source(&config));
             Json(ConfigView {
                 path: web.config_path.display().to_string(),
                 exists: true,
@@ -1181,7 +1247,7 @@ struct ModelInspectView {
 struct ModelSearchQuery {
     /// What to search for; empty lists cached models or a family's default term.
     q: Option<String>,
-    /// The family label or weight selector to filter by.
+    /// The release (its hub id) to filter by.
     family: Option<String>,
     /// How many Hub hits to ask for.
     limit: Option<usize>,
@@ -1199,10 +1265,8 @@ struct ModelInspectQuery {
 struct ShelfModel {
     /// The Hugging Face model id.
     id: String,
-    /// The control-plane weight selector.
-    weights: Option<String>,
-    /// The engine selector.
-    engine: Option<String>,
+    /// The release it serves as.
+    release: Option<String>,
     /// The checkpoint's size in bytes.
     bytes: u64,
     /// Whether the download is complete.
@@ -1267,16 +1331,21 @@ async fn models_search(
     let cluster = web.cluster(&config);
     let text = query.q.unwrap_or_default();
     let family = query.family.as_deref().and_then(|name| {
-        MODEL_PROFILES.iter().find(|profile| {
-            profile.label.eq_ignore_ascii_case(name)
-                || profile.weights.eq_ignore_ascii_case(name)
-                || profile.model_type.eq_ignore_ascii_case(name)
-        })
+        hf::families()
+            .into_iter()
+            .find(|family| family.id.eq_ignore_ascii_case(name))
     });
     let limit = query.limit.unwrap_or(24);
     let query_text = text.clone();
+    let named = family.as_ref().map(|family| family.id.clone());
     let searched = tokio::task::spawn_blocking(move || {
-        hf::search(cache.as_deref(), &query_text, family, limit, &cluster)
+        hf::search(
+            cache.as_deref(),
+            &query_text,
+            family.as_ref(),
+            limit,
+            &cluster,
+        )
     })
     .await
     .unwrap_or_else(|error| Err(format!("the Hub search failed: {error}")));
@@ -1286,7 +1355,7 @@ async fn models_search(
     };
     Json(ModelSearchView {
         query: text,
-        family: family.map(|profile| profile.label.to_owned()),
+        family: named,
         cluster,
         models,
         error,
@@ -1409,8 +1478,7 @@ async fn model_shelf(
             };
             ShelfModel {
                 id: model.id,
-                weights: model.weights,
-                engine: model.engine,
+                release: model.release,
                 bytes: model.bytes,
                 complete: model.complete,
                 requires_conversion: target.as_ref().map_or_else(
@@ -1522,7 +1590,7 @@ async fn convert(State(web): State<WebState>, Json(request): Json<ConvertRequest
     if !config.requires_conversion() {
         return api_error(
             StatusCode::CONFLICT,
-            format!("{} has no converted layout to write", config.model.weights),
+            format!("{} has no converted layout to write", config.model.id),
         );
     }
     if web.stats.latest().is_some_and(|sample| sample.online) {
@@ -1722,6 +1790,10 @@ async fn swap(State(web): State<WebState>, Json(request): Json<ModelRequest>) ->
             StatusCode::CONFLICT,
             format!("{} is already the selected model", model.id),
         );
+    }
+    if let Err(error) = target.serve_key() {
+        // The swap ends in a launch, which is never started without its configured key.
+        return api_error(StatusCode::CONFLICT, error.message);
     }
     if let Some(id) = web.jobs.running_in(&[
         "swap",
@@ -2020,6 +2092,12 @@ async fn start_action(web: &WebState, action: ServeAction) -> Response {
         Ok(config) => config,
         Err(message) => return api_error(StatusCode::CONFLICT, message),
     };
+    if action == ServeAction::Launch
+        && let Err(error) = config.serve_key()
+    {
+        // Never started without the key it was configured with: it would answer anyone.
+        return api_error(StatusCode::CONFLICT, error.message);
+    }
     let command = serve_action_command(&config, action);
     // Launch and stop exclude each other (and a second of themselves), and a launch waits for
     // every copy and conversion; status runs alongside.
@@ -2058,6 +2136,11 @@ pub(crate) fn test_router(state: WebState) -> Router {
 
 #[cfg(test)]
 mod tests {
+    /// The hub id of the release the shipped layout `layout` states.
+    fn release_id(layout: &str) -> &'static str {
+        &crate::config::tests::serving(layout).release.id
+    }
+
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -2231,39 +2314,33 @@ mod tests {
         assert_eq!(body["limits"]["world_size"], 4);
         assert_eq!(body["limits"]["max_concurrency"], 32);
         assert_eq!(body["config"]["runtime"]["max_context_tokens"], 1_048_576);
-        assert_eq!(body["supported"]["engines"][0], "deepseek-v4.1-flash");
+        // The host reference's release is listed first; the rest are in layout-file order.
         assert_eq!(
             body["supported"]["models"][0]["id"],
-            crate::config::DEFAULT_MODEL_ID
+            release_id("deepseek-v41-flash")
         );
-        assert_eq!(
-            body["supported"]["models"][0]["weights"],
-            crate::config::DEFAULT_WEIGHTS_ID
-        );
-        // The registry order is not part of the contract; find the family by id.
+        assert_eq!(body["supported"]["models"][0]["lane_group"], false);
+        assert!(body["supported"].get("engines").is_none());
+        // The layout order is not part of the contract; find the release by id.
         let models = body["supported"]["models"]
             .as_array()
             .expect("the supported model list");
         let glm = models
             .iter()
-            .find(|model| model["id"] == crate::config::GLM_MODEL_ID)
+            .find(|model| model["id"] == release_id("glm5-next-fp8"))
             .expect("the GLM model is listed");
-        assert_eq!(glm["engine"], crate::config::GLM_ENGINE_ID);
+        assert_eq!(glm["world_size"], 4);
+        assert_eq!(glm["lane_group"], true);
+        assert_eq!(glm["requires_conversion"], true);
         assert_eq!(body["config_exists"], false);
     }
 
     #[tokio::test]
-    async fn a_solo_qwen_config_is_saved_and_reported_as_one_world() {
+    async fn a_one_spark_qwen36_config_is_saved_and_reported_as_one_world() {
         let dir = tempfile::tempdir().expect("tempdir");
         let app = test_router(test_state(dir.path()));
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
-        config.model.cubins.clear();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
-        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
+        let config = crate::config::tests::plan("qwen36-35b-a3b-fp8");
+        let window = config.runtime.max_context_tokens;
         let response = app
             .clone()
             .oneshot(
@@ -2281,7 +2358,9 @@ mod tests {
             .expect("response");
         assert_eq!(response.status(), StatusCode::OK);
         let saved = SparkConfig::load(&dir.path().join("sparkflash.toml")).expect("saved");
-        assert!(saved.is_solo());
+        // A base group of one (doc 11 C2b): one node, launched by the group launcher.
+        assert_eq!(saved.world_size(), 1);
+        assert!(!saved.is_solo());
         assert_eq!(saved.cluster.nodes[0].peer, "");
 
         let state = body_json(
@@ -2297,34 +2376,14 @@ mod tests {
         )
         .await;
         assert_eq!(state["limits"]["world_size"], 1);
+        assert_eq!(state["limits"]["max_context_tokens"], window);
         assert_eq!(
-            state["limits"]["max_context_tokens"],
-            crate::config::QWEN_CONTEXT_TOKENS
+            state["checkpoint"]["release"],
+            release_id("qwen36-35b-a3b-fp8")
         );
-        assert_eq!(
-            state["supported"]["solo"]["weights"],
-            crate::config::QWEN_WEIGHTS_ID
-        );
-
-        // The solo pack converts too: one rank file, which its launch reads.
-        let convert = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .header(ACTION_HEADER, "1")
-                    .uri("/api/actions/convert")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(convert.status(), StatusCode::ACCEPTED);
-        let body = body_json(convert).await;
-        assert_eq!(
-            body["jobs"][0]["kind"].as_str().unwrap_or_default(),
-            "convert-r0"
-        );
+        assert_eq!(state["checkpoint"]["lane_group"], true);
+        // The one-Spark offer is the first release whose layout launches a lane group of one.
+        assert_eq!(state["supported"]["solo"], release_id("qwen36-35b-a3b-fp8"));
     }
 
     #[tokio::test]
@@ -2342,8 +2401,7 @@ mod tests {
         let state = test_state_with(dir.path(), true, None);
         {
             let mut config = state.config();
-            config.model.weights = crate::config::GLM_WEIGHTS_ID.to_owned();
-            config.engine.kind = crate::config::GLM_ENGINE_ID.to_owned();
+            config.model.id = release_id("glm5-next-fp8").to_owned();
             config.paths.binary = "/bin/true".to_owned();
             config.paths.nccl_lib.clear();
             state.config.write().expect("config lock").config = config;
@@ -2602,7 +2660,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let snapshot = crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
@@ -2622,12 +2680,12 @@ mod tests {
         )
         .await;
         assert_eq!(models["error"], serde_json::Value::Null);
-        assert_eq!(models["models"][0]["id"], crate::config::DEFAULT_MODEL_ID);
+        assert_eq!(models["models"][0]["id"], release_id("deepseek-v41-flash"));
         assert_eq!(models["models"][0]["supported"], true);
         assert_eq!(models["models"][1]["id"], "org/other");
         assert_eq!(models["models"][1]["supported"], false);
         let families = models["families"].as_array().expect("families");
-        assert_eq!(families.len(), crate::config::MODEL_PROFILES.len());
+        assert_eq!(families.len(), crate::config::releases().len());
         assert!(families.iter().any(|family| family["label"] == "DeepSeek"));
         assert!(families.iter().any(|family| family["label"] == "Qwen"));
         let state = body_json(app.clone().oneshot(get("/api/state")).await.expect("state")).await;
@@ -2658,7 +2716,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
@@ -2678,7 +2736,7 @@ mod tests {
         )
         .await;
         assert_eq!(search["error"], serde_json::Value::Null);
-        assert_eq!(search["models"][0]["id"], crate::config::DEFAULT_MODEL_ID);
+        assert_eq!(search["models"][0]["id"], release_id("deepseek-v41-flash"));
         assert_eq!(search["models"][0]["cached"], true);
         assert_eq!(search["models"][0]["family"], "DeepSeek");
 
@@ -2686,7 +2744,7 @@ mod tests {
         let inspected = body_json(
             app.oneshot(get(&format!(
                 "/api/models/inspect?id={}",
-                crate::config::DEFAULT_MODEL_ID
+                release_id("deepseek-v41-flash")
             )))
             .await
             .expect("inspect"),
@@ -2694,8 +2752,8 @@ mod tests {
         .await;
         assert_eq!(inspected["error"], serde_json::Value::Null);
         assert_eq!(
-            inspected["model"]["weights"],
-            crate::config::DEFAULT_WEIGHTS_ID
+            inspected["model"]["release"],
+            release_id("deepseek-v41-flash")
         );
         assert_eq!(inspected["model"]["family"], "DeepSeek");
         assert_eq!(inspected["model"]["cached"], true);
@@ -2705,9 +2763,9 @@ mod tests {
     async fn the_browser_family_side_filters_the_cache_without_the_network() {
         let dir = tempfile::tempdir().expect("tempdir");
         for (id, revision, kind) in [
-            (crate::config::DEFAULT_MODEL_ID, "a", "deepseek_v41"),
-            (crate::config::QWEN_MODEL_ID, "b", "qwen4_exp"),
-            (crate::config::GLM_MODEL_ID, "c", "glm5_next"),
+            (release_id("deepseek-v41-flash"), "a", "deepseek_v41"),
+            (release_id("qwen38-flash-next-fp8"), "b", "qwen4_exp"),
+            (release_id("glm5-next-fp8"), "c", "glm5_next"),
         ] {
             crate::hf::tests::cache_model(&dir.path().join("hub"), id, revision, kind);
         }
@@ -2722,21 +2780,24 @@ mod tests {
             app.clone()
                 .oneshot(get(&format!(
                     "/api/models/search?q=&family={}",
-                    crate::config::QWEN_WEIGHTS_ID
+                    release_id("qwen38-flash-next-fp8")
                 )))
                 .await
                 .expect("search"),
         )
         .await;
         assert_eq!(qwen["error"], serde_json::Value::Null);
-        assert_eq!(qwen["family"], "Qwen");
+        assert_eq!(qwen["family"], release_id("qwen38-flash-next-fp8"));
         let ids: Vec<&str> = qwen["models"]
             .as_array()
             .expect("models")
             .iter()
             .filter_map(|model| model["id"].as_str())
             .collect();
-        assert!(ids.contains(&crate::config::QWEN_MODEL_ID), "{ids:?}");
+        assert!(
+            ids.contains(&release_id("qwen38-flash-next-fp8")),
+            "{ids:?}"
+        );
         assert!(
             ids.iter()
                 .all(|id| id.to_ascii_lowercase().contains("qwen")),
@@ -2749,15 +2810,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::QWEN_MODEL_ID,
+            release_id("qwen36-35b-a3b-fp8"),
             "abc123",
-            "qwen4_exp",
+            "qwen3_5_moe",
         );
         let app = test_router(test_state_with(dir.path(), true, None));
         let models = body_json(
@@ -2775,7 +2836,7 @@ mod tests {
         let shelf = models["shelf"].as_array().expect("shelf");
         let active = shelf
             .iter()
-            .find(|model| model["id"] == crate::config::DEFAULT_MODEL_ID)
+            .find(|model| model["id"] == release_id("deepseek-v41-flash"))
             .expect("the active model");
         assert_eq!(active["active"], true);
         assert_eq!(active["prepared"], true);
@@ -2783,7 +2844,7 @@ mod tests {
         assert_eq!(active["prepared_ranks"], serde_json::json!([0, 1, 2, 3]));
         let qwen = shelf
             .iter()
-            .find(|model| model["id"] == crate::config::QWEN_MODEL_ID)
+            .find(|model| model["id"] == release_id("qwen36-35b-a3b-fp8"))
             .expect("the cached Qwen model");
         assert_eq!(qwen["compatible"], false);
         assert!(
@@ -2799,7 +2860,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/swap",
-                &serde_json::json!({"id": crate::config::QWEN_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("qwen36-35b-a3b-fp8")}).to_string(),
             ))
             .await
             .expect("response");
@@ -2819,13 +2880,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::GLM_MODEL_ID,
+            release_id("glm5-next-fp8"),
             "glm123",
             "glm5_next",
         );
@@ -2841,7 +2902,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/prepare-model",
-                &serde_json::json!({"id": crate::config::GLM_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("glm5-next-fp8")}).to_string(),
             ))
             .await
             .expect("response");
@@ -2863,7 +2924,7 @@ mod tests {
                 job["label"]
                     .as_str()
                     .unwrap_or_default()
-                    .contains(crate::config::GLM_MODEL_ID),
+                    .contains(release_id("glm5-next-fp8")),
                 "{job}"
             );
         }
@@ -2874,13 +2935,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::GLM_MODEL_ID,
+            release_id("glm5-next-fp8"),
             "glm123",
             "glm5_next",
         );
@@ -2901,7 +2962,7 @@ mod tests {
             .clone()
             .oneshot(post_json(
                 "/api/actions/swap",
-                &serde_json::json!({"id": crate::config::GLM_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("glm5-next-fp8")}).to_string(),
             ))
             .await
             .expect("response");
@@ -2928,7 +2989,7 @@ mod tests {
             .expect("config"),
         )
         .await;
-        assert_eq!(config["config"]["model"]["id"], crate::config::GLM_MODEL_ID);
+        assert_eq!(config["config"]["model"]["id"], release_id("glm5-next-fp8"));
         assert_eq!(config["config"]["model"]["checkpoint"], "");
     }
 
@@ -3262,7 +3323,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/prepare-model",
-                &serde_json::json!({"id": crate::config::DEFAULT_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("deepseek-v41-flash")}).to_string(),
             ))
             .await
             .expect("response");
@@ -3282,7 +3343,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
@@ -3292,7 +3353,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/prepare-model",
-                &serde_json::json!({"id": crate::config::DEFAULT_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("deepseek-v41-flash")}).to_string(),
             ))
             .await
             .expect("response");
@@ -3312,13 +3373,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::GLM_MODEL_ID,
+            release_id("glm5-next-fp8"),
             "glm123",
             "glm5_next",
         );
@@ -3329,7 +3390,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/swap",
-                &serde_json::json!({"id": crate::config::GLM_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("glm5-next-fp8")}).to_string(),
             ))
             .await
             .expect("response");
@@ -3349,13 +3410,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::GLM_MODEL_ID,
+            release_id("glm5-next-fp8"),
             "glm123",
             "glm5_next",
         );
@@ -3373,7 +3434,7 @@ mod tests {
             .clone()
             .oneshot(post_json(
                 "/api/actions/swap",
-                &serde_json::json!({"id": crate::config::GLM_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("glm5-next-fp8")}).to_string(),
             ))
             .await
             .expect("response");
@@ -3412,7 +3473,7 @@ mod tests {
         .await;
         assert_eq!(
             config["config"]["model"]["id"],
-            crate::config::DEFAULT_MODEL_ID
+            release_id("deepseek-v41-flash")
         );
     }
 
@@ -3421,13 +3482,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::DEFAULT_MODEL_ID,
+            release_id("deepseek-v41-flash"),
             "1bae0e1",
             "deepseek_v41",
         );
         crate::hf::tests::cache_model(
             &dir.path().join("hub"),
-            crate::config::GLM_MODEL_ID,
+            release_id("glm5-next-fp8"),
             "glm123",
             "glm5_next",
         );
@@ -3438,7 +3499,7 @@ mod tests {
         let scope = {
             let config = state.usable_config().expect("config");
             let cache = config.hub_cache_dir().expect("hub cache");
-            let model = hf::lookup(&cache, crate::config::GLM_MODEL_ID).expect("cached GLM");
+            let model = hf::lookup(&cache, release_id("glm5-next-fp8")).expect("cached GLM");
             config
                 .for_cached_model(&model)
                 .expect("compatible target")
@@ -3454,7 +3515,7 @@ mod tests {
             args: vec!["-c".to_owned(), format!("sleep 30; # {scope}")],
             env: BTreeMap::new(),
             cwd: None,
-            label: format!("Prepare {} on rank 0", crate::config::GLM_MODEL_ID),
+            label: format!("Prepare {} on rank 0", release_id("glm5-next-fp8")),
             kind: "prepare-r0".to_owned(),
         };
         state
@@ -3466,7 +3527,7 @@ mod tests {
         let response = app
             .oneshot(post_json(
                 "/api/actions/swap",
-                &serde_json::json!({"id": crate::config::GLM_MODEL_ID}).to_string(),
+                &serde_json::json!({"id": release_id("glm5-next-fp8")}).to_string(),
             ))
             .await
             .expect("response");
@@ -3478,6 +3539,176 @@ mod tests {
                 .unwrap_or_default()
                 .contains("still being prepared"),
             "{body}"
+        );
+    }
+
+    fn secret_file(dir: &std::path::Path, name: &str, secret: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("{secret}\n")).expect("secret file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("owner-only");
+        }
+        path.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn an_agent_answers_only_a_caller_that_presents_its_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let file = secret_file(dir.path(), "agent.secret", "correct horse");
+        state
+            .config
+            .write()
+            .expect("config lock")
+            .config
+            .web
+            .agent_secret_file = file.clone();
+        let app = test_router(state);
+        let get = |path: &str, secret: Option<&str>| {
+            let mut request = Request::builder().uri(path);
+            if let Some(secret) = secret {
+                request = request.header(AGENT_SECRET_HEADER, secret);
+            }
+            request.body(Body::empty()).expect("request")
+        };
+        for (path, secret, expected) in [
+            ("/api/health", None, StatusCode::UNAUTHORIZED),
+            ("/api/health", Some("wrong"), StatusCode::UNAUTHORIZED),
+            ("/api/health", Some("correct horse"), StatusCode::OK),
+            ("/api/state", Some("correct horse"), StatusCode::OK),
+            // The built-in page could not present a secret, so an agent does not serve it.
+            ("/", None, StatusCode::NOT_FOUND),
+            (
+                "/assets/app.js",
+                Some("correct horse"),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            assert_eq!(
+                status_of(app.clone(), get(path, secret)).await,
+                expected,
+                "{path} with {secret:?}"
+            );
+        }
+        // A secret that can no longer be read closes the agent; it never opens it.
+        std::fs::remove_file(&file).expect("remove the secret");
+        assert_eq!(
+            status_of(app.clone(), get("/api/health", Some("correct horse"))).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_secret_other_accounts_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let file = secret_file(dir.path(), "agent.secret", "correct horse");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        state
+            .config
+            .write()
+            .expect("config lock")
+            .config
+            .web
+            .agent_secret_file = file;
+        let response = test_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(AGENT_SECRET_HEADER, "correct horse")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(response).await;
+        assert!(
+            body["error"].as_str().expect("error").contains("chmod 600"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_settings_schema_is_served_with_the_plans_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = test_router(test_state(dir.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/config/schema")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        let settings = body["schema"]["settings"].as_array().expect("settings");
+        assert!(settings.iter().all(|setting| {
+            setting["help"]
+                .as_str()
+                .is_some_and(|help| !help.is_empty())
+                && setting["advice"]
+                    .as_str()
+                    .is_some_and(|advice| !advice.is_empty())
+        }));
+        assert!(
+            body["facts"]
+                .as_array()
+                .expect("facts")
+                .contains(&serde_json::json!("rank0_local")),
+            "{}",
+            body["facts"]
+        );
+        assert_eq!(body["defaults"]["web"]["agent_secret_file"], "");
+    }
+
+    #[test]
+    fn a_launch_carries_the_serving_key_and_never_shows_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = SparkConfig::default();
+        config.web.serve_key_file = secret_file(dir.path(), "serve.key", "sk-rank0");
+        let launch = serve_action_command(&config, ServeAction::Launch);
+        assert_eq!(launch.env[crate::config::SERVE_KEY_ENV], "sk-rank0");
+        let line = launch.display();
+        assert!(line.contains("SPARKFLASH_SERVE_API_KEY=***"), "{line}");
+        assert!(!line.contains("sk-rank0"), "{line}");
+        // The same key named twice is refused rather than one source winning.
+        config
+            .network
+            .env
+            .insert(crate::config::SERVE_KEY_ENV.to_owned(), "other".to_owned());
+        let error = config.validate().expect_err("two sources");
+        assert!(
+            error.message.contains("web.serve_key_file"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_is_refused_when_its_key_cannot_be_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        state
+            .config
+            .write()
+            .expect("config lock")
+            .config
+            .web
+            .serve_key_file = dir.path().join("missing.key").display().to_string();
+        let config = state.config();
+        assert!(config.serve_key().is_err());
+        assert!(
+            !config
+                .launch_env()
+                .contains_key(crate::config::SERVE_KEY_ENV)
         );
     }
 }

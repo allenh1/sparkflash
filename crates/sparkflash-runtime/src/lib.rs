@@ -38,6 +38,7 @@ pub mod chunk;
 pub mod conformance;
 pub mod engine;
 pub mod group;
+pub mod keep;
 pub mod layout;
 pub mod ledger;
 pub mod part;
@@ -66,6 +67,7 @@ pub use group::{
     GroupWire, Split, TextWire, TickGroup, end_group, mirror_tick_lanes, mirror_tick_lanes_seen,
     mirror_ticks_until_the_group_ends, watched_hub,
 };
+pub use keep::{BUSY_BUDGET, IDLE_BUDGET, Keep, KeepCounts, KeptSource, worth_taking};
 pub use layout::{
     LaneState, Limits, Region, StateKind, StateLayout, carve, check_checkpoint, check_rewind,
     recurrent_sizes,
@@ -84,7 +86,7 @@ pub use resume::{
 pub use rounds::{JOINT_ROUNDS_ENV, Opened, RoundArm, joint_rounds, run_round};
 pub use runtime::{Part, Runtime, RuntimeSession, RuntimeSlot, StepMode, ledger_for};
 pub use serve::{Place, Serving, WalkArm, lane_limit, mirror, serve, serve_group};
-pub use share::{BandWall, DraftBudget, ExpertUnionWall, StepWall, share_rows};
+pub use share::{BandWall, DraftBudget, ExpertUnionWall, StepWall, cap_rows, share_rows};
 pub use tick::{PREFILL_BYPASS_MAX_TOKENS, PREFILL_DECODE_INTERVAL};
 pub use walk::{
     Absent, ComputeDeclaration, Draft, Drafter, HeadInput, HeadRow, Hidden, NoVision,

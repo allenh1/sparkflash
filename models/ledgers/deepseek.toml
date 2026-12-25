@@ -1,0 +1,21 @@
+# The DeepSeek ledger: the base'"s
+#
+# What the serve does with each run-time strategy, printed at boot as the ledger line
+# (sparkflash_runtime::Ledger). A row is native (the walk takes the shape), looped (the runtime
+# loops a shape the walk takes) or off, each with its detail; every strategy is stated once. The
+# layouts that name this file serve under it (`ledger = "scheduler"`, doc 11 S2b).
+
+arm = "DeepSeek"
+
+[rows]
+lanes = { native = "32 lanes in a 64-deep queue, rows gathered on the device" }
+prompt_parts = { native = "bulk chunks, 4096 rows a tick when idle and 2048 busy" }
+tensor_core_prompt = { native = "bulk chunks on the FP8 x FP4/FP8 MMAs" }
+tensor_core_decode = { native = "one-to-eight-row steps on the MMA (opt_gemv_mma)" }
+drafting = { native = "DSpark block drafter" }
+joint_rounds = { native = "up to 32 lanes share one speculative step" }
+runs = { native = "an accepted run reaches the request at once" }
+prefix_reuse = { native = "a lane keeps its sequence and resumes from the longest shared prefix" }
+rewind = { native = "positional state: a changed turn moves its counters back" }
+stored_arithmetic = { native = "FP8 projections, FP4 and MXFP8 experts in their stored formats" }
+group = { native = "a tensor-parallel group: rank 0 decides each tick and broadcasts" }

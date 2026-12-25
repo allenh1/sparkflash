@@ -607,7 +607,7 @@ this reference** — only its inputs (the 5 logits and the 5 confidence logits) 
 
 While writing this document I re-checked the prior architecture work against the reference. Eight
 claims were wrong; all eight are now fixed in the files named below, so `00-overview.md`,
-`03-moe.md`, `DECISIONS.md` (D18) and this document agree on one byte identity.
+`03-moe.md`, `DECISIONS.md` (D18: the plan describes the checkpoint as stored) and this document agree on one byte identity.
 
 | # | Claim as written | Correction | Status |
 | :--- | :--- | :--- | :--- |

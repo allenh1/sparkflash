@@ -184,6 +184,12 @@ impl Layout {
         offset
     }
 
+    /// The regions laid out so far: a caller marks where a group of them ends.
+    #[must_use]
+    pub fn regions(&self) -> usize {
+        self.regions.len()
+    }
+
     /// The finished shape: a span as long as the layout, in whole chunks of `granularity`, backed
     /// in steps of `quantum` rows.
     #[must_use]
@@ -325,6 +331,17 @@ impl ChunkPool {
     #[must_use]
     pub fn mapped(&self) -> usize {
         self.created - self.free.len()
+    }
+
+    /// The chunks created so far, held by lanes or free.
+    #[must_use]
+    pub fn created(&self) -> usize {
+        self.created
+    }
+
+    /// Sets the budget to `chunks`, never below the chunks already created.
+    pub fn set_budget(&mut self, chunks: usize) {
+        self.budget = chunks.max(self.created);
     }
 
     /// The chunks the budget can still create: what growing lanes would newly map.

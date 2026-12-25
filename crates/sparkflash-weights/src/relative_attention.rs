@@ -76,7 +76,7 @@ pub fn attention(
 }
 
 /// [attention] in the producer's module types when `bf16` is set (`modeling_inkling2.py`,
-/// D128): the clipped query, key and relative state rounded to BF16 (the clip modules' outputs,
+/// BF16 where the producer is BF16, D128): the clipped query, key and relative state rounded to BF16 (the clip modules' outputs,
 /// 135-136 and 148-151), the full layer's `tau` product rounded again (583, 589); the normed value
 /// rounded (456, 586); the attention's output rounded (383), then the gate product
 /// `bf16(out * sigmoid(gate))` (484, 615). The attention's interior - the scores, the relative

@@ -96,6 +96,10 @@ repeat = "layers"                # once, layers, listed_layers, experts, mtp, mt
 when = { attention = "kda" }     # attention, ffn, indexer, layers, residual, side,
                                  # or array + gt (an array entry above a threshold)
 unloaded = "the producer keeps a duplicate for its converter"
+paged = true                     # stays on disk and is paged in at serve time
+resident = "special-tokens"      # the rank file's group, when role and split don't place it
+one_rank = "mhc"                 # one rank holds it whole in this group; past one rank it is
+                                 # attention, cut by its split
 ```
 
 `name` and `shape` may use `{expression}` arithmetic over the tensor's facts, for example
@@ -112,6 +116,101 @@ type take different files. A `tiles` split is the whole-`tile` columns a rank ho
 `expert_axis` split cuts a stacked expert tensor on axis 0; `stacked_rows` and
 `stacked_columns` give every rank every expert's run of the intermediate axis, on axis 1 or the
 last axis, in whole `tile` blocks when a tile is stated.
+
+A rank file files each tensor under a resident group (doc 11 W2a). The row's role and split
+give it:
+* attention, routed experts and the shared or dense MLP take the group of the split's cut
+  (whole, then the output-row splits, then the input-column splits);
+* norm, hyper, indexer, router, the n-gram side's `ple_aux` and `ple_table`, and an `mtp` head
+  take their role's group;
+* the embedding and LM head are vocabulary-parallel on every rank count.
+
+A row that this does not place states one of three keys:
+* `paged = true` keeps the tensor on disk (an n-gram table).
+* `resident` names its group at every rank count, as the plan spells it: attention-replicated,
+  attention-column, attention-row, attention-sink, attention-aux, norms, mhc, router,
+  experts-column, experts-row, shared-column, shared-row, embedding, engram-table, engram-other,
+  mtp-heads or special-tokens. An MTP stage's attention and FFN rows state theirs, as do the
+  final norm, a sink and an NVFP4 expert's tensor-wide factors.
+* `one_rank` names the group one rank holds the tensor in, whole; past one rank the plan files
+  it as attention by its split. A recurrent scan's tensors (`gdn_scan`, `kda_scan`, `short_conv`)
+  take `one_rank = "attention-replicated"` without stating it.
+
+A tower's rows and a drafter's file are not in the rank file. A split states the cut the rank
+file holds, so a scale plane takes its weight's split. A block-scaled weight's stored companions
+that no row names (an FP8 `weight_scale_inv`, NVFP4's `weight_scale_2` and `input_scale`) are
+filed by their weight's row: the block scale cut as the weight, a tensor-wide factor whole in the
+weight's group. The plan refuses, by name, a checkpoint tensor that no row states (doc 11 W2b).
+
+## The prompt section
+
+`[prompt]` says how the model's prompt is built (doc 11, D173). A chat template the checkpoint
+ships (chat_template.jinja, chat_template.json, or tokenizer_config.json's chat_template, in the
+release root only) builds the prompt; the layout names a built-in format only for a checkpoint
+that ships none.
+
+```toml
+[prompt]
+dialect = "dsml"                  # built-in format when no template ships: dsml, chatml-segments
+ignore_template = "why"           # use the dialect even though a template ships (needs dialect)
+source = "legacy"                 # transitional: today's hand-written codec stays
+thinking = "enable_thinking"      # the template variable that turns thinking off when false
+
+[prompt.effort]
+variable = "reasoning_effort"     # the template variable for reasoning effort
+names = ["low", "high"]           # the names it accepts
+range = [0.0, 0.99]               # the numbers it accepts, inclusive
+off = ["none"]                    # names that turn thinking off (each one of names)
+```
+
+The precedence: `source = "legacy"`, then a shipped template (unless `ignore_template`), then
+the dialect, else the model is refused. Each value is read from the release's template or
+encoder, never from today's codecs, and carries a comment naming the file and line.
+
+## The reply section
+
+`[reply]` names the reply format (doc 11 T1) only where the load-time probe leaves a choice. At
+load the server renders one probe conversation (a reasoning block, an answer and a tool call)
+through the model's prompt and parses the reply back with every format it knows (`dsml`,
+`tool_call_arg_key`, `tool_call_function`, `typed_messages`). The one that gives the probe's call
+back is the model's. When none does the model is refused; when more than one does, the layout
+must name one of them:
+
+```toml
+[reply]
+format = "tool_call_function"     # one of the formats the probe matched
+```
+
+A name the probe did not match is refused, so the section cannot override the template.
+
+## The image section
+
+`[image]` states the image processor facts only the producer's code gives (doc 11 V1a):
+how the canvas is planned, the normalisation's arithmetic, the fill, the alpha rule and the
+span's shape. The tower's patch, merge and frames are `vision_config`'s, never repeated here.
+
+```toml
+[image]
+plan = "smart_resize"            # pad_to_grid | token_budget | smart_resize | cells
+min_pixels = 65536               # budget defaults: min_tokens, max_tokens, min_pixels,
+                                 # max_pixels, each a literal or { key = "vision_config.x" }
+form = "fused"                   # divide (v/255) | multiply (v*rescale_factor) | fused ((v-127.5)/127.5)
+mean = [0.5, 0.5, 0.5]           # the producer's defaults
+std = [0.5, 0.5, 0.5]
+fill = 0                         # a byte, or a float sample the kernel writes past the image
+placement = "none"               # centre | top_left | none
+alpha = "drop"                   # blend (with alpha_background) | drop | checkerboard (with checker)
+span = "enclosed"                # rows | enclosed (with open and close)
+open = { token = "vision_start_token_id" }   # a config id, or a tokenizer spelling
+close = { token = "vision_end_token_id" }
+```
+
+The processor documents beside a checkpoint (`preprocessor_config.json`, and
+`processor_config.json`'s `image_processor`) replace the section's budget, mean and std, as the
+producer's processor class takes its saved document over its constructor defaults. Every key in
+them is applied, ignored with a reason (the writer's names, the placeholder's spelling, video)
+or refused by name; two documents that disagree, or a document that disagrees with
+`vision_config`, are refused naming both. A tower with no `[image]` serves no images.
 
 ## Sourcing rule
 

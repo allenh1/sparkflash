@@ -20,7 +20,7 @@ use super::*;
 /// pre_*_scales (ue8m0) through quant::quantize_activation_fp8, the reference ceil rule.
 /// [act_quant_fp8_row] is that same rule, so this checks the rule the device kernels now carry
 /// against the engine's OWN captured arithmetic, not against another copy of the device reference.
-/// The retired floor-rule codes are printed unjudged: they are the size of the gap D8 closed.
+/// The retired floor-rule codes are printed unjudged: they are the size of the gap the ceil rule (D23) closed.
 ///
 /// Returns (code mismatches, scale mismatches).
 fn stage0_activation_quantisers(
@@ -213,7 +213,7 @@ pub(crate) fn stage0(args: &Args) -> Result<(), String> {
             fold_pre, fold_post, fold_comb
         );
 
-        // D8: the captured activation-quantised block input, recomputed from the row's own f32
+        // The ceil rule (D23): the captured activation-quantised block input, recomputed from the row's own f32
         // block input with the reference ceil rule. The engine wrote these tensors through its own
         // quantise_activation_fp8, so this is the rule change checked against the engine's
         // arithmetic, not against the device reference.

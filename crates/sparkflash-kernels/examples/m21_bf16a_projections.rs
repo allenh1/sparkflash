@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! m21: the D37 BF16-activation projection pair on the GPU, device output against the pure-Rust
+//! m21: the BF16-activation projection pair on the GPU, device output against the pure-Rust
 //! twin on the SAME packed weight bytes - bit for bit.
 //!
 //! WHEN RUN IN A LEAD-OWNED WINDOW (b69), THIS EXAMPLE IS THE EVIDENCE THAT THE TWO NEW KERNELS
@@ -22,7 +22,7 @@
 //! forward pass, not engine integration (the kernels are deliberately UNWIRED so REQUIRED_KERNELS
 //! stays unchanged), not a token/chain claim and not a timing claim.
 //!
-//! WHY THIS HARNESS EXISTS. D37 measured that MXFP8 ACTIVATION quantisation in the attention
+//! WHY THIS HARNESS EXISTS. The native-path audit measured that MXFP8 ACTIVATION quantisation in the attention
 //! projections drifts the router input: the first expert-set flip is layer 3, 36/40 layers differ
 //! at position 0, and the criterion run produces 0 of 9 tokens. The precision-first path replaces
 //! the activation operand of the five projection GEMMs with BF16 while keeping the checkpoint's
@@ -56,7 +56,7 @@
 //! the determinism bar, and the cubin pins. At this commit the pins are measured (compiled by nvcc
 //! V13.0.88 and recorded in baseline/kernel_baseline.txt) and the host tests are green, but no
 //! device number exists yet: GPU comparison PENDING window b69. WHAT IT DOES NOT MEASURE: released
-//! activation values (the checkpoint stores none for this stage), the router-input drift that D37
+//! activation values (the checkpoint stores none for this stage), the router-input drift that the audit
 //! attributes to the quantiser, any token or criterion run, latency/bandwidth, or the wiring that
 //! would replace the MXFP8 calls in the device chain.
 //!
@@ -235,7 +235,7 @@ struct DenseProjection {
 fn run() -> Result<(), String> {
     let args = Args::parse()?;
     println!(
-        "=== m21: D37 BF16-activation projection pair (b12x_bf16a_mxfp8w_{{dense,wo_a}}_sm121) ==="
+        "=== m21: BF16-activation projection pair (b12x_bf16a_mxfp8w_{{dense,wo_a}}_sm121) ==="
     );
     println!(
         "geometry: --tokens {} output rows per dense projection; wo_a {} groups x {} channels over \

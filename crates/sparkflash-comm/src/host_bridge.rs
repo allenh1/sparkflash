@@ -60,7 +60,7 @@
 //! # What it is not
 //!
 //! It is not a performance path. The host reduce is the canonical rank-order f32-accumulate-then-
-//! round path, so its arithmetic is the strict-mode contract (D54's tolerance is over-satisfied by
+//! round path, so its arithmetic is the strict-mode contract (the numerical gate's tolerance is over-satisfied by
 //! construction), and its cost is two PCIe copies plus the blocking exchange - exactly the
 //! machinery the device port removes. Its only reason to exist is an S1 run that cannot start the
 //! device arm; a run that has the device arm must not use it.

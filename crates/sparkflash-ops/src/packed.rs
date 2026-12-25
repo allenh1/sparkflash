@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Dense BF16 projections in the packed form (kernels/bf16_packed_sm121.cuh), for every arm whose
-//! decode GEMVs walk `token_gemv_bf16` / `token_gemv4_bf16` (Inkling, Dory, the dense arm), in the
+//! decode GEMVs walk `token_gemv_bf16` / `token_gemv4_bf16` (Inkling, Dory), in the
 //! row walk's [Layout], or a tiled reader (GLM's `token_gemv_tiled_packed_parts`, Qwen's few-row
 //! tensor-core tile), in the tiled one: the same bytes and bits, ordered for the reader.
 //!
@@ -40,10 +40,13 @@ use crate::calls::{BLOCK, Call};
 /// How every arm that packs stores its dense BF16 projections: `packed` (the default, the
 /// lossless packed form) or `checkpoint` (the checkpoint's BF16 rows as they are). Anything else
 /// is refused.
-pub const FORM_ENV: &str = "SPARKFLASH_DENSE_WEIGHTS";
-/// The switch's earlier names (Inkling's own, then the shared `=packed|bf16` one); refused with a
-/// pointer to [FORM_ENV] rather than read, so an old script cannot think it chose a form.
-const RETIRED_ENVS: [&str; 2] = ["SPARKFLASH_INKLING_DENSE", "SPARKFLASH_BF16_FORM"];
+pub const FORM_ENV: &str = "SPARKFLASH_WEIGHT_FORM";
+/// The switch's earlier shared names (the `=packed|bf16` one, then `SPARKFLASH_DENSE_WEIGHTS`,
+/// renamed so no shared switch sits under the per-arm `DENSE_` names the group launcher stops
+/// forwarding: every setting has one shared name); refused with a pointer to [FORM_ENV] rather than read, so an old script
+/// cannot think it chose a form. Inkling's own name is refused at boot with the other per-model
+/// names (`REFUSED_ENV`).
+const RETIRED_ENVS: [&str; 2] = ["SPARKFLASH_BF16_FORM", "SPARKFLASH_DENSE_WEIGHTS"];
 
 /// How the dense projections are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,6 +497,13 @@ impl<L: MatrixLayout> PackedSet<L> {
     #[must_use]
     pub fn keeps_bf16_rows(&self) -> bool {
         self.placement == Placement::Beside
+    }
+
+    /// Whether the set packs what it is handed ([Form::Packed]); a [Form::Checkpoint] set packs
+    /// nothing and needs no kernels.
+    #[must_use]
+    pub fn packs(&self) -> bool {
+        self.form == Form::Packed
     }
 
     /// The allocations to free.

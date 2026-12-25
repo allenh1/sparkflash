@@ -1,0 +1,21 @@
+# The Qwen ledger: Qwen3.6, Qwen3.8 and Qwen4 on the base.
+#
+# What the serve does with each run-time strategy, printed at boot as the ledger line
+# (sparkflash_runtime::Ledger). A row is native (the walk takes the shape), looped (the runtime
+# loops a shape the walk takes) or off, each with its detail; every strategy is stated once. The
+# layouts that name this file serve under it (`ledger = "qwen"`, doc 11 S2b).
+
+arm = "Qwen"
+
+[rows]
+lanes = { native = "four fused lanes" }
+prompt_parts = { native = "the prefill plan's chunks" }
+tensor_core_prompt = { native = "prompt chunks on the wide tile and the grouped expert MMAs" }
+tensor_core_decode = { native = "few-row twins of the tile at every row count" }
+drafting = { native = "DFlash 2 or MTP" }
+joint_rounds = { native = "lanes' rounds share one verify" }
+runs = { native = "an accepted run reaches the request at once" }
+prefix_reuse = { native = "a prompt that extends a lane's sequence" }
+rewind = { native = "a prompt that goes back to the last prompt's end" }
+stored_arithmetic = { native = "NVFP4 weights with BF16 activation pairs" }
+group = { native = "a tensor-parallel group on the tick engine: rank 0 decides each tick and the workers replay its rows" }

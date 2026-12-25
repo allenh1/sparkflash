@@ -4,7 +4,6 @@ t=1 clock=450 place seq=3 lane=2 shared=0 start=0 target=80 path=exact
 t=1 clock=450 hold 0
 t=1 clock=450 prefill seq=3 from=0 rows=64 to=64 target=80 path=exact
 t=1 clock=450 prefill seq=3 from=64 rows=16 to=80 target=80 path=exact
-t=1 clock=450 decode seqs=1 rows=4 plan=spec
 t=2 clock=490 hold 0
 t=2 clock=490 prefill seq=2 from=0 rows=2000 to=2000 target=2000 path=bulk
 t=2 clock=490 decode seqs=2 rows=7 plan=shared
@@ -61,7 +60,6 @@ t=22 clock=2110 decode seqs=1 rows=4 plan=spec
 t=23 clock=2150 hold 0
 t=23 clock=2150 prefill seq=4 from=18432 rows=4027 to=22459 target=25000 path=bulk
 t=23 clock=2150 prefill seq=4 from=22459 rows=2541 to=25000 target=25000 path=bulk
-t=23 clock=2150 decode seqs=1 rows=4 plan=spec
 t=24 clock=2190 hold 0
 t=24 clock=2190 decode seqs=1 rows=4 plan=spec
 t=25 clock=2230 hold 0

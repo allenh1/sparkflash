@@ -81,6 +81,61 @@ hidden = 5120
 experts = 128
 top_k = 3
 
+[[instance]]
+source = "opt_router_sm121.cu"
+entry = "opt_router_stage1_sm121"
+cubin = "opt_router_sm121"
+family = "router"
+format = "bf16"
+catalogue = "deepseek-router"
+hidden = 5120
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_router_sm121.cu"
+entry = "opt_router_stage2_sm121"
+cubin = "opt_router_sm121"
+family = "router"
+format = "bf16"
+catalogue = "deepseek-router"
+hidden = 5120
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_router_sm121.cu"
+entry = "opt_router_mma_stage1_sm121"
+cubin = "opt_router_sm121"
+family = "router"
+format = "bf16"
+catalogue = "deepseek-router"
+hidden = 5120
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_router_sm121.cu"
+entry = "opt_router_stage1_e128_sm121"
+cubin = "opt_router_sm121"
+family = "router"
+format = "bf16"
+catalogue = "deepseek-router"
+hidden = 5120
+experts = 128
+top_k = 3
+
+[[instance]]
+source = "opt_router_sm121.cu"
+entry = "opt_router_stage2_e128k3_sm121"
+cubin = "opt_router_sm121"
+family = "router"
+format = "bf16"
+catalogue = "deepseek-router"
+hidden = 5120
+experts = 128
+top_k = 3
+
 # The task-37 serial-order router, kept as the reference the one-launch body was measured against.
 [[instance]]
 source = "moe_router_sm121.cu"
@@ -196,6 +251,20 @@ plan_rows = 384
 
 [[instance]]
 source = "opt_moe_sm121.cu"
+entry = "opt_moe_scale_records_sm121"
+cubin = "opt_moe_sm121"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 384
+top_k = 6
+plan_rows = 384
+
+[[instance]]
+source = "opt_moe_sm121.cu"
 entry = "opt_moe_gate_up_k3_sm121"
 cubin = "opt_moe_sm121"
 family = "routed"
@@ -245,6 +314,49 @@ entry = "opt_moe_combine_k3_sm121"
 cubin = "opt_moe_sm121"
 family = "routed"
     format = "bf16"
+catalogue = "deepseek-mtp"
+catalogue_intermediate = false
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 128
+top_k = 3
+plan_rows = 384
+
+[[instance]]
+source = "opt_moe_sm121.cu"
+entry = "opt_moe_gate_up_dedup_mma_sm121"
+cubin = "opt_moe_sm121"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 384
+top_k = 6
+plan_rows = 384
+
+[[instance]]
+source = "opt_moe_sm121.cu"
+entry = "opt_moe_down_dedup_mma_sm121"
+cubin = "opt_moe_sm121"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 384
+top_k = 6
+plan_rows = 384
+
+[[instance]]
+source = "opt_moe_sm121.cu"
+entry = "opt_moe_gate_up_dedup_k3_mma_sm121"
+cubin = "opt_moe_sm121"
+family = "routed"
+format = "mx-fp4"
 catalogue = "deepseek-mtp"
 catalogue_intermediate = false
 hidden = 5120
@@ -507,6 +619,20 @@ markov_rank = 256
 
 [[instance]]
 source = "opt_draft_sm121.cu"
+entry = "opt_draft_head_fp4t"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "mx-fp4-row"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
 entry = "opt_draft_logits_fp8"
 cubin = "opt_draft_sm121"
 family = "drafter"
@@ -605,6 +731,20 @@ markov_rank = 256
 
 [[instance]]
 source = "opt_draft_sm121.cu"
+entry = "opt_draft_markov_fold_seqs_mma"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
 entry = "opt_draft_fold_seqs"
 cubin = "opt_draft_sm121"
 family = "drafter"
@@ -620,6 +760,188 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_pick_seqs"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_markov_norms"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_markov_cs_bound"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_markov_cs_mma"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_base_logits_max"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_jacobi_s0"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_jacobi_wave"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_markov_top2_cs"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_top2"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_base_logits_topk"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_jacobi_s0_top2"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_pick_jacobi_wave_top2"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_logits_topk"
+cubin = "opt_draft_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_logits_rescore"
 cubin = "opt_draft_sm121"
 family = "drafter"
 format = "bf16"
@@ -699,7 +1021,7 @@ ranks = 4
 
 
 # --- The vision tower ------------------------------------------------------------------------
-# The DeepSeek-V4.1-Flash vision tower (DECISIONS.md D59/D84/D85) is 1024 wide with 16 query
+# The DeepSeek-V4.1-Flash vision tower (the vision path, DECISIONS.md D59) is 1024 wide with 16 query
 # heads of 64, a 2816-wide SwiGLU, a 3x3 unfold and a 5120-wide aligner; rank 3 runs all of it.
 # The released image is kernels/opt_vision_sm121.cu, whose ten entries load by name from
 # opt_vision_sm121.cubin. The patchify body is compiled at both patch sides it exports: 14 for
@@ -765,8 +1087,8 @@ out_hidden = 5120
 experts = 384
 top_k = 6
 
-# GLM's image patch embedding: the two-frame, CLIP-normalised, block-major patchify its processor
-# produces. The patch side is the instance; the temporal count (2) and the feature order are the
+# GLM's image patch embedding: the two-frame, block-major patchify its processor produces, its
+# samples read from the host's normalised table (doc 11 V1e). The patch side is the instance; the temporal count (2) and the feature order are the
 # body's, because the reference fixes both for this family.
 [[instance]]
 source = "opt_vision_sm121.cu"
@@ -930,7 +1252,7 @@ top_k = 6
 
 # The axial-rope tower (Inkling-2's ViT, docs/engine/09-qwen-inkling-dense-on-the-base.md I) as
 # the base loads it: one run-time image beside opt_vision_sm121, built and staged the way
-# temporal_vision_sm121 is. Its four own stages - the zero-padded 20-pixel patchify, the biased
+# temporal_vision_sm121 is. Its four own stages - the 20-pixel patchify (its past-edge samples the table's pad), the biased
 # two-pass LayerNorm, the axial rotary over (row, column) halves and the layer-scaled residual add
 # - with the shared GEMM and attention the tower also runs, and the span-row copy at the language
 # model's 4,608-wide row. The same rows the crate's image states with #defines
@@ -1033,6 +1355,91 @@ patch = 20
 intermediate = 4096
 out_hidden = 4608
 experts = 384
+top_k = 8
+
+# Qwen's vision tower (Qwen4's ViT, the released Qwen3.8 tower's geometry) as the base loads it: one
+# run-time image beside opt_vision_sm121, built and staged as axial_vision_sm121 is. 27 blocks at
+# 1,152 wide with 16 heads of 72, a 4,304-wide tanh-GELU MLP, 16-pixel two-frame patches and a
+# 2 x 2 merge into a two-layer merger. Its own stage is the two-frame patchify, its samples read from
+# the host's normalised table; the GEMM (with its tanh-GELU epilogue), the biased LayerNorm, the rope and the
+# attention are the shared bodies at this width. Every rank runs it (the 2,048-wide stack has no
+# exchanged gather), so no span-row copy is built. Each entry names its own catalogue key, so the
+# boot gate's Qwen rules are this image's compiled shapes; the merger's widths are claimed by hand
+# in sparkflash-ops (its projection is this GEMM, whose key the tower's MLP already holds).
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_patchify_temporal_centred"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-patch-embed"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_gemm"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-mlp"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_layernorm_bias"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-norm"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_rope"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-position"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_attn"
+cubin = "centred_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "centred-vision-attention"
+hidden = 1152
+heads = 16
+patch = 16
+intermediate = 4304
+out_hidden = 2048
+experts = 256
 top_k = 8
 
 # The same norm with the epsilon as a launch argument and the producer's pre-weight bf16
@@ -1212,7 +1619,7 @@ hsi_block_tokens = 8
 ring_capacity = 134
 positions = 2097152
 
-# D49's ring-capacity entry: 134 ring slots behind the same 128-token arithmetic window.
+# The ring-capacity entry (D49): 134 ring slots behind the same 128-token arithmetic window.
 [[instance]]
 source = "flash_mla_csa2_ring_sm121.cu"
 entry = "flash_mla_csa2_ring_sm121"
@@ -1317,6 +1724,34 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_rows"
+cubin = "opt_select_sm121"
+family = "select"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-indexer"
+hidden = 5120
+index_heads = 32
+index_head_dim = 128
+index_topk = 512
+positions = 2097152
+score_blocks = 384
+
+[[instance]]
+source = "opt_select_sm121.cu"
+entry = "opt_select_rows_seg"
+cubin = "opt_select_sm121"
+family = "select"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-indexer"
+hidden = 5120
+index_heads = 32
+index_head_dim = 128
+index_topk = 512
+positions = 2097152
+score_blocks = 384
+
+[[instance]]
+source = "opt_select_sm121.cu"
+entry = "opt_select_rows_merge"
 cubin = "opt_select_sm121"
 family = "select"
 format = "mx-fp8-tiled"
@@ -1469,7 +1904,29 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_partials_split_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_partials_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_partials_split_rb2"
 cubin = "opt_rows_sm121"
 family = "rows"
 format = "f32"
@@ -1491,7 +1948,128 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_partials_split_rb4"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb4"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_split_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_splitin_rb1"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_split_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_ranks_splitin_rb2"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_tail_split"
 cubin = "opt_rows_sm121"
 family = "rows"
 format = "bf16"
@@ -1557,10 +2135,32 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_ranks"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_kv"
 cubin = "opt_rows_sm121"
 family = "rows"
     format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_kv_rope"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
 hidden = 5120
 intermediate = 576
 experts = 384
@@ -1605,6 +2205,138 @@ entry = "opt_rows_attn_values"
 cubin = "opt_rows_sm121"
 family = "rows"
     format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_attn_values_rope"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_kv"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_kv_rope"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_attn_scores"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_attn_values"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_attn_values_rope"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_commit_kv"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "mx-fp8"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_commit_rows"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_idx_extra"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_tree_remap_selected"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_funnel_scores"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_funnel_compact"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "f32"
 hidden = 5120
 intermediate = 576
 experts = 384
@@ -1690,6 +2422,39 @@ top_k = 6
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_head_screen_exact"
+cubin = "opt_rows_sm121"
+family = "rows"
+    format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_head_screen_fp8t_build"
+cubin = "opt_rows_sm121"
+family = "rows"
+    format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_head_screen_fp8t_rows"
+cubin = "opt_rows_sm121"
+family = "rows"
+    format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_head_screen_fp8t_mma"
 cubin = "opt_rows_sm121"
 family = "rows"
     format = "bf16"
@@ -1834,6 +2599,19 @@ top_k = 6
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_shared_swiglu_fp8"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+catalogue = "deepseek-rows-activation"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_hostw_bf16w"
 cubin = "opt_rows_sm121"
 family = "rows"
@@ -1882,6 +2660,28 @@ entry = "opt_rows_hostw_f32w_f32o_ring"
 cubin = "opt_rows_sm121"
 family = "rows"
 format = "f32"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121"
+family = "rows"
+format = "bf16"
 hidden = 5120
 intermediate = 576
 experts = 384
@@ -2005,6 +2805,28 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_sm121"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_sm121"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 5120
 intermediate = 576
 experts = 384
@@ -2148,6 +2970,17 @@ top_k = 6
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -2508,6 +3341,175 @@ top_k = 6
 
 [[instance]]
 source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_bf16o_m1_n16"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_bf16o_m1_n8"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_dual_fp8a_bf16o_m1"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_dual_fp8a_bf16o_m1_n16"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_f32o_m1"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_f32o_m1_n16"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_f32o_m1_n8"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_bf16o_m1_p7"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_fp8a_f32o_m1_p7"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_dual_fp8a_bf16o_m1_p7"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_p7_flags"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_p7_write"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_p7_check"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_mma_bf16a_bf16o_m1"
 cubin = "opt_gemv_sm121"
 family = "rows"
@@ -2522,6 +3524,32 @@ top_k = 6
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_mma_bf16a_bf16o_m2"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_bf16a_fp8q_m1"
+cubin = "opt_gemv_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+catalogue = "deepseek-rows-gemm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_gemv_sm121.cu"
+entry = "opt_gemv_mma_bf16a_fp8q_m2"
 cubin = "opt_gemv_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -2547,6 +3575,19 @@ top_k = 6
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rmsnorm_bf16"
+cubin = "opt_misc_sm121"
+family = "rows"
+format = "bf16"
+catalogue = "deepseek-rows-norm"
+catalogue_dims = ["hidden"]
+hidden = 5120
+intermediate = 576
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rmsnorm_quant_bf16"
 cubin = "opt_misc_sm121"
 family = "rows"
 format = "bf16"
@@ -2733,6 +3774,18 @@ positions = 2097152
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_append"
+cubin = "opt_misc_sm121"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 5120
+head_dim = 512
+ratio = 1
+positions = 2097152
+
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
 cubin = "opt_misc_sm121"
 family = "csa2"
 format = "f32"
@@ -3564,6 +4617,20 @@ markov_rank = 256
 
 [[instance]]
 source = "opt_draft_sm121.cu"
+entry = "opt_draft_head_fp4t"
+cubin = "opt_draft_sm121_s2"
+family = "drafter"
+format = "mx-fp4-row"
+catalogue = "deepseek-mtp"
+hidden = 4096
+hc = 4
+taps = 2
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
 entry = "opt_draft_logits_fp8"
 cubin = "opt_draft_sm121_s2"
 family = "drafter"
@@ -4041,6 +5108,39 @@ intermediate = 128
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb1"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb2"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb4"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
 cubin = "opt_rows_sm121_s2"
 family = "rows"
@@ -4438,6 +5538,28 @@ top_k = 4
 intermediate = 128
 
 [[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121_s2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_f32o"
 cubin = "opt_mma_sm121_s2"
@@ -4498,6 +5620,28 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_sm121_s2"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_sm121_s2"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 4096
 experts = 64
 top_k = 4
@@ -4641,6 +5785,17 @@ intermediate = 128
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_sm121_s2"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 128
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_sm121_s2"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -5221,6 +6376,18 @@ positions = 1048576
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_append"
+cubin = "opt_misc_sm121_s2"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 2
+positions = 1048576
+
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
 cubin = "opt_misc_sm121_s2"
 family = "csa2"
 format = "f32"
@@ -6327,6 +7494,39 @@ intermediate = 512
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb1"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb2"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb4"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
 cubin = "opt_rows_sm121_s2w1"
 family = "rows"
@@ -6724,6 +7924,28 @@ top_k = 4
 intermediate = 512
 
 [[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121_s2w1"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_f32o"
 cubin = "opt_mma_sm121_s2w1"
@@ -6784,6 +8006,28 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_sm121_s2w1"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2w1"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_sm121_s2w1"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 4096
 experts = 64
 top_k = 4
@@ -6927,6 +8171,17 @@ intermediate = 512
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_sm121_s2w1"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 512
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_sm121_s2w1"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -7481,6 +8736,18 @@ ratio = 2
 positions = 1048576
 
 [[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
+cubin = "opt_misc_sm121_s2w1"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 2
+positions = 1048576
+
+[[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_sm121"
 cubin = "b12x_mxfp8_dense_sm121_s2w1"
@@ -7930,6 +9197,39 @@ intermediate = 256
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb1"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb2"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb4"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "f32"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
 cubin = "opt_rows_sm121_s2w2"
 family = "rows"
@@ -8327,6 +9627,28 @@ top_k = 4
 intermediate = 256
 
 [[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_sm121_s2w2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_f32o"
 cubin = "opt_mma_sm121_s2w2"
@@ -8387,6 +9709,28 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_sm121_s2w2"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_sm121_s2w2"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_sm121_s2w2"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 4096
 experts = 64
 top_k = 4
@@ -8530,6 +9874,17 @@ intermediate = 256
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_sm121_s2w2"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+experts = 64
+top_k = 4
+intermediate = 256
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_sm121_s2w2"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -9074,6 +10429,18 @@ intermediate = 256
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_append"
+cubin = "opt_misc_sm121_s2w2"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 2
+positions = 1048576
+
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
 cubin = "opt_misc_sm121_s2w2"
 family = "csa2"
 format = "f32"
@@ -10094,6 +11461,39 @@ top_k = 8
 
 [[instance]]
 source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb1"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "f32"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb2"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "f32"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_mhc_post_partials_rb4"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "f32"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
 cubin = "opt_rows_h4096_sm121"
 family = "rows"
@@ -10491,6 +11891,28 @@ experts = 288
 top_k = 8
 
 [[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_bf16w_f32o_mr"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "bf16"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_rows_sm121.cu"
+entry = "opt_rows_hostw_weights_f32"
+cubin = "opt_rows_h4096_sm121"
+family = "rows"
+format = "bf16"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_bf16o"
 cubin = "opt_mma_h4096_sm121"
@@ -10607,6 +12029,28 @@ entry = "opt_mma_head_fp8t_f32o"
 cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-row"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_f32o"
+cubin = "opt_mma_h4096_sm121"
+family = "rows"
+format = "mx-fp4-row"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_head_fp4t_m16_f32o"
+cubin = "opt_mma_h4096_sm121"
+family = "rows"
+format = "mx-fp4-row"
 hidden = 4096
 intermediate = 512
 experts = 288
@@ -10750,6 +12194,17 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
+cubin = "opt_mma_h4096_sm121"
+family = "rows"
+format = "mx-fp8-tiled"
+hidden = 4096
+intermediate = 512
+experts = 288
+top_k = 8
+
+[[instance]]
+source = "opt_mma_sm121.cu"
+entry = "opt_mma_index_scores_cert"
 cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
@@ -11487,6 +12942,18 @@ head_dim = 512
 ratio = 1
 positions = 2097152
 
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_fused"
+cubin = "opt_misc_h4096_sm121"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 1
+positions = 2097152
+
 
 # The rest of the width-bound families at GLM-5.3-Flash's geometry: the head, seams, router,
 # routed, select, drafter, mla and csa2 bodies the loop loads, at hidden 4,096 with 288 experts,
@@ -11914,6 +13381,20 @@ entry = "opt_draft_head_fp8t"
 cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "mx-fp8-row"
+catalogue = "deepseek-mtp"
+hidden = 4096
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_head_fp4t"
+cubin = "opt_draft_h4096_sm121"
+family = "drafter"
+format = "mx-fp4-row"
 catalogue = "deepseek-mtp"
 hidden = 4096
 hc = 4

@@ -254,6 +254,92 @@ fold; `opt_select_sm121.cu:1-38`), and `fast_select` is a rank over the same tot
 those kernel comments and the shared bodies; the switch moves where the score is computed, not
 the operations.
 
+### `diagnostics.index_mma`
+
+Read in `IndexMma::open` (`crates/sparkflash-forward/src/tp4_forward/rows.rs`). On, the decode
+selects score their keys with `opt_mma_index_scores_cert` (`kernels/opt_mma_sm121.cu`) from a
+packed FP4 copy of each lane's index keys, not with `opt_select_scores_seg(s)`.
+- Packing checks that every value is exactly its E2M1 code times the block's ue8m0 scale
+  (`opt_bulk_fp4_pack`, frag bit 1), so the MMA's products are the f32 products.
+- A key whose query and key block-exponent spreads sum to at most 9 (codes in `[77, 177]`) has an
+  exact 512-term sum in binary32. That is a bound on the partial sums, confirmed on GB10 by
+  `scripts/probes/gb10-hmma-exact.cu`. An exact sum equals the scalar chain's sum, so the bf16
+  rounds, weight product and ascending head fold that follow are the reference's.
+- Every other key's terms come from `ois_scalar_dot`, the scalar kernel's own chain.
+
+Gate: `diagnostics.index_mma_check` on the cluster (`docs/next-optimization-levers.md`, P4):
+`138,655,951` scores compared, `0` differ.
+
+### `diagnostics.index_mma_check`
+
+It runs the scalar scorer beside the tensor cores on every select and compares the two on the
+host. The scalar scores go to a buffer of their own, and the select reads the tensor cores'
+scores either way.
+
+### `diagnostics.moe_scale_records`
+
+Read at `crates/sparkflash-forward/src/tp4_forward.rs` (`attach_moe_routed`). It builds, at load,
+row records of every routed expert's ue8m0 scale planes (`opt_moe_scale_records_sm121`,
+`kernels/opt_moe_sm121.cu`), and the multi-row routed kernels `opt_moe_gate_up_dedup` and
+`opt_moe_down_dedup` read their scale codes through them (`opt_moe_scale_at`).
+- A record holds a row's largest code and each code's two-bit difference from it. A row whose codes
+  span more than four values, or whose largest code is `0xFF`, is marked and read from the raw
+  plane, which stays resident.
+- Decoding is integer arithmetic on the stored code bytes, so each kernel multiplies by the same
+  `spark_ue8m0_decode` value as before. Weights, activations, products and folds are unchanged.
+- At load every code is read back through `opt_moe_scale_at` and compared with the raw plane. The
+  run refuses to start if any code differs.
+
+### `diagnostics.dense_seven_bit`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/spec.rs` (`serve_ticks`). During the boot warm-up
+the E4M3-activation tensor-core GEMVs (`kernels/opt_gemv_sm121.cu`: the 32-, 16- and 8-column
+forms, the f32-output form and the dual form) note every whole plane they launch. After the warm-up
+each noted plane gets a seven-bit copy (`opt_gemv_p7_flags`, `opt_gemv_p7_write`), and later
+launches on it take the `_p7` entries, which read the copy.
+- A group of eight codes whose exponent fields all have their top bit set is stored in 56 bits,
+  each code without that bit. Any other group is stored as its eight bytes.
+- The kernels put the bit back (`og7_group`) and hand the MMA the plane's own bytes, so the
+  products, folds and roundings are unchanged.
+- At build time every group of every copy is read back through `og7_group` (`opt_gemv_p7_check`)
+  and compared with the plane. The run refuses to start if any group differs.
+- The switch needs the warm-up. With `prefill.warmup` off, asking for it is refused.
+
+### `diagnostics.select_segments`
+
+Read at `crates/sparkflash-forward/src/tp4_forward.rs` (the opt select's load) and
+`crates/sparkflash-forward/src/tp4_forward/rows.rs` (`select_segments`). A decode rows select whose
+rows reach past 12,288 compressed positions (three segments) runs as `opt_select_rows_seg` and `opt_select_rows_merge`
+(`kernels/opt_select_sm121.cu`) instead of one block a row (`opt_select_rows`, `opt_select_rows_tab`).
+- Each 4096-position segment keeps its own top-k by (key descending, position ascending). The merge
+  takes the row's top-k of those candidates in the same order.
+- A position the whole-row select chooses has fewer than top-k positions ahead of it, so its segment
+  keeps it. The candidates sit in position order, so ties break as before. The same positions land
+  in the same slots. Scores and keys are unchanged.
+- The candidate-source layer (mask_mode 2) keeps the whole-row select, which builds its candidate
+  mask.
+
+### `diagnostics.seam_row_split`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/rows.rs` (`seam_row_split_rows`, `rows_seam`,
+`rows_post_seam`, `seam_split_tail`) and `crates/sparkflash-forward/src/tp4_forward.rs`
+(`reduce_rows_for_post`'s `tail`). A decode seam of under 16 rows whose sublayer's post is the
+fused rank-sum post splits its stream predictor by rows (decode-math Proposal 2):
+- Each rank reads six of the 24 rows of the seam's mix plane (`opt_rows_mhc_partials_split_rb*`,
+  or the split form of the post before it). Each of its six mixes is summed in the full kernel's
+  order, so it has the full seam's bits for that row.
+- The tail (`opt_rows_mhc_tail_split`) writes the six mixes and the stream's sum of squares (the
+  same on every rank) behind the rows the sublayer exchanges. The norm and the codes are
+  unchanged.
+- The exchange carries them unsummed. The post after it
+  (`opt_rows_mhc_post_partials_ranks_split*` / `_splitin*`) puts the 24 mixes back in row order and
+  runs the tail's own coefficient map (`or_coefficient_tail_warp`) on them. The table is the one the
+  whole seam's tail would have written. Block 0 writes the table and the pre mix to their buffers
+  for later readers.
+- The last layer's FFN seam, a split or bulk chunk, the drafter, and any seam whose post is not the
+  fused rank-sum post keep the whole predictor. An exchange that would sum the mixes refuses. So
+  does a world other than four.
+
 ## Drafter
 
 ### `drafter.row_table`
@@ -432,6 +518,33 @@ its own, so a lane holds a window ring instead of one row a position. It changes
 drafter attends to, so it moves the proposals and their acceptance; every emitted token is still
 the target's verify pick. Gate: the `verdict` rule above (a drafted turn's ids equal the plain
 turn's).
+
+### `speculation.opening_memo`
+
+Read at `crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs` (`Openings`). On (the
+default), a reply's first speculative step offers, as its first draft, the token that followed the
+reply's first token the last time a reply began with it, when the drafter's own first draft missed
+there that time. It replaces one proposal with another; the verify row for it is the target's, and
+the acceptance loop is the one every draft goes through. Gate: the `verdict` rule above (a
+drafted turn's ids equal the plain turn's).
+
+### `speculation.echoes`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/batch.rs` (`Echoes`). On, a decoding sequence
+whose last eight tokens occurred earlier in its prompt or reply may verify the tokens that followed
+that occurrence in place of the drafter's drafts, when the copy is expected to beat the drafter's
+rate. It replaces one proposal chain with another; the verify rows are the target's, and the
+acceptance loop is the one every draft goes through. Gate: the `verdict` rule above (a drafted
+turn's ids equal the plain turn's).
+
+### `speculation.copies`
+
+Read at `crates/sparkflash-forward/src/tp4_forward/batch.rs` (`Copies`, `CopyParts`). On, a
+decoding sequence may verify, after any prefix of the drafter's tokens or in their place, the
+tokens that followed the longest earlier occurrence of its end; the depth is where a further row
+stops paying at the sequence's token rate. The tokens, their order and their number are proposals:
+the verify rows are the target's, and the acceptance loop is the one every draft goes through.
+Gate: the `verdict` rule above (a drafted turn's ids equal the plain turn's).
 
 ### `speculation.dspark_k`
 

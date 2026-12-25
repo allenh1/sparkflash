@@ -196,7 +196,7 @@ __device__ __forceinline__ void cert_lm_head_body(
         (void)step_seq;
     }
     // The count is the number of ALL certified entries, so every thread contributes its own prunes.
-    // Until D31 the atomic lived inside the lane-0 block above and added lane 0's count alone, which
+    // Until the fix that re-pinned this cubin the atomic lived inside the lane-0 block above and added lane 0's count alone, which
     // undercounted the pruning path (4,899 flags against 34 published in windows b21/b23). The count
     // is a sum of integers, so the accumulation order does not matter and the value is deterministic
     // across runs; a thread with no prunes skips the atomic, so the all-exact path is unchanged.

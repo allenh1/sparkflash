@@ -49,7 +49,8 @@ The switches are the base's shared ones, one name for every family:
 | `SPARKFLASH_DRAFTER` | the DFlash 2 block drafter's directory; without it the MTP layer drafts |
 | `SPARKFLASH_DRAFT` | `off` decodes a token a step |
 | `SPARKFLASH_LATENT_CACHE` | `f32` keeps the attention window's latent in f32 instead of E4M3 (wants a smaller `--context`) |
-| `SPARKFLASH_LANE_MEMORY_MB` | the lanes' shared memory budget |
+| `SPARKFLASH_LANE_MEMORY_MB` | a fixed budget for the lanes' shared memory |
+| `SPARKFLASH_MEMORY_UTILIZATION` | the share of each node's memory in use once the lanes are full (`--memory-utilization`, 0.95 by default): without a fixed budget, the lanes take what it leaves after setup on the tightest node |
 
 `--context` sets the window (1,048,576 by default). The base refuses, by name, what it does not
 do rather than ignore it: `--fuse-batch` and `--concurrency` (the packed models' knobs; the group
@@ -58,7 +59,7 @@ since GLM's stated walk never launches those images (`=0` is accepted). The crat
 `SPARKFLASH_GLM_*` names are gone.
 
 The proofs are doc 08 section 3's: the described-model tests
-(`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`), the `glm-wiring` seam gate at
+(`crates/sparkflash-engine/tests/described_glm.rs`), the `glm-wiring` seam gate at
 worlds 1, 2 and 4, the registered card (`numerics/references/glm53-tp4-sm121a-v4.json`) and the
 served gate.
 
@@ -111,7 +112,7 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 The fixture runs with a byte codec: it proves the dispatch, driver, backend, session and router,
 not the released tokenizer or the model's quality. The gate was the crate's `tests/serve_tiny.rs`
 (deleted with it); the hosted proof is
-`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`.
+`crates/sparkflash-engine/tests/described_glm.rs`.
 
 ### The released model at TP=4
 
@@ -166,7 +167,7 @@ the bytes a rank (`SPARKFLASH_TWO_SHOT_ROWS`, default 16, 0 for never).
 The four-rank serve arm drafts with a DFlash 2 block drafter when the profile names one
 (`SPARKFLASH_GLM_DFLASH2`, the typed `speculation.drafter` field): every rank loads it, a
 request's window is a block-drafting one, and the depth is the shared speculator's
-([D72](../DECISIONS.md)) — adaptive, because the block drafter says how sure it is of each draft,
+— adaptive, because the block drafter says how sure it is of each draft,
 weighed against `DFLASH2_STEP_COST`. This is the first served measurement of it (2026-11-05, four
 Sparks, converted ranks, one stream, greedy, 24-token prompt, 200 generated tokens, one run each):
 
@@ -527,7 +528,7 @@ after a start still ran its 40-token prompt in 0.81 s, against 0.34-0.42 s for t
   `tool_calls` field the way the Qwen arm's dialect layer does. The prompt side (the catalogue and
   the XML instructions) is rendered, so a client that reads the XML can use it, but a client that
   expects structured calls cannot yet. The `<think>` block is split into
-  `reasoning_content` by [`GlmResponseEngine`](../../crates/sparkflash-api/src/glm.rs).
+  `reasoning_content` by [`ArgKeyReplyEngine`](../../crates/sparkflash-api/src/reply/tool_call_arg_key.rs).
 * One TP=1 process cannot hold the released checkpoint; the arm refuses that configuration with
   the 328.3 GB reason rather than attempting the upload.
 * The 1M default needs the E4M3 latent cache; the f32 cache needs 34.4 GiB a rank there and does

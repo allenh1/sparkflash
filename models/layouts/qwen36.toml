@@ -16,6 +16,23 @@
 
 schema = 1
 id = "qwen36-35b-a3b-fp8"
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
+profile = "qwen36_35b_a3b_fp8"
+# The strategy ledger the serve prints and holds itself to (doc 11 S2b).
+ledger = "qwen"
+
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+[release]
+id = "Qwen/Qwen3.6-35B-A3B-FP8"
+weights = "qwen3.6-35b-a3b-fp8"
+family = "qwen3.6"
+label = "Qwen"
+context_tokens = 262_144
+max_output_tokens = 32_768
+world = 1
+vision = false
 
 [match]
 architectures = ["Qwen3_5MoeForConditionalGeneration"]
@@ -77,11 +94,6 @@ ignore = "null in both released Qwen3.8 documents; the stage reads the final hid
 # config.json text_config.mtp.rope_theta: equals the language rotary base.
 path = "text_config.mtp.rope_theta"
 ignore = "equal to text_config.rope_parameters.rope_theta (10000000) in both released documents; the stage takes the reference layer's rotary base"
-
-[[keys]]
-# config.json text_config.rope_parameters.mrope_interleaved: the arm's rotary layout.
-path = "text_config.rope_parameters.mrope_interleaved"
-ignore = "the arm's rotary step reads the mRoPE interleaving itself; the shared tensor plan's names and shapes do not depend on the order"
 
 [[keys]]
 # config.json text_config.rope_parameters.rope_type: 'default' in both releases.
@@ -445,7 +457,7 @@ value = "logits"
 name = "shared_gate"
 value = "sigmoid"
 
-# The activation recipe (D127). config.json quantization_config.activation_scheme is dynamic:
+# The activation recipe (D127: activations follow the release's recipe). config.json quantization_config.activation_scheme is dynamic:
 # the producer (transformers integrations/finegrained_fp8.py:208-253, fp8_linear with no
 # activation_scale) quantizes each token's activations to E4M3 per group of weight_block_size[1]
 # (128) at every FP8 linear.
@@ -484,6 +496,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.input_layernorm.weight"
@@ -590,6 +603,7 @@ role = "shared_expert"
 dtype = "bf16"
 shape = [1, "hidden"]
 split = "whole"
+resident = "router"
 repeat = "layers"
 when = { ffn = "moe" }
 
@@ -942,6 +956,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 [[tensor]]
@@ -952,6 +967,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 [[tensor]]
@@ -962,6 +978,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["2 * heads * head_dim", "hidden"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -973,6 +990,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(2 * heads * head_dim + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -984,6 +1002,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["kv_heads * head_dim", "hidden"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -995,6 +1014,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(kv_heads * head_dim + 127) / 128", "(hidden + 127) / 128"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1006,6 +1026,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["kv_heads * head_dim", "hidden"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1017,6 +1038,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(kv_heads * head_dim + 127) / 128", "(hidden + 127) / 128"]
 split = "kv_rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1028,6 +1050,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "heads * head_dim"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1039,6 +1062,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(heads * head_dim + 127) / 128"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1050,6 +1074,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1061,6 +1086,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["head_dim"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1072,6 +1098,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["routed", "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1083,6 +1110,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1094,6 +1122,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(shared_width + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1105,6 +1134,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1116,6 +1146,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(shared_width + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1127,6 +1158,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "shared_width"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1138,6 +1170,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(shared_width + 127) / 128"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1149,6 +1182,7 @@ role = "mtp"
 dtype = "bf16"
 shape = [1, "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1160,6 +1194,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1171,6 +1206,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1182,6 +1218,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1193,6 +1230,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
 split = "rows"
+resident = "experts-column"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1204,6 +1242,7 @@ role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "moe_intermediate"]
 split = "columns"
+resident = "experts-row"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1215,6 +1254,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(moe_intermediate + 127) / 128"]
 split = "columns"
+resident = "experts-row"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1428,3 +1468,30 @@ role = "vision"
 dtype = "bf16"
 shape = ["vision_width"]
 split = "whole"
+
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template
+# (revision c653bba46dfa06e9658dcc0b0dc87fe4685f14a2, line 153) closes thinking when
+# enable_thinking is false; it reads no reasoning effort.
+[prompt]
+thinking = "enable_thinking"
+
+# The image processor (doc 11 V1a), from Qwen2VLImageProcessor: smart_resize to a
+# multiple of the merge cell inside the pixel budget, transparency onto white (convert_to_rgb), no
+# padding, and the fast processor's fused rescale and normalisation (v - 127.5) / 127.5 (a mean
+# and std of 0.5). The floor is the released document's size.shortest_edge; its longest_edge
+# replaces the ceiling when the document is beside the checkpoint, and the engine's own cap
+# bounds it either way. The template writes vision_start and vision_end around the placeholder
+#.
+[image]
+plan = "smart_resize"
+min_pixels = 65536
+form = "fused"
+mean = [0.5, 0.5, 0.5]
+std = [0.5, 0.5, 0.5]
+fill = 0
+placement = "none"
+alpha = "blend"
+alpha_background = [255, 255, 255]
+span = "enclosed"
+open = { token = "vision_start_token_id" }
+close = { token = "vision_end_token_id" }

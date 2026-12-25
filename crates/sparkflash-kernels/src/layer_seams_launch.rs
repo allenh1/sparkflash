@@ -22,7 +22,7 @@
 //! * mhc_ffn_seams - the same for the FFN predictor, plus the FFN activation quantiser, so the
 //!   FFN's E4M3 code row is produced in the same launch that makes the row it encodes;
 //! * w8a8_prologue_e4m3 - the attention projection's activation quantiser over the normed row,
-//!   with the reference's BF16 narrowing applied before the MX block rule (D39 rule 1: the W8A8
+//!   with the reference's BF16 narrowing applied before the MX block rule (the released W8A8 rule, D39: the W8A8
 //!   activation is a BF16 module output, so the amax and the codes are the narrowed values');
 //! * mhc_attn_residual - the attention sublayer's hc_post over the reduced delta, the entry's hc
 //!   rows and its post+comb table;

@@ -1,0 +1,11 @@
+# A DFly2 drafter that drafts its block causally beside a stated stack, its hidden correction
+# read from one of the target's layers. Its document copies the target's model_type.
+schema = 1
+id = "dfly2-causal"
+kind = "dfly2"
+stack = "stated"
+doc = "docs/models/glm53-dfly2-b6.md"
+
+[match]
+architectures = ["DFlyGlm53DraftModel"]
+model_types = ["glm5_next_text"]

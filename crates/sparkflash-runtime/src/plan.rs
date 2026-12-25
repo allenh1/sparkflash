@@ -26,8 +26,7 @@
 //!
 //! An arm whose every layer is catalogue parts therefore writes no walk: it is a host and its
 //! parts. A family with a part of its own adds one [`PartExec`] and registers it
-//! ([`crate::PartRegistry`]); `crates/sparkflash-model-dense/tests/onboard_example.rs` is the
-//! worked example.
+//! ([`crate::PartRegistry`]); Dory's walk is the worked example.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -35,6 +34,7 @@ use sparkflash_model::Sampler;
 use sparkflash_model::backend::{BackendError, Sampling, StepOutput};
 use sparkflash_model::compose::{LayerStep, StepRole};
 use sparkflash_model::parts::Part as PartKind;
+use sparkflash_model::state::StateShape;
 
 use crate::layout::{LaneState, Limits, Region, StateLayout, check_checkpoint, check_rewind};
 use crate::part::{PartBody, PartExec, PartHost};
@@ -93,7 +93,56 @@ pub trait PlanLane {
     /// counts a request, such as a drafter's speculation counters or its queued answers, starts
     /// over. A lane that counts nothing does nothing.
     fn requested(&mut self) {}
+
+    /// [LaneState::state_shape] of the lane. `None`, the default, keeps the state in the lane.
+    fn state_shape(&self) -> Option<StateShape> {
+        None
+    }
+
+    /// [LaneState::export_rows] of the lane.
+    ///
+    /// # Errors
+    /// A lane with no [Self::state_shape], or a device failure.
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        let _ = (first, count, out);
+        Err(BackendError::new(Self::DEVICE, NO_STATE_IMAGE))
+    }
+
+    /// [LaneState::import_rows] of the lane.
+    ///
+    /// # Errors
+    /// A lane with no [Self::state_shape], memory it cannot back, or a device failure.
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        let _ = (first, count, rows);
+        Err(BackendError::new(Self::DEVICE, NO_STATE_IMAGE))
+    }
+
+    /// [LaneState::export_point] of the lane.
+    ///
+    /// # Errors
+    /// A lane with no [Self::state_shape], a point it does not hold, or a device failure.
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        let _ = at;
+        Err(BackendError::new(Self::DEVICE, NO_STATE_IMAGE))
+    }
+
+    /// [LaneState::import_point] of the lane: whatever it keeps of the ids it forwarded is
+    /// `tokens`' after this, and its rewind point is their end.
+    ///
+    /// # Errors
+    /// A lane with no [Self::state_shape], bytes that are not its own, or a device failure.
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        let _ = (tokens, point);
+        Err(BackendError::new(Self::DEVICE, NO_STATE_IMAGE))
+    }
 }
+
+const NO_STATE_IMAGE: &str = "this lane does not hand its state out or take one back";
 
 /// What a pass is, as a planned walk's host sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +151,19 @@ pub struct PlanPass {
     pub kind: PassKind,
     /// The rows of the prompt still to come after a prompt chunk ([`Pass::prompt_end`]).
     pub prompt_end: Option<usize>,
+    /// The rows still to come before the position the prompt's state is handed out at
+    /// ([`Pass::waypoint`]).
+    pub waypoint: Option<usize>,
+}
+
+impl PlanPass {
+    /// The rows still to come before the next position a sequence may be taken up at: the
+    /// waypoint while one is ahead, the prompt's end otherwise. A drafter's window of prompt
+    /// work reaches back from there.
+    #[must_use]
+    pub fn rows_to_point(&self) -> usize {
+        self.waypoint.or(self.prompt_end).unwrap_or(0)
+    }
 }
 
 /// One sequence of a planned walk: the host's lane, the ids its state holds and its sampler.
@@ -179,6 +241,36 @@ impl<L: PlanLane> LaneState for PlanSeq<L> {
 
     fn room(&self, positions: usize, reset: bool) -> bool {
         self.lane.room(positions, reset)
+    }
+
+    fn state_shape(&self) -> Option<StateShape> {
+        self.lane.state_shape()
+    }
+
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        self.lane.export_rows(first, count, out)
+    }
+
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        self.lane.import_rows(first, count, rows)
+    }
+
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        self.lane.export_point(at)
+    }
+
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        self.lane.import_point(tokens, point)?;
+        // The next prompt's head resets the sampler and records the whole prompt.
+        self.history.clear();
+        self.history.extend_from_slice(tokens);
+        self.sampler.truncate(0);
+        Ok(())
     }
 }
 
@@ -919,11 +1011,16 @@ impl<H: PlanHost> Walk for PlanWalk<H> {
             kind,
             constraint: _,
             prompt_end,
+            waypoint,
             hook,
         } = pass;
         let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
         let scratch = self.scratch()?;
-        let plan = PlanPass { kind, prompt_end };
+        let plan = PlanPass {
+            kind,
+            prompt_end,
+            waypoint,
+        };
         let mut pairs: Vec<(&mut Self::Seq, &[u32])> = segments
             .iter_mut()
             .map(|segment| (&mut *segment.seq, segment.rows))

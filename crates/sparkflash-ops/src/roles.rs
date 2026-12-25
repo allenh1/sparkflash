@@ -224,6 +224,10 @@ pub struct SegmentRows<'a> {
     /// order: slab r holds `rows` copies of its region a region's bytes apart, copy t the region
     /// as it stood after the segment's row t. Empty when the pass keeps none.
     pub snapshots: &'a [Deviceptr],
+    /// The sequence's multimodal rotary table when its prompt holds images (Qwen's mRoPE): a
+    /// grouped-query body turns its rows through [GqaAttention::with_mrope]'s kernel, and one
+    /// opened without it refuses the segment. `None`: every axis at the row's slot.
+    pub rotary: Option<calls::MropeTable>,
 }
 
 /// The launch half of a body's host: every launch on the host's stream, in the order the body
@@ -302,6 +306,73 @@ pub trait DeviceCx: Launcher {
             format!(
                 "a body asked for {rows} projected rows {stride} floats apart, and this host's projection writes packed rows only"
             ),
+        ))
+    }
+
+    /// The low-rank mix's up projection fused with its typed mix
+    /// ([crate::tiled::TiledProjection::project_mix]): `linear` the up weight with each column's
+    /// four streams' rows interleaved, `input` the bottleneck rows, `normed` the streams' normed
+    /// rows, the mix into `mixed`. Returns false, launching nothing, where the host does not fuse
+    /// them for these rows, and the body projects and mixes apart.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    fn project_mix(
+        &self,
+        linear: &Self::Linear,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<bool, BackendError> {
+        let _ = (linear, input, normed, mixed, rows);
+        Ok(false)
+    }
+
+    /// Whether [Self::project_bf16_rows] takes `linear` over `rows` rows.
+    fn takes_bf16_rows(&self, linear: &Self::Linear, rows: usize) -> bool {
+        let _ = (linear, rows);
+        false
+    }
+
+    /// Whether [Self::project_mix16] takes `linear` over `rows` rows.
+    fn takes_mix16(&self, linear: &Self::Linear, rows: usize) -> bool {
+        let _ = (linear, rows);
+        false
+    }
+
+    /// [Self::project] over input rows stored as BF16 words, the bits of f32 rows holding the
+    /// same (BF16) values, where [Self::takes_bf16_rows] says the host reads them.
+    ///
+    /// # Errors
+    /// A projection the host does not read BF16 rows into, or the driver's refusal.
+    fn project_bf16_rows(
+        &self,
+        linear: &Self::Linear,
+        input: Deviceptr,
+        output: Deviceptr,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let _ = (linear, input, output);
+        Err(BackendError::new(
+            ROLE,
+            format!("this host does not project {rows} rows of BF16 words"),
+        ))
+    }
+
+    /// [Self::project_mix] over normed rows stored as BF16 words, where [Self::takes_mix16]
+    /// says the host fuses it.
+    ///
+    /// # Errors
+    /// A projection the host does not fuse so, or the driver's refusal.
+    fn project_mix16(
+        &self,
+        linear: &Self::Linear,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let _ = (linear, mix);
+        Err(BackendError::new(
+            ROLE,
+            format!("this host does not fuse the mix over {rows} BF16 normed rows"),
         ))
     }
 
@@ -941,11 +1012,467 @@ impl HeldGroupedExperts {
     }
 }
 
+/// The rows [GroupedTokenExperts::run] reads and writes over `count` rows of `top_k` slots.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedTokenRows {
+    /// `[slots]` i32, the router's choice.
+    pub indices: Deviceptr,
+    /// `[count][weight_stride]` f32, each row's routing weights in its first `top_k` entries
+    /// (unread by the held form, whose combine weighs the rows).
+    pub weights: Deviceptr,
+    /// `[count][hidden]` f32, the normed rows.
+    pub input: Deviceptr,
+    /// `[slots]` i32, the plan's slot order.
+    pub sorted: Deviceptr,
+    /// `[4 * items]` i32, the plan's items.
+    pub items: Deviceptr,
+    /// One i32, the plan's item count.
+    pub item_count: Deviceptr,
+    /// The gate's and the up's f32 sums: `[slots][intermediate]` each, or for the BF16 form one
+    /// such plane a K slice ([GroupedTokenExperts::gate_up_floats] floats each).
+    pub gate: Deviceptr,
+    /// See [Self::gate].
+    pub up: Deviceptr,
+    /// `[slots][intermediate]` f32, the SwiGLU.
+    pub activated: Deviceptr,
+    /// `[slots][hidden]` f32, each slot's down row as [TokenExperts]' pass of the same form
+    /// writes it for the combine: under its routing weight (FP8), or held and unweighted (BF16).
+    pub partials: Deviceptr,
+}
+
+/// The forms [GroupedTokenExperts] runs: the arithmetic of one of [TokenExperts]' forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupedTokenForm {
+    /// The plain FP8 form: E4M3 weights with one BF16 inverse scale a 128 x 128 tile, the
+    /// SwiGLU in f32 and each slot's down row weighted.
+    Fp8,
+    /// The held BF16 form (doc 12 L4, D243: one expert arithmetic at every row count): BF16 weights, `token_swiglu_held` over the gate's
+    /// and the up's sums (held on the read, clamped where the release clamps) and each slot's
+    /// down row rounded to BF16 and unweighted, for the held combine to weigh.
+    Bf16Held,
+}
+
+/// Routed experts on the tensor cores at any row count: one of [TokenExperts]' forms as the
+/// grouped MMA on the shared prefill tile. The shared plan cuts the slots into items of
+/// [crate::moe::grouped::ITEM_ROWS] an expert, so each expert's weights are read once a pass.
+/// The plain FP8 form (carried from the Qwen crate onto the base by doc 11 C2) runs
+/// `bulk_moe_gate_up_fp8` / `bulk_moe_swiglu_fp8` / `bulk_moe_down_fp8`; the held BF16 form
+/// (Laguna's token route) `bulk_moe_gate_up_bf16` / `token_swiglu_held_parts` /
+/// `bulk_moe_down_bf16`, its gate and up in one launch over the layer's K slices
+/// ([Self::slices]), which `token_swiglu_held_parts` adds in order.
+/// Gate and up read the f32 activation as the tile's two BF16 planes (head and remainder) and
+/// E4M3 or BF16 weights, exact in BF16; each projection's sum is f32 in the tile's order, a
+/// different order from the token passes' (a numerics note under the numerics policy, D67). The tile computes each row
+/// from its own activation alone, so a decode lane's rows do not change with the rows beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupedTokenExperts {
+    plan: Bound,
+    gate_up: Bound,
+    swiglu: Bound,
+    down: Bound,
+    form: GroupedTokenForm,
+    /// The held BF16 form's few-row passes, `[gate/up, down]` at 16 and at 32 rows an item
+    /// ([Self::FEW_ROWS]).
+    few: Option<[[Bound; 2]; 2]>,
+    /// The most rows a step takes on [Self::few] ([Self::with_few_rows]).
+    few_rows: usize,
+}
+
+impl GroupedTokenExperts {
+    /// The plain FP8 passes.
+    pub const FP8: KernelTable<3> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_fp8", Precision::Fp8E4M3),
+            ("bulk_moe_swiglu_fp8", Precision::Fp8E4M3),
+            ("bulk_moe_down_fp8", Precision::Fp8E4M3),
+        ],
+    };
+    /// The held BF16 form's gate/up and down passes.
+    pub const BF16_HELD: KernelTable<2> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_bf16", Precision::Bf16),
+            ("bulk_moe_down_bf16", Precision::Bf16),
+        ],
+    };
+    /// The held BF16 form's few-row passes (doc 12 L5): the tile's chain a warp eight columns,
+    /// gate/up and down for items of at most 16 rows, then of at most 32.
+    pub const FEW_ROWS: KernelTable<4> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_bf16_rows16", Precision::Bf16),
+            ("bulk_moe_down_bf16_rows16", Precision::Bf16),
+            ("bulk_moe_gate_up_bf16_rows32", Precision::Bf16),
+            ("bulk_moe_down_bf16_rows32", Precision::Bf16),
+        ],
+    };
+    /// The most rows a step takes on the few-row passes: an item holds at most a step's rows (a
+    /// row routes to an expert once), and the widest few-row pass holds 32.
+    pub const FEW_ROWS_MOST: usize = 32;
+    /// The held BF16 form's SwiGLU: the stated stacks' held activation over the K slices' sums.
+    pub const HELD_SWIGLU: KernelTable<1> = KernelTable {
+        image: Image::Token,
+        symbols: [("token_swiglu_held_parts", Precision::Bf16)],
+    };
+    /// The most K slices a BF16 gate/up takes.
+    const MAX_SLICES: usize = 4;
+    /// The fewest 32-column K stages a slice keeps.
+    const MIN_SLICE_STAGES: usize = 16;
+    /// An FP8 width's unit: every width a 128 x 128 scale tile covers whole.
+    const FP8_TILE: usize = 128;
+    /// A BF16 width's unit: the tile's 32-column K stage and column tile.
+    const BF16_STAGE: usize = 32;
+
+    /// Opens the plan and `form`'s passes.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda, form: GroupedTokenForm) -> Result<Self, String> {
+        let [plan] = ScaledExperts::PLAN.load(cuda)?;
+        let (gate_up, swiglu, down, few) = match form {
+            GroupedTokenForm::Fp8 => {
+                let [gate_up, swiglu, down] = Self::FP8.load(cuda)?;
+                (gate_up, swiglu, down, None)
+            }
+            GroupedTokenForm::Bf16Held => {
+                let [gate_up, down] = Self::BF16_HELD.load(cuda)?;
+                let [swiglu] = Self::HELD_SWIGLU.load(cuda)?;
+                let [up16, down16, up32, down32] = Self::FEW_ROWS.load(cuda)?;
+                (
+                    gate_up,
+                    swiglu,
+                    down,
+                    Some([[up16, down16], [up32, down32]]),
+                )
+            }
+        };
+        Ok(Self {
+            plan,
+            gate_up,
+            swiglu,
+            down,
+            form,
+            few,
+            few_rows: Self::FEW_ROWS_MOST,
+        })
+    }
+
+    /// The same passes with steps of at most `rows` rows on the few-row passes (capped at
+    /// [Self::FEW_ROWS_MOST]; 0 puts every step on the tile): a measurement's hook, since both
+    /// give a row the same bits.
+    #[must_use]
+    pub const fn with_few_rows(self, rows: usize) -> Self {
+        Self {
+            few_rows: if rows < Self::FEW_ROWS_MOST {
+                rows
+            } else {
+                Self::FEW_ROWS_MOST
+            },
+            ..self
+        }
+    }
+
+    /// The form the passes run.
+    #[must_use]
+    pub const fn form(&self) -> GroupedTokenForm {
+        self.form
+    }
+
+    /// Whether `form`'s tile covers an expert of `hidden` and `intermediate` on this rank, at
+    /// most [crate::moe::MAX_EXPERTS] of them.
+    #[must_use]
+    pub const fn fits(
+        form: GroupedTokenForm,
+        hidden: usize,
+        intermediate: usize,
+        experts: usize,
+    ) -> bool {
+        let unit = match form {
+            GroupedTokenForm::Fp8 => Self::FP8_TILE,
+            GroupedTokenForm::Bf16Held => Self::BF16_STAGE,
+        };
+        hidden.is_multiple_of(unit)
+            && intermediate.is_multiple_of(unit)
+            && intermediate > 0
+            && experts <= crate::moe::MAX_EXPERTS
+    }
+
+    /// The K slices the BF16 form's gate and up split a `hidden`-wide sum into: the most, up to
+    /// [Self::MAX_SLICES], that cut the 32-column stages evenly and leave each slice at least
+    /// [Self::MIN_SLICE_STAGES]. Fixed by the shape and never by the rows, so a value sums the
+    /// same way in a prompt chunk, a verify block and a decode step, and a lane's rows stay its
+    /// own. The FP8 form takes one.
+    #[must_use]
+    pub const fn slices(&self, hidden: usize) -> usize {
+        if matches!(self.form, GroupedTokenForm::Fp8) {
+            return 1;
+        }
+        let stages = hidden / Self::BF16_STAGE;
+        let mut slices = Self::MAX_SLICES;
+        while slices > 1
+            && !(stages.is_multiple_of(slices) && stages / slices >= Self::MIN_SLICE_STAGES)
+        {
+            slices /= 2;
+        }
+        slices
+    }
+
+    /// The floats [GroupedTokenRows::gate] and [GroupedTokenRows::up] each hold for `slots`
+    /// slots: a `[slots][intermediate]` plane a K slice.
+    #[must_use]
+    pub const fn gate_up_floats(&self, slots: usize, hidden: usize, intermediate: usize) -> usize {
+        slots * intermediate * self.slices(hidden)
+    }
+
+    /// The rows an item holds and the most items `slots` slots over `experts` experts cut into
+    /// (the item list [GroupedTokenRows::items] holds four words each). The FP8 form cuts the
+    /// FP8 item walk's 32-row items; the BF16 form the tile's whole 128 rows
+    /// ([crate::tiled::ITEM_ROWS]), so a prompt chunk reads an expert's weights once a 128 of its
+    /// slots.
+    #[must_use]
+    pub const fn items(&self, slots: usize, experts: usize) -> (usize, usize) {
+        match self.form {
+            GroupedTokenForm::Fp8 => (
+                crate::moe::grouped::ITEM_ROWS,
+                crate::moe::grouped::items(slots, experts),
+            ),
+            GroupedTokenForm::Bf16Held => (
+                crate::tiled::ITEM_ROWS,
+                crate::tiled::grouped_items(slots, experts),
+            ),
+        }
+    }
+
+    /// The plan, gate and up, the SwiGLU and down over `count` rows of `table` (`[experts][6]`
+    /// gate, up and down weights and their tile scales, zero words for BF16), the SwiGLU clamped
+    /// at `limit` where the release declares one. `rows.partials` gets each slot's row as the
+    /// form writes it; a slot the plan drops is zeroed.
+    ///
+    /// # Errors
+    /// A shape the tile does not cover or a clamp on the FP8 form (whose SwiGLU has none), by
+    /// name, or the driver's refusal.
+    pub fn run<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        rows: &GroupedTokenRows,
+        shape: ExpertShape,
+        count: usize,
+        limit: Option<f32>,
+    ) -> Result<(), BackendError> {
+        let slices = self.slices(shape.hidden);
+        self.run_sliced(cx, table, rows, shape, count, limit, slices)
+    }
+
+    /// [Self::run] over `slices` K slices of the BF16 form's gate and up instead of the layer's
+    /// own: a measurement's hook (the slices change the sums' order, so a serve takes
+    /// [Self::slices]). `rows.gate` and `rows.up` hold `slices` planes.
+    ///
+    /// # Errors
+    /// As [Self::run], and a slice count that does not cut the K stages evenly, or other than one
+    /// on the FP8 form, by name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sliced<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        rows: &GroupedTokenRows,
+        shape: ExpertShape,
+        count: usize,
+        limit: Option<f32>,
+        slices: usize,
+    ) -> Result<(), BackendError> {
+        use crate::moe::grouped;
+        let ExpertShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            weight_stride,
+        } = shape;
+        if !Self::fits(self.form, hidden, intermediate, experts) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped {:?} experts' tile does not cover hidden {hidden}, intermediate \
+                     {intermediate} and {experts} experts; {EXPERT_WALK_ENV}=items walks them on \
+                     the token passes",
+                    self.form
+                ),
+            ));
+        }
+        if self.form == GroupedTokenForm::Fp8 && limit.is_some() {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped FP8 experts' SwiGLU has no clamp; {EXPERT_WALK_ENV}=items walks a \
+                     clamped release on the token passes"
+                ),
+            ));
+        }
+        let stages = hidden / Self::BF16_STAGE;
+        let sliced = match self.form {
+            GroupedTokenForm::Fp8 => slices == 1,
+            GroupedTokenForm::Bf16Held => slices >= 1 && stages.is_multiple_of(slices),
+        };
+        if !sliced {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped {:?} experts' gate and up cannot sum hidden {hidden} in {slices} \
+                     K slices",
+                    self.form
+                ),
+            ));
+        }
+        let slots = count * top_k;
+        let (item_rows, items) = self.items(slots, experts);
+        let grid_items =
+            u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let slot_rows =
+            u32::try_from(slots).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let plan = crate::moe::MoePlanCall::items(
+            rows.indices.0,
+            rows.sorted.0,
+            (rows.items.0, rows.item_count.0),
+            (slots, experts, top_k),
+            item_rows,
+            items,
+        )
+        .zeroing(rows.partials.0, hidden);
+        cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        let block = (grouped::THREADS, 1, 1);
+        let columns = |width: usize| width.div_ceil(Self::FP8_TILE) as u32;
+        // A step of at most [Self::few_rows] rows takes the few-row passes (an item holds at
+        // most the step's rows): four warps a block, eight columns a warp.
+        const FEW_BLOCK: (u32, u32, u32) = (128, 1, 1);
+        let few_columns = |width: usize| width.div_ceil(32) as u32;
+        let few = match self.few {
+            Some([narrow, wide]) if count <= self.few_rows => {
+                Some(if count <= 16 { narrow } else { wide })
+            }
+            _ => None,
+        };
+        // A K slice's plane of gate or up.
+        let plane = slots * intermediate;
+        match self.form {
+            GroupedTokenForm::Fp8 => {
+                for (matrix, out) in [(0u64, rows.gate), (2, rows.up)] {
+                    cx.launch(
+                        self.gate_up,
+                        ((columns(intermediate), 1, grid_items), block),
+                        &[
+                            table.0,
+                            rows.items.0,
+                            rows.input.0,
+                            out.0,
+                            intermediate as u64,
+                            hidden as u64,
+                            rows.sorted.0,
+                            top_k as u64,
+                            matrix,
+                            // The slot-row stride.
+                            intermediate as u64,
+                        ],
+                    )?;
+                }
+            }
+            GroupedTokenForm::Bf16Held => cx.launch(
+                few.map_or(self.gate_up, |[gate_up, _]| gate_up),
+                (
+                    (
+                        few.map_or(columns(intermediate), |_| few_columns(intermediate)),
+                        2 * slices as u32,
+                        grid_items,
+                    ),
+                    few.map_or(block, |_| FEW_BLOCK),
+                ),
+                &[
+                    table.0,
+                    rows.items.0,
+                    rows.input.0,
+                    rows.gate.0,
+                    rows.up.0,
+                    intermediate as u64,
+                    hidden as u64,
+                    rows.sorted.0,
+                    top_k as u64,
+                    slices as u64,
+                    plane as u64,
+                ],
+            )?,
+        }
+        match self.form {
+            GroupedTokenForm::Fp8 => cx.launch(
+                self.swiglu,
+                (
+                    (intermediate.div_ceil(256).max(1) as u32, slot_rows, 1),
+                    (256, 1, 1),
+                ),
+                &[
+                    rows.gate.0,
+                    rows.up.0,
+                    rows.activated.0,
+                    slots as u64,
+                    intermediate as u64,
+                ],
+            )?,
+            GroupedTokenForm::Bf16Held => cx.call(
+                self.swiglu,
+                crate::calls::swiglu_held_parts(
+                    (rows.gate.0, rows.up.0),
+                    rows.activated.0,
+                    plane,
+                    limit.unwrap_or(0.0),
+                    slices,
+                ),
+            )?,
+        }
+        let down = match few {
+            Some(_) => ((few_columns(hidden), 1, grid_items), FEW_BLOCK),
+            None => ((columns(hidden), 1, grid_items), block),
+        };
+        match self.form {
+            GroupedTokenForm::Fp8 => cx.launch(
+                self.down,
+                down,
+                &[
+                    table.0,
+                    rows.items.0,
+                    rows.activated.0,
+                    rows.weights.0,
+                    rows.partials.0,
+                    hidden as u64,
+                    intermediate as u64,
+                    rows.sorted.0,
+                    top_k as u64,
+                    weight_stride as u64,
+                ],
+            ),
+            GroupedTokenForm::Bf16Held => cx.launch(
+                few.map_or(self.down, |[_, down]| down),
+                down,
+                &[
+                    table.0,
+                    rows.items.0,
+                    rows.activated.0,
+                    rows.partials.0,
+                    hidden as u64,
+                    intermediate as u64,
+                    rows.sorted.0,
+                    top_k as u64,
+                ],
+            ),
+        }
+    }
+}
+
 impl TokenExperts {
     /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, whether the bodies
     /// read the NVFP4 scale table, and whether they are held (a BF16 producer's types: the down
     /// rows unweighted, which `token_combine_held` weighs).
-    pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool, bool); 5] = [
+    pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool, bool); 6] = [
         (
             "token_expert_gate_up",
             None,
@@ -976,8 +1503,15 @@ impl TokenExperts {
         ),
         (
             "token_expert_gate_up_fp8_held",
-            None,
+            Some("token_expert_gate_up_fp8_held_clamped"),
             "token_expert_down_fp8_held",
+            false,
+            true,
+        ),
+        (
+            "token_expert_gate_up_bf16_held",
+            Some("token_expert_gate_up_bf16_held_clamped"),
+            "token_expert_down_bf16_held",
             false,
             true,
         ),
@@ -1270,12 +1804,12 @@ pub struct ScaledLayer {
     /// The grouped MMA's table, laid out when a prompt's experts walk the tensor cores
     /// ([ExpertWalk::mma]).
     pub mma: Option<ScaledTable>,
-    /// The release's rule for both projections' inputs (doc 09 D127), `None` for wide inputs.
+    /// The release's rule for both projections' inputs (D127: activations follow the release's recipe), `None` for wide inputs.
     pub activation: Option<sparkflash_model::format::ActivationRule>,
 }
 
 /// Folds each of `rows` f32 row maxima at a device address over the ranks that each hold a run
-/// of the row's columns, so the four-over-six rule's row global is the whole row's (doc 09 D127).
+/// of the row's columns, so the four-over-six rule's row global is the whole row's (D127: activations follow the release's recipe).
 /// `None` where this rank holds whole rows.
 pub type RowMaxFold<'f> = &'f dyn Fn(Deviceptr, usize) -> Result<(), BackendError>;
 
@@ -1310,14 +1844,14 @@ pub const EXPERT_WALK_ENV: &str = "SPARKFLASH_EXPERT_WALK";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertWalk {
     /// The grouped MMA ([ScaledExperts::run_mma]) on the block-scaled tensor cores wherever the
-    /// layer states its activation rule (doc 09 D156): the activation's own codes and block
+    /// layer states its activation rule: the activation's own codes and block
     /// scales times the weight's (`kind::mxf4nvf4` for NVFP4, `kind::mxf8f6f4` for MXFP8), the
     /// outer scales on the f32 sum. A layer with wide inputs (no rule) takes [Self::Planes]'
     /// body, the one that multiplies an unquantized activation. The default.
     Mma,
     /// The grouped MMA with every weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the
     /// open admits) and the activation's 16 significant bits in two BF16 planes, f32 sums in the
-    /// tile's order: the release crate's served prompt walk, and [Self::Mma]'s before D156.
+    /// tile's order: the release crate's served prompt walk, and [Self::Mma]'s before the prompt experts moved to the block-scaled tensor cores.
     Planes,
     /// The item walk ([ScaledExperts::run]), the decode rows' arithmetic.
     Items,
@@ -1356,7 +1890,7 @@ impl ExpertWalk {
         !matches!(self, Self::Items)
     }
 
-    /// Whether the MMA multiplies a stated rule's quantized activation as its codes (D156).
+    /// Whether the MMA multiplies a stated rule's quantized activation as its codes.
     #[must_use]
     pub const fn native(self) -> bool {
         matches!(self, Self::Mma | Self::Check)
@@ -1384,9 +1918,11 @@ pub struct ScaledRows {
     pub item_count: Deviceptr,
     /// `[slots][2 * intermediate]` f32, the interleaved gate/up rows.
     pub band: Deviceptr,
-    /// `[slots][intermediate]` f32, the softcapped SwiGLU.
+    /// `[slots][intermediate]` f32, the softcapped SwiGLU (BF16 in the same span under
+    /// [ScaledExperts::slot_rows]' BF16 rows).
     pub activated: Deviceptr,
-    /// `[slots][down_columns]` f32, each slot's down row, or a band of its columns.
+    /// `[slots][down_columns]` f32, each slot's down row, or a band of its columns (BF16 in the
+    /// same span under [ScaledExperts::slot_rows]' BF16 rows).
     pub down: Deviceptr,
     /// The columns `down` holds a slot: `hidden`, or a band of them (a divisor of `hidden` and a
     /// multiple of [crate::moe::grouped::DOWN_COLUMNS]) that the block-scaled walk
@@ -1434,6 +1970,12 @@ pub struct ScaledShape {
 /// rounded to BF16, as a producer whose projections and activation return BF16 rounds them; the
 /// down projection's per-slot outputs stay f32 (a rank's partial under the split, so the wire is
 /// where the sum rounds).
+///
+/// BF16 slot rows ([Self::open_rows], D160: no value wider than the producer's): a bulk prompt pass's block-scaled walk carries the
+/// activation and each slot's down row as BF16, half the bytes the passes write and read back
+/// (a slot's down row is `hidden` floats, eight of them a prompt row). The typed activation is a
+/// BF16 value already; each slot's down row is rounded once before the mix, which the f32 rows
+/// are not. Decode and verify rows, and a layer with no activation rule, keep f32 rows.
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledExperts {
     kernels: [Bound; 7],
@@ -1446,16 +1988,21 @@ pub struct ScaledExperts {
     typed: Option<Bound>,
 }
 
-/// The block-scaled passes (doc 09 D156): the activation packers, then the NVFP4 and the MXFP8
+/// The block-scaled passes: the activation packers, then the NVFP4 and the MXFP8
 /// gate/up and down passes.
 #[derive(Clone, Copy, Debug)]
 struct Native {
     pack: [Bound; 2],
     passes: [Bound; 4],
+    /// Under BF16 slot rows: the mix over them, and `passes` their `_narrow` forms.
+    narrow_mix: Option<Bound>,
 }
 
 /// The grouped MMA's K stage (`BULK_BK`): a packed row is whole stages.
 const BULK_K: usize = 64;
+
+/// The quantizers' `planes` for BF16 rows read whole (`epilogue_quant_read`).
+const BF16_ROWS: u64 = 3;
 
 impl ScaledExperts {
     /// The bodies.
@@ -1476,7 +2023,7 @@ impl ScaledExperts {
         image: Image::RelativeStack,
         symbols: [("epilogue_expert_mix_wire", Precision::Bf16)],
     };
-    /// The release's activation rules as fake quantization (doc 09 D127), and the row maxima a
+    /// The release's activation rules as fake quantization (D127: activations follow the release's recipe), and the row maxima a
     /// group folds.
     pub const QUANTIZE: KernelTable<4> = KernelTable {
         image: Image::RelativeStack,
@@ -1532,6 +2079,27 @@ impl ScaledExperts {
             ("bulk_moe_gate_up_capped_typed_mxf8", Precision::MxFp8),
         ],
     };
+    /// The block-scaled passes with BF16 slot rows, in [Self::NATIVE]'s order (typed gate/up).
+    pub const NATIVE_NARROW: KernelTable<4> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            (
+                "bulk_moe_gate_up_capped_typed_nvf4_narrow",
+                Precision::NvFp4,
+            ),
+            ("bulk_moe_down_nvf4_narrow", Precision::NvFp4),
+            (
+                "bulk_moe_gate_up_capped_typed_mxf8_narrow",
+                Precision::MxFp8,
+            ),
+            ("bulk_moe_down_mxf8_narrow", Precision::MxFp8),
+        ],
+    };
+    /// The mix of BF16 slot rows onto the BF16 wire.
+    pub const WIRE_NARROW: KernelTable<1> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [("epilogue_expert_mix_wire_narrow", Precision::Bf16)],
+    };
     /// The grouped MMA's typed gate/up passes (NVFP4, MXFP8), in place of [Self::MMA]'s.
     pub const MMA_TYPED: KernelTable<2> = KernelTable {
         image: Image::BulkPrefill,
@@ -1565,8 +2133,33 @@ impl ScaledExperts {
     /// # Errors
     /// As [KernelTable::load].
     pub fn open_typed(cuda: &Cuda, typed: bool) -> Result<Self, String> {
+        Self::open_rows(cuda, typed, sparkflash_model::profile::SlotRows::F32)
+    }
+
+    /// [Self::open_typed] with the block-scaled walk's per-slot rows in `slot_rows` (see the
+    /// type's note).
+    ///
+    /// # Errors
+    /// As [KernelTable::load]; BF16 slot rows on experts that are not typed (an activation that
+    /// is no BF16 value would be rounded), or under a walk with no block-scaled pass.
+    pub fn open_rows(
+        cuda: &Cuda,
+        typed: bool,
+        slot_rows: sparkflash_model::profile::SlotRows,
+    ) -> Result<Self, String> {
+        use sparkflash_model::profile::SlotRows;
         let [plan] = Self::PLAN.load(cuda)?;
         let walk = ExpertWalk::from_env()?;
+        if slot_rows == SlotRows::Bf16 && !(typed && walk.native()) {
+            return Err(format!(
+                "prefill.expert_slot_rows = bf16 (SPARKFLASH_EXPERT_SLOT_ROWS): BF16 slot rows                  are the block-scaled walk's over typed experts, and {}; set it to f32",
+                if typed {
+                    format!("{EXPERT_WALK_ENV} names a walk without that pass")
+                } else {
+                    "this stack's experts are not typed".to_owned()
+                }
+            ));
+        }
         let mma = if walk.mma() {
             let mut mma = Self::MMA.load(cuda)?;
             if typed {
@@ -1581,9 +2174,17 @@ impl ScaledExperts {
             if typed {
                 [passes[0], passes[2]] = Self::NATIVE_TYPED.load(cuda)?;
             }
+            let narrow_mix = if slot_rows == SlotRows::Bf16 {
+                passes = Self::NATIVE_NARROW.load(cuda)?;
+                let [mix] = Self::WIRE_NARROW.load(cuda)?;
+                Some(mix)
+            } else {
+                None
+            };
             Some(Native {
                 pack: Self::PACK.load(cuda)?,
                 passes,
+                narrow_mix,
             })
         } else {
             None
@@ -1605,6 +2206,18 @@ impl ScaledExperts {
             native,
             typed,
         })
+    }
+
+    /// The type a bulk prompt pass's block-scaled walk carries its per-slot rows in.
+    #[must_use]
+    pub fn slot_rows(&self) -> sparkflash_model::profile::SlotRows {
+        match self.native {
+            Some(Native {
+                narrow_mix: Some(_),
+                ..
+            }) => sparkflash_model::profile::SlotRows::Bf16,
+            _ => sparkflash_model::profile::SlotRows::F32,
+        }
     }
 
     /// Whether the experts are typed ([Self::open_typed]).
@@ -1643,7 +2256,7 @@ impl ScaledExperts {
         )
     }
 
-    /// `rule` over `rows` rows of `width` (doc 09 D127): `x` read and `y` written in their forms,
+    /// `rule` over `rows` rows of `width` (D127: activations follow the release's recipe): `x` read and `y` written in their forms,
     /// f32 (`planes` 1) or the MMA's BF16 head and remainder `plane` elements apart (2); `y` may
     /// be `x`. An NVFP4 row's global is `amax`'s, or the row's own without one.
     ///
@@ -1809,20 +2422,23 @@ impl ScaledExperts {
         (width / block).next_multiple_of(4)
     }
 
-    /// `rule` over `rows` f32 rows of `width` at `x`, written as its codes, block scales and
-    /// (NVFP4) row outer scales into `at`, laid out as the block-scaled passes read them: codes,
-    /// then scales, then outer scales. Returns the three addresses and the scale stride.
+    /// `rule` over `rows` rows of `width` at `x` (f32, or BF16 when `narrow`), written as its
+    /// codes, block scales and (NVFP4) row outer scales into `at`, laid out as the block-scaled
+    /// passes read them: codes, then scales, then outer scales. Returns the three addresses and
+    /// the scale stride.
     #[allow(clippy::too_many_arguments)] // the rule, both sides and the shape
     fn pack_rows<L: Launcher + ?Sized>(
         cx: &L,
         native: Native,
         rule: sparkflash_model::format::ActivationRule,
-        x: Deviceptr,
+        (x, narrow): (Deviceptr, bool),
         amax: Option<Deviceptr>,
         at: Deviceptr,
         (rows, width): (usize, usize),
     ) -> Result<(Deviceptr, Deviceptr, Deviceptr, usize), BackendError> {
         use sparkflash_model::format::ActivationRule;
+        // The quantizers' row forms: f32, or BF16 rows read whole (`planes == 3`).
+        let planes = if narrow { BF16_ROWS } else { 1 };
         let grid = (
             (u32::try_from(rows).unwrap_or(u32::MAX), 1, 1),
             (Self::QUANTIZE_BLOCK, 1, 1),
@@ -1847,7 +2463,7 @@ impl ScaledExperts {
                     &[
                         x.0,
                         0,
-                        1,
+                        planes,
                         amax.map_or(0, |amax| amax.0),
                         codes.0,
                         scales.0,
@@ -1875,7 +2491,7 @@ impl ScaledExperts {
                     &[
                         x.0,
                         0,
-                        1,
+                        planes,
                         codes.0,
                         scales.0,
                         rows as u64,
@@ -1893,9 +2509,10 @@ impl ScaledExperts {
         }
     }
 
-    /// [Self::run_mma] on the block-scaled tensor cores (doc 09 D156), the shares already
+    /// [Self::run_mma] on the block-scaled tensor cores, the shares already
     /// written: the input packed by `rule` into `band`, the plan, gate/up into `activated` as
     /// f32, the down input's row maxima folded over the group, packed into `band`, down, mix.
+    /// Under BF16 slot rows `activated` and `down` hold BF16 and the mix needs the wire.
     #[allow(clippy::too_many_arguments)] // the layer, the rows and the group
     fn run_native<L: Launcher + ?Sized>(
         &self,
@@ -1940,11 +2557,18 @@ impl ScaledExperts {
             ScaledForm::Nvfp4 { .. } => (gate_up_nvf4, down_nvf4),
             ScaledForm::Mxfp8 => (gate_up_mxf8, down_mxf8),
         };
+        let narrow = native.narrow_mix.is_some();
+        if narrow && buffers.wire.0 == 0 {
+            return Err(BackendError::new(
+                ROLE,
+                "BF16 slot rows mix onto the BF16 wire, and this pass has none",
+            ));
+        }
         let (codes, scales, outer, stride) = Self::pack_rows(
             cx,
             native,
             rule,
-            buffers.input,
+            (buffers.input, false),
             None,
             buffers.band,
             (rows, hidden),
@@ -1996,7 +2620,7 @@ impl ScaledExperts {
                         buffers.amax.0,
                         slots as u64,
                         intermediate as u64,
-                        1,
+                        if narrow { BF16_ROWS } else { 1 },
                     ],
                 )?;
                 fold(buffers.amax, slots)?;
@@ -2009,7 +2633,7 @@ impl ScaledExperts {
             cx,
             native,
             rule,
-            buffers.activated,
+            (buffers.activated, narrow),
             maxima,
             buffers.band,
             (slots, intermediate),
@@ -2042,18 +2666,24 @@ impl ScaledExperts {
                     band as u64,
                 ],
             )?;
-            self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (base, band))?;
+            self.mix_rows(
+                cx,
+                (mix, native.narrow_mix),
+                buffers,
+                (rows, top_k, hidden),
+                (base, band),
+            )?;
         }
         Ok(())
     }
 
     /// The tensor-core walks' mix of each row's slots over the columns `[base, base + band)`
     /// that `buffers.down` holds: into `buffers.mix` (f32), or, with a [ScaledRows::wire],
-    /// rounded once onto it.
+    /// rounded once onto it (`narrow`: the wire's mix over BF16 down rows).
     fn mix_rows<L: Launcher + ?Sized>(
         &self,
         cx: &L,
-        mix: Bound,
+        (mix, narrow): (Bound, Option<Bound>),
         buffers: &ScaledRows,
         (rows, top_k, hidden): (usize, usize, usize),
         (base, band): (usize, usize),
@@ -2061,7 +2691,10 @@ impl ScaledExperts {
         let (kernel, out) = if buffers.wire.0 == 0 {
             (mix, Deviceptr(buffers.mix.0 + (base * 4) as u64))
         } else {
-            (self.wire_mix, Deviceptr(buffers.wire.0 + (base * 2) as u64))
+            (
+                narrow.unwrap_or(self.wire_mix),
+                Deviceptr(buffers.wire.0 + (base * 2) as u64),
+            )
         };
         cx.launch(
             kernel,
@@ -2267,7 +2900,7 @@ impl ScaledExperts {
                 0,
             ],
         )?;
-        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (0, hidden))
+        self.mix_rows(cx, (mix, None), buffers, (rows, top_k, hidden), (0, hidden))
     }
 
     /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
@@ -2858,9 +3491,19 @@ impl FusedSwiGlu {
     }
 }
 
+/// Which channels one value of an own-projection output gate multiplies ([GqaShape::own_gate]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnGate {
+    /// One value a query head (`attn.wg` is hidden to heads; Laguna's).
+    Heads,
+    /// One value a channel (`attn.wg` is hidden to the query width).
+    Channels,
+}
+
 /// A grouped-query attention layer's shape on this rank: its query and key/value heads, a head's
-/// floats, whether the query projection interleaves a sigmoid output gate with each head, and the
-/// rotary's rotated floats and base.
+/// floats, whether the query projection interleaves a sigmoid output gate with each head, the
+/// rotary's rotated floats and base, and a layer's own window, frequency table and output gate
+/// (doc 12 L3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GqaShape {
     /// The query heads.
@@ -2875,9 +3518,34 @@ pub struct GqaShape {
     pub rotary: usize,
     /// The rotary base.
     pub theta: f32,
+    /// The keys a row sees through its own, 0 for every causal key: a sliding layer's window.
+    pub window: usize,
+    /// A rotary whose pairs turn at a table's frequencies with the cosine and sine scaled
+    /// (YaRN's), in place of `theta`'s.
+    pub table: Option<calls::RopeTable>,
+    /// An output gate from its own projection: the softplus of its value multiplies the
+    /// attended head or channel.
+    pub own_gate: Option<OwnGate>,
 }
 
 impl GqaShape {
+    /// The floats a row of the own gate's projection holds (0 without one).
+    #[must_use]
+    pub const fn gate_width(&self) -> usize {
+        match self.own_gate {
+            None => 0,
+            Some(OwnGate::Heads) => self.heads,
+            Some(OwnGate::Channels) => self.query_width(),
+        }
+    }
+
+    /// Whether the layer needs the tensor-core body ([GqaAttention::with_tensor_cores]): a
+    /// window or an own gate, which the split bodies do not take.
+    #[must_use]
+    pub const fn needs_tensor_cores(&self) -> bool {
+        self.window > 0 || self.own_gate.is_some()
+    }
+
     /// A query row's floats.
     #[must_use]
     pub const fn query_width(&self) -> usize {
@@ -2898,14 +3566,19 @@ pub struct GqaRows {
     pub interleaved: Deviceptr,
     /// The queries, `[rows][query_width]`.
     pub query: Deviceptr,
-    /// A gated layer's gates, `[rows][query_width]`.
+    /// A gated layer's gates, `[rows][query_width]`, or an own gate's projection,
+    /// `[rows][gate_width]`.
     pub gate: Deviceptr,
     /// The keys, `[rows][kv_width]`.
     pub key: Deviceptr,
     /// The values, `[rows][kv_width]`.
     pub value: Deviceptr,
-    /// The split partials of one launch's rows ([calls::FullAttention::partial_floats]).
+    /// The split partials of one launch's rows ([calls::FullAttention::partial_floats]), and a
+    /// tensor-core decode or verify block's split key chunks
+    /// ([calls::GroupedMma::partial_floats]).
     pub partials: Deviceptr,
+    /// The floats [Self::partials] holds.
+    pub partial_floats: usize,
     /// The attended heads, `[rows][query_width]`.
     pub attended: Deviceptr,
 }
@@ -2932,6 +3605,12 @@ pub struct GqaAttention {
     /// Whether the head norms' gains multiply the BF16-rounded normalised row
     /// ([Self::norm_typed_input]).
     norm_typed_input: bool,
+    /// The multimodal rotary's kernel and sections ([Self::with_mrope]).
+    mrope: Option<(Bound, calls::MropeSections)>,
+    /// The frequency-table rotary ([Self::with_rope_table]).
+    rope_table: Option<Bound>,
+    /// The tensor-core causal attention and its split combine ([Self::with_tensor_cores]).
+    tensor_cores: Option<(Bound, Bound)>,
 }
 
 impl GqaAttention {
@@ -2973,7 +3652,166 @@ impl GqaAttention {
             typed: false,
             typed_full: None,
             norm_typed_input: false,
+            mrope: None,
+            rope_table: None,
+            tensor_cores: None,
         })
+    }
+
+    /// The frequency-table rotary's kernel ([Self::with_rope_table]).
+    pub const ROPE_TABLE_SYMBOL: &'static str = "token_rope_table";
+
+    /// The same body turning a layer whose shape carries a frequency table ([GqaShape::table])
+    /// through the loaded [Self::ROPE_TABLE_SYMBOL].
+    ///
+    /// # Errors
+    /// Another kernel in its place, by name.
+    pub fn with_rope_table(self, kernel: Bound) -> Result<Self, String> {
+        runs(
+            kernel,
+            Self::ROPE_TABLE_SYMBOL,
+            "the frequency-table rotary",
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            rope_table: Some(kernel),
+            ..self
+        })
+    }
+
+    /// The same body attending on the tensor cores in a BF16 producer's types through the loaded
+    /// `gqa_attn_mma` for the layers' head width ([calls::grouped_mma_symbol]), loaded with the
+    /// shared memory of the widest group it runs ([calls::grouped_mma_shared_bytes]): every
+    /// pass's rows, with a layer's window and its own gate (doc 12 L3, D242: Laguna's attention held to its FlashAttention arithmetic). A
+    /// [Self::typed] body only: its weights and queries are one BF16 plane. `combine` is the
+    /// same width's `gqa_attn_mma_combine` ([calls::grouped_mma_combine_symbol]), which merges
+    /// a decode or verify block's split key chunks (doc 12 L5).
+    ///
+    /// # Errors
+    /// An untyped body, a kernel that is no `gqa_attn_mma` or a combine of another width, by
+    /// name.
+    pub fn with_tensor_cores(self, kernel: Bound, combine: Bound) -> Result<Self, String> {
+        if !self.typed {
+            return Err(
+                "the tensor-core grouped-query attention runs a BF16 producer's types, and this \
+                 body is not typed"
+                    .to_owned(),
+            );
+        }
+        if ![16, 64, 128, 256]
+            .iter()
+            .filter_map(|&width| calls::grouped_mma_symbol(width))
+            .any(|symbol| runs(kernel, symbol, "tensor-core attention").is_ok())
+        {
+            return Err(
+                "the tensor-core grouped-query attention takes a gqa_attn_mma kernel".to_owned(),
+            );
+        }
+        let width = [16, 64, 128, 256]
+            .into_iter()
+            .find(|&width| calls::grouped_mma_symbol(width) == Some(kernel.kernel().name()));
+        let wanted = width.and_then(calls::grouped_mma_combine_symbol);
+        if wanted
+            .is_none_or(|symbol| runs(combine, symbol, "tensor-core attention combine").is_err())
+        {
+            return Err(format!(
+                "the tensor-core grouped-query attention {} takes {} as its combine, not {}",
+                kernel.kernel().name(),
+                wanted.unwrap_or("no combine"),
+                combine.kernel().name()
+            ));
+        }
+        Ok(Self {
+            tensor_cores: Some((kernel, combine)),
+            ..self
+        })
+    }
+
+    /// The multimodal rotary's kernel ([Self::MROPE_SYMBOL]).
+    pub const MROPE_SYMBOL: &'static str = "token_rope_mrope";
+
+    /// The same body turning a segment that carries a rotary table
+    /// ([SegmentRows::rotary]) through the loaded [Self::MROPE_SYMBOL], its frequencies split
+    /// among the axes by `sections` (Qwen's interleaved mRoPE).
+    ///
+    /// # Errors
+    /// Another kernel in its place, by name.
+    pub fn with_mrope(self, kernel: Bound, sections: calls::MropeSections) -> Result<Self, String> {
+        runs(kernel, Self::MROPE_SYMBOL, "the multimodal rotary")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            mrope: Some((kernel, sections)),
+            ..self
+        })
+    }
+
+    /// The multimodal rotary's kernel and sections, which an arm's indexer also turns through.
+    #[must_use]
+    pub const fn mrope(&self) -> Option<(Bound, calls::MropeSections)> {
+        self.mrope
+    }
+
+    /// The rotary's launch for `rope` under the segment's `rotary` table: `token_rope` without
+    /// one, the multimodal kernel with one.
+    ///
+    /// # Errors
+    /// A table on a body opened without the multimodal kernel, by name, or the driver's refusal.
+    pub fn turn<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        rope: &calls::Rope,
+        rotary: Option<calls::MropeTable>,
+    ) -> Result<(), BackendError> {
+        self.turn_at(cx, rope, rotary, None)
+    }
+
+    /// [Self::turn] for a layer whose shape carries a frequency table: `token_rope_table` at
+    /// `table`'s frequencies and factor.
+    ///
+    /// # Errors
+    /// A table on a body opened without the table kernel, a frequency table with a multimodal
+    /// one, by name, or the driver's refusal.
+    pub fn turn_at<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        rope: &calls::Rope,
+        rotary: Option<calls::MropeTable>,
+        table: Option<calls::RopeTable>,
+    ) -> Result<(), BackendError> {
+        if let Some(table) = table {
+            return match (rotary, self.rope_table) {
+                (None, Some(kernel)) => cx.call(kernel, rope.table_call(self.typed, table)),
+                (Some(_), _) => Err(BackendError::new(
+                    ROLE,
+                    "a layer whose rotary turns at a frequency table (YaRN's) does not also turn \
+                     at an image grid's positions",
+                )),
+                (None, None) => Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a layer's rotary turns at a frequency table (YaRN's), and this \
+                         grouped-query body was not opened with its kernel ({})",
+                        Self::ROPE_TABLE_SYMBOL
+                    ),
+                )),
+            };
+        }
+        match (rotary, self.mrope) {
+            (None, _) => cx.call(self.rope, rope.typed_call(self.typed)),
+            (Some(table), Some((kernel, sections))) => {
+                cx.call(kernel, rope.mrope_call(self.typed, table, sections))
+            }
+            (Some(table), None) => Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a sequence's prompt holds {} images, whose rows turn at their grid's \
+                     positions (the multimodal rotary), and this grouped-query body was not \
+                     opened with its kernel ({})",
+                    table.images,
+                    Self::MROPE_SYMBOL
+                ),
+            )),
+        }
     }
 
     /// The same body with its q/k head norms' gains multiplying the BF16-rounded normalised row
@@ -3074,11 +3912,13 @@ impl GqaAttention {
     }
 
     /// One sequence's `count` rows from row `first`, at `position` on: the queries' and keys'
-    /// rotary (when two floats or more rotate), then the keys and values narrowed to BF16 into
+    /// rotary (when two floats or more rotate; under the sequence's `rotary` table when its
+    /// prompt holds images, [Self::turn]), then the keys and values narrowed to BF16 into
     /// `keys` and `values` (`[capacity][kv_width]`) at `position`.
     ///
     /// # Errors
-    /// The driver's refusal.
+    /// A table this body cannot turn, or the driver's refusal.
+    #[allow(clippy::too_many_arguments)]
     pub fn append<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -3087,6 +3927,7 @@ impl GqaAttention {
         (keys, values): (Deviceptr, Deviceptr),
         position: usize,
         (first, count): (usize, usize),
+        rotary: Option<calls::MropeTable>,
     ) -> Result<(), BackendError> {
         let (query_width, kv_width) = (shape.query_width(), shape.kv_width());
         let row = |base: Deviceptr, width: usize| base.0 + (first * width * 4) as u64;
@@ -3105,7 +3946,7 @@ impl GqaAttention {
                     row_stride: width,
                     tokens: count,
                 };
-                cx.call(self.rope, rope.typed_call(self.typed))?;
+                self.turn_at(cx, &rope, rotary, shape.table)?;
             }
         }
         let at = (position * kv_width * 2) as u64;
@@ -3137,6 +3978,32 @@ impl GqaAttention {
         (first, count): (usize, usize),
         mut each: impl FnMut() -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
+        if let Some(kernels) = self.tensor_cores {
+            return self.attend_tensor_cores(
+                cx,
+                kernels,
+                shape,
+                rows,
+                (keys, values),
+                position,
+                (first, count),
+                each,
+            );
+        }
+        if shape.needs_tensor_cores() {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a grouped-query layer with {} attends on the tensor cores, and this body was \
+                     not opened with them (with_tensor_cores)",
+                    match (shape.window, shape.own_gate) {
+                        (0, _) => "an own output gate".to_owned(),
+                        (window, None) => format!("a window of {window}"),
+                        (window, Some(_)) => format!("a window of {window} and an own output gate"),
+                    }
+                ),
+            ));
+        }
         let typed_full = match (self.typed, self.typed_full) {
             (false, _) => None,
             (true, Some(kernels)) => Some(kernels),
@@ -3195,6 +4062,101 @@ impl GqaAttention {
     }
 }
 
+impl GqaAttention {
+    /// [Self::attend] on the tensor cores: one launch over the segment's rows, each row seeing
+    /// its window, the own gate's softplus applied in the store. A decode or verify block (at
+    /// most [calls::GROUPED_MMA_Q] rows) whose keys span more than one chunk takes a block a
+    /// chunk and the combine where the partials hold them; the bits are the same either way
+    /// (doc 12 L5).
+    #[allow(clippy::too_many_arguments)]
+    fn attend_tensor_cores<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        (kernel, combine): (Bound, Bound),
+        shape: GqaShape,
+        rows: &GqaRows,
+        (keys, values): (Deviceptr, Deviceptr),
+        position: usize,
+        (first, count): (usize, usize),
+        mut each: impl FnMut() -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        let group = shape.heads.checked_div(shape.kv_heads).unwrap_or(0);
+        if calls::grouped_mma_symbol(shape.head_dim) != Some(kernel.kernel().name())
+            || group == 0
+            || group > calls::GROUPED_MMA_GROUPS
+            || !shape.heads.is_multiple_of(shape.kv_heads)
+            || calls::grouped_mma_shared_bytes(group, shape.head_dim) > kernel.shared_bytes()
+        {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the tensor-core grouped-query attention was opened as {} ({} bytes of shared \
+                     memory), and a layer of {} query heads over {} key/value heads of {} needs \
+                     {} with {} bytes, at most {} heads a group",
+                    kernel.kernel().name(),
+                    kernel.shared_bytes(),
+                    shape.heads,
+                    shape.kv_heads,
+                    shape.head_dim,
+                    calls::grouped_mma_symbol(shape.head_dim).unwrap_or("no gqa_attn_mma"),
+                    calls::grouped_mma_shared_bytes(group, shape.head_dim),
+                    calls::GROUPED_MMA_GROUPS
+                ),
+            ));
+        }
+        if shape.gated {
+            return Err(BackendError::new(
+                ROLE,
+                "the tensor-core grouped-query attention takes an own output gate, not the \
+                 sigmoid gate a query projection carries",
+            ));
+        }
+        let (width, gate_width) = (shape.query_width(), shape.gate_width());
+        let gate = match shape.own_gate {
+            Some(OwnGate::Heads) => (
+                rows.gate.0 + (first * gate_width * 4) as u64,
+                shape.head_dim,
+            ),
+            Some(OwnGate::Channels) => (rows.gate.0 + (first * gate_width * 4) as u64, 1),
+            None => (0, 1),
+        };
+        let at = |base: Deviceptr| base.0 + (first * width * 4) as u64;
+        let chunks = calls::GroupedMma::chunks(position, count, shape.window);
+        let splits = if count <= calls::GROUPED_MMA_Q
+            && chunks > 1
+            && calls::GroupedMma::partial_floats(count, shape.heads, shape.head_dim, chunks)
+                <= rows.partial_floats
+        {
+            chunks
+        } else {
+            0
+        };
+        let attention = calls::GroupedMma {
+            query: at(rows.query),
+            keys: keys.0,
+            values: values.0,
+            gate: gate.0,
+            out: at(rows.attended),
+            position,
+            tokens: count,
+            heads: shape.heads,
+            kv_heads: shape.kv_heads,
+            window: shape.window,
+            q_stride: width,
+            out_stride: width,
+            gate_stride: gate_width.max(1),
+            gate_span: gate.1,
+            partials: if splits > 0 { rows.partials.0 } else { 0 },
+            splits,
+        };
+        cx.call(kernel, attention.call())?;
+        if splits > 0 {
+            cx.call(combine, attention.combine(shape.head_dim))?;
+        }
+        each()
+    }
+}
+
 /// A grouped-query attention layer's four projections in the arm's own format and its q/k
 /// RMSNorm gains (each where the layer has them): the query, key and value projections of the
 /// normed rows, [GqaAttention]'s heads over every row, then a segment at a time the rotary, the
@@ -3214,6 +4176,8 @@ pub struct GqaLayer<'a, L: ?Sized> {
     pub v: &'a L,
     /// The output projection.
     pub o: &'a L,
+    /// An own output gate's projection ([GqaShape::own_gate]), into the rows' gates.
+    pub g: Option<&'a L>,
     /// The query heads' and the key heads' RMSNorm gains.
     pub norms: (Option<Deviceptr>, Option<Deviceptr>),
     /// A sparse layer's mean-pooled indexer: its projection runs with the others, and its pick
@@ -3260,6 +4224,24 @@ impl<L: ?Sized> GqaLayer<'_, L> {
         cx.project(self.q, input, projected, count)?;
         cx.project(self.k, input, rows.key, count)?;
         cx.project(self.v, input, rows.value, count)?;
+        match (self.g, shape.own_gate) {
+            (Some(g), Some(_)) => cx.project(g, input, rows.gate, count)?,
+            (None, None) => {}
+            (g, own) => {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a grouped-query layer {} an own output gate and {} its projection",
+                        if own.is_some() { "has" } else { "has no" },
+                        if g.is_some() {
+                            "carries"
+                        } else {
+                            "does not carry"
+                        }
+                    ),
+                ));
+            }
+        }
         if let Some(index) = &self.index {
             cx.project(index.weights.projection, input, index.rows.row, count)?;
         }
@@ -3293,7 +4275,15 @@ impl<L: ?Sized> GqaLayer<'_, L> {
                 }
             };
             let span = (segment.first, segment.rows);
-            attention.append(cx, shape, rows, (keys, values), segment.position, span)?;
+            attention.append(
+                cx,
+                shape,
+                rows,
+                (keys, values),
+                segment.position,
+                span,
+                segment.rotary,
+            )?;
             if let (Some(index), Some(index_keys)) = (&self.index, index_keys) {
                 index.indexer.attend(
                     cx,
@@ -3304,6 +4294,7 @@ impl<L: ?Sized> GqaLayer<'_, L> {
                     segment.position,
                     span,
                     (eps, zero_centred),
+                    segment.rotary,
                 )?;
                 continue;
             }
@@ -4192,6 +5183,14 @@ pub struct LowRankWeights<'a, L: ?Sized> {
     pub mix: Option<(&'a L, &'a L)>,
     /// The injection rows.
     pub inject: Option<&'a L>,
+    /// The up projection's rows with each column's four streams together (row
+    /// `4 * column + stream`), for a host that fuses the typed mix into it
+    /// ([DeviceCx::project_mix]); `None` projects and mixes apart.
+    pub up_interleaved: Option<&'a L>,
+    /// On a typed four-stream mix with `up_interleaved`, store the normed rows as BF16 words
+    /// (the same values in half the bytes) where the host's down, injection and fused up
+    /// projections all read them ([DeviceCx::takes_bf16_rows], [DeviceCx::takes_mix16]).
+    pub bf16_normed: bool,
 }
 
 /// A low-rank mix's rows, f32: the normed streams and the up projection's raw sums
@@ -4233,19 +5232,20 @@ pub struct LowRankMixer {
     /// whether a plain residual's gain multiplies the BF16-rounded normalised row
     /// ([Self::with_gains]).
     gains: (bool, bool),
-    kernels: [Bound; 4],
+    kernels: [Bound; 5],
 }
 
 impl LowRankMixer {
-    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix` and
-    /// `token_inject`.
-    pub const TABLE: KernelTable<4> = KernelTable {
+    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix`,
+    /// `token_inject` and the norm storing BF16 words, `token_rmsnorm_bf16o`.
+    pub const TABLE: KernelTable<5> = KernelTable {
         image: Image::Token,
         symbols: [
             ("token_rmsnorm", Precision::Bf16),
             ("token_hyper_gates", Precision::F32),
             ("token_hyper_mix", Precision::Bf16),
             ("token_inject", Precision::F32),
+            ("token_rmsnorm_bf16o", Precision::Bf16),
         ],
     };
 
@@ -4367,6 +5367,16 @@ impl LowRankMixer {
         cx: &C,
         (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
     ) -> Result<(), BackendError> {
+        self.norm_with(cx, self.kernels[0], (streams, norm, out))
+    }
+
+    /// [Self::norm] through `kernel` (`token_rmsnorm` or its BF16-word store).
+    fn norm_with<C: DeviceCx>(
+        &self,
+        cx: &C,
+        kernel: Bound,
+        (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
         let LowRankGeometry {
             streams: count,
             hidden,
@@ -4374,7 +5384,7 @@ impl LowRankMixer {
             ..
         } = self.geometry;
         cx.launch(
-            self.kernels[0],
+            kernel,
             (((cx.rows() * count) as u32, 1, 1), (BLOCK, 1, 1)),
             &[
                 streams.0,
@@ -4430,11 +5440,31 @@ impl LowRankMixer {
                 "a plain residual was given a bottleneck",
             ));
         }
-        self.norm(cx, (streams, weights.norm, rows.normed))?;
-        cx.project(down, rows.normed, rows.low, n)?;
+        // A typed norm's values are BF16 already: stored as words where every reader takes them.
+        let normed16 = weights.bf16_normed
+            && self.typed
+            && count == 4
+            && weights
+                .up_interleaved
+                .is_some_and(|interleaved| cx.takes_mix16(interleaved, n))
+            && cx.takes_bf16_rows(down, n)
+            && weights
+                .inject
+                .is_none_or(|inject| cx.takes_bf16_rows(inject, n));
+        if normed16 {
+            self.norm_with(cx, self.kernels[4], (streams, weights.norm, rows.normed))?;
+            cx.project_bf16_rows(down, rows.normed, rows.low, n)?;
+        } else {
+            self.norm(cx, (streams, weights.norm, rows.normed))?;
+            cx.project(down, rows.normed, rows.low, n)?;
+        }
         let injected = match weights.inject {
             Some(inject) => {
-                cx.project(inject, rows.normed, rows.injection, n)?;
+                if normed16 {
+                    cx.project_bf16_rows(inject, rows.normed, rows.injection, n)?;
+                } else {
+                    cx.project(inject, rows.normed, rows.injection, n)?;
+                }
                 n * count
             }
             None => 0,
@@ -4452,6 +5482,16 @@ impl LowRankMixer {
                 u64::from(self.typed),
             ],
         )?;
+        if normed16 && let Some(interleaved) = weights.up_interleaved {
+            return cx.project_mix16(interleaved, (rows.low, rows.normed, out), n);
+        }
+        if self.typed
+            && count == 4
+            && let Some(interleaved) = weights.up_interleaved
+            && cx.project_mix(interleaved, (rows.low, rows.normed, out), n)?
+        {
+            return Ok(());
+        }
         cx.project(up, rows.low, rows.raw, n)?;
         cx.launch(
             self.kernels[2],
@@ -4530,7 +5570,7 @@ pub struct StreamEntryWeights<'a, L: ?Sized> {
     pub embed_norm: Deviceptr,
     /// The projection of the normed embedding.
     pub embedding: &'a L,
-    /// The projection of the folded hidden row.
+    /// The projection of the folded hidden row, or of each of its streams.
     pub hidden: &'a L,
     /// The embedding table.
     pub table: Deviceptr,
@@ -4550,18 +5590,32 @@ pub struct StreamEntryRows {
     pub mixed: Deviceptr,
 }
 
+/// How a draft stage's entry carries the streams of the row it reads into its hidden projection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamFold {
+    /// Folded to one stream, `scale * sum_s normed_s`, projected once; the sum with the
+    /// embedding's projection is widened onto every stream.
+    Scaled(f32),
+    /// Not folded: the projection runs over each stream on its own, and the embedding's
+    /// projection is added to every one (the Qwen4 release's entry: vLLM's
+    /// `Qwen4ExpMultiTokenPredictor.forward`, where `fc_hidden` is shared by the streams and the
+    /// embedding enters as a pending block output combined with unit weight).
+    Each,
+}
+
 /// The entry of a draft stage over a widened residual: the hidden row the stage reads (a main
-/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains
-/// and folded to one stream (`scale * sum_s normed_s`), the next token's embedding normed under
-/// its own zero-centred gains, the two projected and summed
-/// (`embedding(norm(embed)) + hidden(fold)`), and the sum widened back onto every stream as the
-/// stage's residual. The arithmetic is the hyper arm's own kernels: `token_rmsnorm`,
-/// `token_fold_streams`, `token_embed`, `token_add` and `token_widen_streams`, f32 throughout.
-/// An entry is replicated: every rank enters the same rows.
+/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains,
+/// the next token's embedding normed under its own zero-centred gains, and the two projected and
+/// summed onto every stream as the stage's residual. Under [StreamFold::Scaled] the normed
+/// streams fold to one first (`embedding(norm(embed)) + hidden(fold)`, widened); under
+/// [StreamFold::Each] stream `s` is `hidden(normed_s) + embedding(norm(embed))`. The arithmetic
+/// is the hyper arm's own kernels: `token_rmsnorm`, `token_fold_streams`, `token_embed`,
+/// `token_add` and `token_widen_streams`, f32 throughout. An entry is replicated: every rank
+/// enters the same rows.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamEntry {
     geometry: LowRankGeometry,
-    fold_scale: f32,
+    fold: StreamFold,
     kernels: [Bound; 5],
 }
 
@@ -4579,25 +5633,27 @@ impl StreamEntry {
         ],
     };
 
-    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), folding
-    /// by `fold_scale`.
+    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), carrying
+    /// the streams as `fold` says.
     ///
     /// # Errors
     /// A plain residual (a stage over one stream enters through its own projection, not a
     /// fold), a non-finite or zero fold scale, each by name; or as [KernelTable::load].
-    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold_scale: f32) -> Result<Self, String> {
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold: StreamFold) -> Result<Self, String> {
         if geometry.streams < 2 {
             return Err(format!(
                 "a draft stage's stream entry folds a widened residual, and this one has {} stream",
                 geometry.streams
             ));
         }
-        if !fold_scale.is_finite() || fold_scale == 0.0 {
-            return Err(format!("the stream entry's fold scale {fold_scale}"));
+        if let StreamFold::Scaled(scale) = fold
+            && (!scale.is_finite() || scale == 0.0)
+        {
+            return Err(format!("the stream entry's fold scale {scale}"));
         }
         Ok(Self {
             geometry,
-            fold_scale,
+            fold,
             kernels: Self::TABLE.load(cuda)?,
         })
     }
@@ -4634,18 +5690,20 @@ impl StreamEntry {
             .zero_centred(true)
             .call(n),
         )?;
-        cx.launch(
-            self.kernels[1],
-            ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
-            &[
-                rows.normed.0,
-                rows.folded.0,
-                hidden as u64,
-                streams as u64,
-                n as u64,
-                u64::from(self.fold_scale.to_bits()),
-            ],
-        )?;
+        if let StreamFold::Scaled(scale) = self.fold {
+            cx.launch(
+                self.kernels[1],
+                ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
+                &[
+                    rows.normed.0,
+                    rows.folded.0,
+                    hidden as u64,
+                    streams as u64,
+                    n as u64,
+                    u64::from(scale.to_bits()),
+                ],
+            )?;
+        }
         cx.call(
             self.kernels[2],
             calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
@@ -4663,16 +5721,128 @@ impl StreamEntry {
             .call(n),
         )?;
         cx.project(weights.embedding, rows.embed, rows.mixed, n)?;
-        cx.project(weights.hidden, rows.folded, rows.embed, n)?;
+        let widen = |to: Deviceptr| {
+            cx.launch(
+                self.kernels[4],
+                ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
+                &[rows.mixed.0, to.0, hidden as u64, streams as u64],
+            )
+        };
+        match self.fold {
+            StreamFold::Scaled(_) => {
+                cx.project(weights.hidden, rows.folded, rows.embed, n)?;
+                cx.call(
+                    self.kernels[3],
+                    calls::add(rows.mixed.0, rows.embed.0, n * hidden),
+                )?;
+                widen(out)
+            }
+            StreamFold::Each => {
+                // The normed rows are `n * streams` packed rows of the projection's input.
+                // They go a pass's row count at a time, so the linear meets no more rows than a
+                // pass holds. The normed rows are free once projected and take the embedding's
+                // projection, widened, for the add onto every stream.
+                for part in 0..streams {
+                    let at = part * n * hidden * 4;
+                    cx.project(weights.hidden, rows.normed.offset(at), out.offset(at), n)?;
+                }
+                widen(rows.normed)?;
+                cx.call(self.kernels[3], calls::add(out.0, rows.normed.0, n * width))
+            }
+        }
+    }
+}
+
+/// The entry of a draft stage over a plain residual (Qwen3.6's MTP stage, `Qwen3_5MoeMTP`
+/// in transformers): the next token's embedding and the hidden row the stage reads, each normed
+/// under its own gains (zero-centred where the stack's norms are), laid side by side as
+/// `[embedding, hidden]` and projected once through the stage's `[hidden][2 * hidden]`
+/// projection (`fc`, the layout's `eh_proj`) into the stage's one-stream residual. The norms
+/// are `token_rmsnorm_rows` into the two halves of each joined row and the embedding is
+/// `token_embed`, f32 throughout. An entry is replicated: every rank enters the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedEntry {
+    hidden: usize,
+    norm_eps: f32,
+    zero_centred: bool,
+    kernels: [Bound; 2],
+}
+
+/// A joined entry's rows, f32: the token's embedding (`[rows][hidden]`) and the joined rows the
+/// projection reads (`[rows][2 * hidden]`).
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedEntryRows {
+    /// The token's embedding.
+    pub embed: Deviceptr,
+    /// The normed embedding and hidden row, side by side.
+    pub joined: Deviceptr,
+}
+
+impl JoinedEntry {
+    /// The entry's kernels: `token_rmsnorm_rows` and `token_embed`.
+    pub const TABLE: KernelTable<2> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_rmsnorm_rows", Precision::Bf16),
+            ("token_embed", Precision::Bf16),
+        ],
+    };
+
+    /// Opens the entry over rows of `hidden`, its norms under `norm_eps` and, where
+    /// `zero_centred`, gains read as `1 + w`.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(
+        cuda: &Cuda,
+        hidden: usize,
+        norm_eps: f32,
+        zero_centred: bool,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            hidden,
+            norm_eps,
+            zero_centred,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// Enters the pass's rows: `hidden_rows` (f32 `[rows][hidden]`) and the ids at `tokens`
+    /// (`[rows]` u32 on the device) into `out`, f32 `[rows][hidden]`, through `weights`'
+    /// projection, its `embedding` the joined `[hidden][2 * hidden]` one (`hidden` unread).
+    ///
+    /// # Errors
+    /// A projection the arm does not run, or the driver's refusal.
+    pub fn enter<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &StreamEntryWeights<'_, C::Linear>,
+        rows: JoinedEntryRows,
+        (hidden_rows, tokens, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let (n, hidden) = (cx.rows(), self.hidden);
         cx.call(
-            self.kernels[3],
-            calls::add(rows.mixed.0, rows.embed.0, n * hidden),
+            self.kernels[1],
+            calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
         )?;
-        cx.launch(
-            self.kernels[4],
-            ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
-            &[rows.mixed.0, out.0, hidden as u64, streams as u64],
-        )
+        for (input, gains, half) in [
+            (rows.embed, weights.embed_norm, 0),
+            (hidden_rows, weights.hidden_norm, 1),
+        ] {
+            cx.call(
+                self.kernels[0],
+                calls::RmsNorm::new(
+                    input.0,
+                    gains.0,
+                    rows.joined.offset(half * hidden * 4).0,
+                    hidden,
+                    self.norm_eps,
+                )
+                .zero_centred(self.zero_centred)
+                .rows_call(n, hidden, 2 * hidden),
+            )?;
+        }
+        cx.project(weights.embedding, rows.joined, out, n)
     }
 }
 
@@ -5105,7 +6275,14 @@ pub struct MeanPoolIndexer {
     geometry: MeanPoolGeometry,
     kernels: [Bound; 5],
     groups: [Option<(usize, Bound)>; 2],
+    /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]), when loaded.
+    tensor_cores: Option<Bound>,
+    /// The typed scores on tensor cores ([crate::indexer::QSA_MMA_KERNEL]), when loaded.
+    score_cores: Option<Bound>,
     typed: bool,
+    /// The pool turning each block's key at its first slot's axes' positions
+    /// ([Self::with_mrope]).
+    mrope_pool: Option<Bound>,
 }
 
 /// The shape of a [MeanPoolIndexer].
@@ -5243,7 +6420,29 @@ impl MeanPoolIndexer {
             geometry,
             kernels,
             groups,
+            tensor_cores: None,
+            score_cores: None,
             typed: false,
+            mrope_pool: None,
+        })
+    }
+
+    /// The pool a sequence whose prompt holds images takes ([Self::with_mrope]).
+    pub const MROPE_POOL_SYMBOL: &'static str = "token_qsa_pool_mrope";
+
+    /// The same indexer pooling a segment that carries a rotary table ([SegmentRows::rotary])
+    /// through the loaded [Self::MROPE_POOL_SYMBOL]: each pool's key turns at its first slot's
+    /// axes' positions, under the grouped-query body's sections ([GqaAttention::with_mrope]),
+    /// which also turns the index queries.
+    ///
+    /// # Errors
+    /// Another kernel in its place, by name.
+    pub fn with_mrope(self, pool: Bound) -> Result<Self, String> {
+        runs(pool, Self::MROPE_POOL_SYMBOL, "the multimodal mean pool")
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            mrope_pool: Some(pool),
+            ..self
         })
     }
 
@@ -5254,6 +6453,27 @@ impl MeanPoolIndexer {
     #[must_use]
     pub const fn typed(self, typed: bool) -> Self {
         Self { typed, ..self }
+    }
+
+    /// The typed body on tensor cores ([crate::attention::GQA_MMA_KERNEL]) a typed configuration
+    /// it takes ([crate::attention::gqa_mma_takes]) attends through, every row count alike; `None`
+    /// keeps the scalar bodies.
+    #[must_use]
+    pub const fn tensor_cores(self, tensor_cores: Option<Bound>) -> Self {
+        Self {
+            tensor_cores,
+            ..self
+        }
+    }
+
+    /// The same indexer scoring its pools on tensor cores ([crate::indexer::QSA_MMA_KERNEL])
+    /// where [crate::indexer::qsa_mma_takes] holds; `None` keeps the scalar score body.
+    #[must_use]
+    pub const fn score_cores(self, score_cores: Option<Bound>) -> Self {
+        Self {
+            score_cores,
+            ..self
+        }
     }
 
     /// The indexer's geometry.
@@ -5281,6 +6501,7 @@ impl MeanPoolIndexer {
         position: usize,
         (first, count): (usize, usize),
         (eps, zero_centred): (f32, bool),
+        rotary_table: Option<calls::MropeTable>,
     ) -> Result<(), BackendError> {
         let MeanPoolGeometry {
             heads,
@@ -5336,7 +6557,7 @@ impl MeanPoolIndexer {
                 row_stride: query_width,
                 tokens: count,
             };
-            cx.call(attention.rope(), rope.typed_call(self.typed))?;
+            attention.turn(cx, &rope, rotary_table)?;
         }
         cx.call(
             cache,
@@ -5348,21 +6569,43 @@ impl MeanPoolIndexer {
             ),
         )?;
         if let Some(launch) = crate::indexer::IndexerPass::new(position, count, pool).qsa_pool() {
-            cx.launch(
-                pool_body,
-                launch,
-                &[
-                    index_keys.0,
-                    k_gains.0,
-                    scratch.pooled.0,
-                    head_dim as u64,
-                    pool as u64,
-                    rotary as u64,
-                    float(theta),
-                    float(eps),
-                    u64::from(self.typed),
-                ],
-            )?;
+            let args = [
+                index_keys.0,
+                k_gains.0,
+                scratch.pooled.0,
+                head_dim as u64,
+                pool as u64,
+                rotary as u64,
+                float(theta),
+                float(eps),
+                u64::from(self.typed),
+            ];
+            match (rotary_table, self.mrope_pool, attention.mrope()) {
+                (None, _, _) => cx.launch(pool_body, launch, &args)?,
+                (Some(table), Some(kernel), Some((_, sections))) => {
+                    let mut mrope = [0u64; 13];
+                    mrope[..9].copy_from_slice(&args);
+                    mrope[9..].copy_from_slice(&[
+                        table.spans,
+                        table.images as u64,
+                        sections.h_pairs as u64,
+                        sections.w_pairs as u64,
+                    ]);
+                    cx.launch(kernel, launch, &mrope)?;
+                }
+                (Some(table), _, _) => {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!(
+                            "a sequence's prompt holds {} images, whose pooled index keys turn at \
+                             their grid's positions, and this mean-pooled indexer was not opened \
+                             with the multimodal pool ({}) and its body's sections",
+                            table.images,
+                            Self::MROPE_POOL_SYMBOL
+                        ),
+                    ));
+                }
+            }
         }
         let score_stride = self.geometry.score_stride(scratch.positions);
         let groups = shape.heads / shape.kv_heads.max(1);
@@ -5378,25 +6621,63 @@ impl MeanPoolIndexer {
             .flatten()
             .find(|&&(group, _)| group == body.heads)
             .map_or(per_head, |&(_, kernel)| kernel);
+        let tensor_cores = self.tensor_cores.filter(|_| {
+            crate::attention::gqa_mma_takes(
+                self.typed,
+                groups,
+                shape.head_dim,
+                self.geometry.selected(),
+            )
+        });
+        let (attend, grid) = match tensor_cores {
+            Some(kernel) => (
+                kernel,
+                crate::attention::GqaBody {
+                    heads: crate::attention::GQA_MMA_HEADS,
+                    symbol: crate::attention::GQA_MMA_KERNEL,
+                    shared_bytes: crate::attention::gqa_mma_shared_bytes(),
+                },
+            ),
+            None => (attend, body),
+        };
+        let score_cores = self
+            .score_cores
+            .filter(|_| crate::indexer::qsa_mma_takes(self.typed, heads, head_dim));
         let width = shape.query_width();
         let mut base = 0usize;
         while base < count {
             let chunk = scratch.chunk.min(count - base);
             let pass = crate::indexer::IndexerPass::new(position + base, chunk, pool);
-            cx.launch(
-                scores_body,
-                pass.scores(),
-                &[
-                    queries.offset(floats(base * query_width)).0,
-                    scratch.pooled.0,
-                    scratch.scores.0,
-                    pass.position as u64,
-                    heads as u64,
-                    head_dim as u64,
-                    pool as u64,
-                    score_stride as u64,
-                ],
-            )?;
+            let pass_queries = queries.offset(floats(base * query_width)).0;
+            match score_cores {
+                Some(kernel) => cx.launch(
+                    kernel,
+                    pass.scores_mma(),
+                    &[
+                        pass_queries,
+                        scratch.pooled.0,
+                        scratch.scores.0,
+                        pass.position as u64,
+                        chunk as u64,
+                        pool as u64,
+                        score_stride as u64,
+                    ],
+                )?,
+                None => cx.launch(
+                    scores_body,
+                    pass.scores(),
+                    &[
+                        pass_queries,
+                        scratch.pooled.0,
+                        scratch.scores.0,
+                        pass.position as u64,
+                        heads as u64,
+                        head_dim as u64,
+                        pool as u64,
+                        score_stride as u64,
+                    ],
+                )?,
+            }
             pick_pools(
                 cx,
                 pick,
@@ -5407,7 +6688,7 @@ impl MeanPoolIndexer {
             let row = |base_ptr: Deviceptr| base_ptr.offset(floats((first + base) * width)).0;
             cx.launch(
                 attend,
-                body.grid(shape.heads, chunk),
+                grid.grid(shape.heads, chunk),
                 &[
                     row(rows.query),
                     if shape.gated { row(rows.gate) } else { 0 },
@@ -6987,6 +8268,7 @@ mod tests {
         LayerNorm::TABLE.check().expect("the keys' norm");
         LowRankMixer::TABLE.check().expect("the low-rank mix");
         StreamEntry::TABLE.check().expect("the stream entry");
+        JoinedEntry::TABLE.check().expect("the joined entry");
         BlockResidualMixer::TABLE
             .check()
             .expect("the block residual");

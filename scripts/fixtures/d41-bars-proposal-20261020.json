@@ -2,7 +2,7 @@
  "schema": "sparkflash-d41-bars/1",
  "status": "proposal",
  "bar_class": "idle_distractor",
- "label": "D41-BARS-PROPOSAL (evidence-derived; NOT a gate; Lead declaration required)",
+ "label": "PARITY-BARS-PROPOSAL (evidence-derived; NOT a gate; Lead declaration required)",
  "generated_utc": "2026-10-21T00:42:58Z",
  "provenance": {
   "oracle_suite": {
@@ -26,7 +26,7 @@
    "sha256": "fc91dd5360ba127e442e36d19f127936bf36a28e5a720bb5e9337ea303e9487b"
   },
   "proposal_script_sha256": "7117f8ea57103b2804f4b31343c54e3d48bc043ab2fdab648304c544f8104704",
-  "provisional_source": "docs/DECISIONS.md D40 (quoted, never changed here)",
+  "provisional_source": "the serving-parity protocol's provisional bars (quoted, never changed here)",
   "flat_prob": 0.05
  },
  "comparison_set": {
@@ -76,63 +76,63 @@
     "measured_reference_floor": 5.034296989440918,
     "reference_repeat_floor": 5.034296989440918,
     "capture_crosscheck_floor": 4.195542812347412,
-    "rule": "max(D40 provisional, 3 x worst measured reference floor)",
+    "rule": "max(provisional parity bar, 3 x worst measured reference floor)",
     "proposed": 15.102890968322754
    },
    "mean_abs_delta_max": {
     "measured_reference_floor": 0.4946957969876223,
     "reference_repeat_floor": 0.459411638618863,
     "capture_crosscheck_floor": 0.4946957969876223,
-    "rule": "max(D40 provisional, 3 x worst measured reference floor)",
+    "rule": "max(provisional parity bar, 3 x worst measured reference floor)",
     "proposed": 1.484087390962867
    },
    "kl_mean_max": {
     "measured_reference_floor": 0.16984868988935772,
     "reference_repeat_floor": 0.16984868988935772,
     "capture_crosscheck_floor": 0.14675906198064945,
-    "rule": "max(D40 provisional, 3 x worst measured reference floor)",
+    "rule": "max(provisional parity bar, 3 x worst measured reference floor)",
     "proposed": 0.5095460696680731
    },
    "kl_p95_max": {
     "measured_reference_floor": 1.0615723643497046,
     "reference_repeat_floor": 1.0615723643497046,
     "capture_crosscheck_floor": 0.4726701860410142,
-    "rule": "max(D40 provisional, 3 x worst measured reference floor)",
+    "rule": "max(provisional parity bar, 3 x worst measured reference floor)",
     "proposed": 3.1847170930491138
    },
    "js_mean_max": {
     "measured_reference_floor": 0.036176519943128455,
     "reference_repeat_floor": 0.036176519943128455,
     "capture_crosscheck_floor": 0.033577035070827904,
-    "rule": "max(D40 provisional, 3 x worst measured reference floor)",
+    "rule": "max(provisional parity bar, 3 x worst measured reference floor)",
     "proposed": 0.10852955982938536
    },
    "top20_overlap_mean_min": {
     "measured_reference_floor": 0.7444444444444445,
     "reference_repeat_floor": 0.7611111111111111,
     "capture_crosscheck_floor": 0.7444444444444445,
-    "rule": "min(D40 provisional, 1 - 3 x (1 - worst measured reference floor))",
+    "rule": "min(provisional parity bar, 1 - 3 x (1 - worst measured reference floor))",
     "proposed": 0.2333333333333334
    },
    "top100_overlap_mean_min": {
     "measured_reference_floor": 0.8,
     "reference_repeat_floor": 0.8055555555555556,
     "capture_crosscheck_floor": 0.8,
-    "rule": "min(D40 provisional, 1 - 3 x (1 - worst measured reference floor))",
+    "rule": "min(provisional parity bar, 1 - 3 x (1 - worst measured reference floor))",
     "proposed": 0.40000000000000013
    },
    "top1000_overlap_mean_min": {
     "measured_reference_floor": 0.7899999999999999,
     "reference_repeat_floor": 0.7903333333333333,
     "capture_crosscheck_floor": 0.7899999999999999,
-    "rule": "min(D40 provisional, 1 - 3 x (1 - worst measured reference floor))",
+    "rule": "min(provisional parity bar, 1 - 3 x (1 - worst measured reference floor))",
     "proposed": 0.3699999999999998
    },
    "top1_agreement_min": {
     "measured_reference_floor_at_positions": 1.0,
     "suite_wide_strict_top1_rate": 0.9362980769230769,
     "suite_wide_flip_above_flat_rate": 0.06370192307692307,
-    "rule": "min(D40 provisional, 1 - 3 x suite-wide rank-1 flip rate)",
+    "rule": "min(provisional parity bar, 1 - 3 x suite-wide rank-1 flip rate)",
     "proposed": 0.8088942307692308
    },
    "positions_min": {
@@ -769,7 +769,7 @@
  "requires_lead_declaration": true,
  "not_a_gate": "status is 'proposal'; compare.check_gate_bars refuses any status != 'ok'",
  "non_claims": [
-  "not a D41 capture floor: no capture has all three classes; this derivation class is reference-repeat (vLLM-vs-vLLM)",
+  "not a parity capture floor: no capture has all three classes; this derivation class is reference-repeat (vLLM-vs-vLLM)",
   "not installed: a Lead-declared status-ok file is still required",
   "no device token measured: no numeric device-vs-oracle claim",
   "comparison is on the oracle top-1000 support only; retained mass at these positions is recorded"

@@ -29,7 +29,7 @@ use sparkflash_ops::resolver::{Availability, KernelResolver};
 
 const CONFIG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+    "/../sparkflash-forward/tests/fixtures/second-shape/config.json"
 );
 
 #[test]

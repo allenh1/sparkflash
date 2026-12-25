@@ -34,7 +34,9 @@
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use sparkflash_kernels::m4_quant::{bf16_bits, bf16_bits_to_f32, fp8_e4m3_decode, ue8m0_decode};
 use sparkflash_kernels::mxfp8_gemv_launch::{
-    OptArgs, OptKind, install_decode_mma, install_opt, launch_opt_split,
+    OptArgs, OptDualArgs, OptKind, install_decode_mma, install_opt, launch_decode_mma_dual,
+    launch_decode_mma_fp8a_f32o, launch_decode_mma_fp8a_f32o_wave, launch_decode_mma_wave,
+    launch_opt_split,
 };
 use sparkflash_kernels::mxfp8_ref::{
     b12x_buffer_bytes, b12x_scale_bytes, b12x_scale_index, b12x_weight_index,
@@ -387,5 +389,114 @@ fn the_tensor_core_decode_is_batch_invariant_and_as_accurate_as_the_gemv() {
     assert!(
         differing > 0,
         "no output differs from the FMA GEMV's: the launches never reached the tensor-core forms"
+    );
+
+    // D4 wave-balanced (`n8`, `n16`) and dual concatenated (`[wq_a; wkv]` at n32 & n16):
+    // every row and column must stay 100% bit-identical to `opt_gemv_mma_fp8a_bf16o_m1`.
+    let ref_qkv_rows = 16usize;
+    let out1 = cuda
+        .alloc(ref_qkv_rows * 8192 * 2, &mut total)
+        .expect("dual out1");
+    let wqa = &cases[0];
+    let wkv = &cases[1];
+    assert_eq!(wqa.shape.inner, wkv.shape.inner);
+    let wkv_with_wqa_a = Case {
+        shape: wkv.shape,
+        device_w: wkv.device_w,
+        device_ws: wkv.device_ws,
+        device_a: wqa.device_a,
+        device_a_scales: wqa.device_a_scales,
+        w: Vec::new(),
+        ws: Vec::new(),
+        a: Vec::new(),
+        a_scales: Vec::new(),
+        gemv: Vec::new(),
+    };
+    for tokens in [1usize, 3, 5, 8, 15, 16] {
+        let ref_wqa = run(&cuda, wqa, 0, tokens, out);
+        let ref_wkv = run(&cuda, &wkv_with_wqa_a, 0, tokens, out);
+        for col_step in [8u32, 16u32] {
+            let bytes = tokens * wqa.row_out_bytes();
+            cuda.copy_htod(&out, &vec![0xff; bytes])
+                .expect("clear wave");
+            launch_decode_mma_wave(&cuda, col_step, &wqa.args(0, tokens, out))
+                .expect("wave kernel installed")
+                .expect("wave launch");
+            cuda.synchronize().expect("sync wave");
+            let mut got = vec![0u8; bytes];
+            cuda.copy_dtoh(&mut got, &out).expect("dtoh wave");
+            assert_eq!(
+                got, ref_wqa,
+                "wq_a n{col_step} (tokens={tokens}) differs bit-for-bit from n32"
+            );
+        }
+        for n16 in [false, true] {
+            let b0 = tokens * wqa.row_out_bytes();
+            let b1 = tokens * wkv.row_out_bytes();
+            cuda.copy_htod(&out, &vec![0xff; b0]).expect("clear dual0");
+            cuda.copy_htod(&out1, &vec![0xff; b1]).expect("clear dual1");
+            launch_decode_mma_dual(
+                &cuda,
+                n16,
+                &OptDualArgs {
+                    a: wqa.device_a.0,
+                    a_scales: wqa.device_a_scales.0,
+                    w0: wqa.device_w.0,
+                    ws0: wqa.device_ws.0,
+                    out0: out.0,
+                    w1: wkv.device_w.0,
+                    ws1: wkv.device_ws.0,
+                    out1: out1.0,
+                    cols0: wqa.shape.cols as u32,
+                    cols1: wkv.shape.cols as u32,
+                    inner: wqa.shape.inner as u32,
+                    tokens: tokens as u32,
+                    a_tok_stride: wqa.shape.inner as u64,
+                },
+            )
+            .expect("dual kernel installed")
+            .expect("dual launch");
+            cuda.synchronize().expect("sync dual");
+            let mut got0 = vec![0u8; b0];
+            let mut got1 = vec![0u8; b1];
+            cuda.copy_dtoh(&mut got0, &out).expect("dtoh dual0");
+            cuda.copy_dtoh(&mut got1, &out1).expect("dtoh dual1");
+            assert_eq!(got0, ref_wqa, "dual n16={n16} out0 differs bit-for-bit");
+            assert_eq!(got1, ref_wkv, "dual n16={n16} out1 differs bit-for-bit");
+        }
+    }
+    // F32-output wave-balanced (`n8`, `n16`) vs `opt_gemv_mma_fp8a_f32o_m1` (`n32`) on `wo_b`.
+    let wob = &cases[4];
+    let f32_out = cuda
+        .alloc(ref_qkv_rows * wob.shape.cols * 4, &mut total)
+        .expect("f32 out");
+    for tokens in [1usize, 3, 5, 8, 16] {
+        let bytes = tokens * wob.shape.cols * 4;
+        cuda.copy_htod(&f32_out, &vec![0xff; bytes])
+            .expect("clear f32 ref");
+        launch_decode_mma_fp8a_f32o(&cuda, &wob.args(0, tokens, f32_out))
+            .expect("f32o n32 installed")
+            .expect("f32o n32 launch");
+        cuda.synchronize().expect("sync f32 ref");
+        let mut ref_f32 = vec![0u8; bytes];
+        cuda.copy_dtoh(&mut ref_f32, &f32_out)
+            .expect("dtoh f32 ref");
+        for col_step in [8u32, 16u32] {
+            cuda.copy_htod(&f32_out, &vec![0xff; bytes])
+                .expect("clear f32 wave");
+            launch_decode_mma_fp8a_f32o_wave(&cuda, col_step, &wob.args(0, tokens, f32_out))
+                .expect("f32o wave installed")
+                .expect("f32o wave launch");
+            cuda.synchronize().expect("sync f32 wave");
+            let mut got = vec![0u8; bytes];
+            cuda.copy_dtoh(&mut got, &f32_out).expect("dtoh f32 wave");
+            assert_eq!(
+                got, ref_f32,
+                "wo_b f32o n{col_step} (tokens={tokens}) differs bit-for-bit from n32"
+            );
+        }
+    }
+    println!(
+        "D4 wave (n8, n16), f32o wave (n8, n16), and dual concat ([wq_a; wkv]) bit-exact parity: PASS"
     );
 }

@@ -35,13 +35,15 @@ use sparkflash_api::engine::{
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
 use sparkflash_api::{
-    CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, MODEL_ID,
-    OpenAiUsageWithCache, PromptTokensDetails, RequestTimingStats, RoceTransportStats,
+    CompletionTokensDetails, DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache,
+    PromptTokensDetails, RequestTimingStats, RoceTransportStats,
 };
+use sparkflash_engine::encoding::{TokenizerSeam, reference_tokenizer_path};
 use sparkflash_model::telemetry::EngramTelemetrySnapshot;
-use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
 use tower::ServiceExt as _;
 
+/// The release these tests serve: its tokenizer and template encode every prompt.
+const MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 const FIXED_TIME: u64 = 1_700_000_000;
 
 fn seam() -> Arc<TokenizerSeam> {
@@ -52,11 +54,7 @@ fn seam() -> Arc<TokenizerSeam> {
 }
 
 fn app_with_engine(engine: Arc<dyn InferenceEngine>) -> Router {
-    router(
-        AppState::new(engine)
-            .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(seam()),
-    )
+    router(AppState::new(engine, seam()).with_fixed_time(FIXED_TIME))
 }
 
 fn mock_engine() -> Arc<dyn InferenceEngine> {
@@ -356,9 +354,7 @@ async fn single_prompt_stream_usage_chunk_stays_usage_only() {
 /// vLLM's per-request accounting, not N engine requests.
 #[tokio::test]
 async fn a_batch_counts_as_one_request_with_aggregate_tokens() {
-    let state = AppState::new(mock_engine())
-        .with_fixed_time(FIXED_TIME)
-        .with_tokenizer(seam());
+    let state = AppState::new(mock_engine(), seam()).with_fixed_time(FIXED_TIME);
     let metrics = Arc::clone(&state.metrics);
     let app = router(state);
     let (status, body) = post(

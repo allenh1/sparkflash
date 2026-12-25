@@ -74,7 +74,7 @@
 //!   argument and to mla_ref::attention_with_sink_union as the per-head additive logit.
 //! Declared seams (host-built, identical for device and reference):
 //!   * q: the released embed.weight row t is the declared stand-in for the K1 block input (no mHC is
-//!     run here); wq_a twin -> q_norm (NORM_EPS = 1e-20) -> D8 quantiser -> wq_b twin -> rope tail
+//!     run here); wq_a twin -> q_norm (NORM_EPS = 1e-20) -> ceil-rule quantiser -> wq_b twin -> rope tail
 //!     (last 64 of 512, theta 10000) at position t -> bf16, the dtype the kernel consumes;
 //!   * main-KV pool: wkv twin on the same input -> kv_norm -> rope tail at its own position ->
 //!     sparkflash-kv's FP4 main-KV quantiser (E2M1 codes, one E4M3 scale per 16 channels), the
@@ -675,7 +675,7 @@ fn run() -> Result<(), String> {
         xhat_scales.push(scales);
     }
     println!(
-        "declared stand-in for the K1 block input: the released embed.weight row directly (D8 \
+        "declared stand-in for the K1 block input: the released embed.weight row directly (ceil-rule \
          quantised); no mHC pass runs here - the K1 seam is declared, not claimed"
     );
 
@@ -755,7 +755,7 @@ fn run() -> Result<(), String> {
         });
     }
     println!(
-        "declared seams: q = wq_a twin -> q_norm -> D8 -> wq_b twin -> rope(64 of 512, theta 10000) \
+        "declared seams: q = wq_a twin -> q_norm -> ceil-rule quantiser -> wq_b twin -> rope(64 of 512, theta 10000) \
          -> bf16; main-KV pool = wkv twin -> kv_norm -> rope at its position -> FP4 (E2M1, E4M3 per \
          16 channels); window rows = the same latent rounded to bf16 and quantised per 32 channels \
          to E4M3 x ue8m0 (the engine's released window format)"

@@ -218,6 +218,17 @@ pub trait ModelSession: Send {
         None
     }
 
+    /// The ids of a state kept outside this sequence (a state store's) that agree with
+    /// `prompt` id for id up to their last, which is another id than the prompt's there.
+    ///
+    /// An adapter that can spell the prompt with these ids instead, byte for byte, hands a
+    /// fresh sequence that spelling, and the sequence takes the stored state up. `None` - the
+    /// default - for a session with no such store, or when the store's longest state for the
+    /// prompt is in the prompt's own ids.
+    fn stored_spelling(&self, _prompt: &[u32]) -> Option<Vec<u32>> {
+        None
+    }
+
     /// The images [`Self::reusable_prefix`] holds: their spans as they were fed, content keys
     /// included.
     ///
@@ -236,6 +247,15 @@ pub trait ModelSession: Send {
     /// that forwards every prompt token.
     fn cached_tokens(&self) -> usize {
         0
+    }
+
+    /// How many of [`Self::cached_tokens`] the last [`Self::prefill`] took from a state store
+    /// (the KV pool) and not from what the sequence held itself.
+    ///
+    /// `None`, the default, is a session with no state store: it has no such count to report,
+    /// which is not the same as a store that answered nothing.
+    fn stored_tokens(&self) -> Option<usize> {
+        None
     }
 
     /// Says the request is over and the adapter keeps the session for a later one: whatever the

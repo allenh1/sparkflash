@@ -32,7 +32,7 @@
 //! [`TokenConstraint`] drives the same automaton by vocabulary id, reading each id's bytes from
 //! [`TokenBytes`]. The device path keeps one per constrained sequence on every rank: the masked
 //! head takes the best admitted id inside each rank's vocabulary slice, and the picked id is fed
-//! back with [`TokenConstraint::advance`] (DECISIONS.md D64). An engine without that mask reports
+//! back with [`TokenConstraint::advance`] (D64: structured output enforced on every rank). An engine without that mask reports
 //! `constrained: false`, and the router refuses `response_format` with a typed 400 rather than
 //! render the schema into the prompt and hope (see `refuse_unenforceable_response_format`).
 //!

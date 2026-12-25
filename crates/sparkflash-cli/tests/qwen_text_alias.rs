@@ -12,43 +12,53 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A released text-only Qwen checkpoint is a Qwen pack, not a dynamic host checkpoint.
+//! A released text-only Qwen checkpoint is a Qwen release on the base, not a dynamic host
+//! checkpoint.
 //!
 //! The text-only release writes its language configuration at the document root and names
 //! itself `qwen4_exp_text`, while the arm, profile and plan are `qwen4_exp`. Detection,
 //! conversion and serving must all fold that one alias; otherwise `serve --checkpoint` gates
-//! the checkpoint against the dynamic host part set and refuses it before the Qwen arm runs.
+//! the checkpoint against the dynamic host part set and refuses it before the base sees it.
 
-use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use serde_json::{Value, json};
-use sparkflash_api::qwen_codec::QwenCodec;
-use sparkflash_model_qwen4_exp::{Qwen4ExpConfig, write_synthetic_checkpoint};
+use sparkflash_engine::checkpoint::write_described_checkpoint;
+
+/// The tiny Qwen3.8 documents, NVFP4 and FP8 (the deleted crate's fixtures, carried as
+/// configurations: the base writes their tensors from the layout).
+const QWEN_TINY: &str =
+    include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny/config.json");
+const QWEN_TINY_FP8: &str =
+    include_str!("../../sparkflash-engine/tests/fixtures/qwen38-tiny-fp8/config.json");
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))
 }
 
-/// A tiny text-only Qwen checkpoint: the synthetic fixture's tensors, with the configuration
-/// flattened to the released text-only schema (`model_type: qwen4_exp_text`, no `text_config`).
-fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
+/// A tiny text-only Qwen checkpoint: the tensors the nested document's layout plans, with the
+/// configuration flattened to the released text-only schema (`model_type: qwen4_exp_text`, no
+/// `text_config`). Both releases serve on the base (doc 11 C1, C2).
+fn text_only_checkpoint_of(document: &str) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().expect("tempdir");
-    let config = Qwen4ExpConfig::tiny();
-    write_synthetic_checkpoint(directory.path(), &config, 7).expect("the tiny Qwen checkpoint");
-    let nested: Value = serde_json::from_str(&config.to_json()).expect("the tiny document");
+    std::fs::write(directory.path().join("config.json"), document).expect("the nested config");
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory.path())
+        .expect("the tiny Qwen parses");
+    write_described_checkpoint(directory.path(), &architecture, 7, 1)
+        .expect("the tiny Qwen checkpoint");
+    let nested: Value = serde_json::from_str(document).expect("the tiny document");
     let mut flat = nested["text_config"].clone();
     flat["model_type"] = json!("qwen4_exp_text");
     flat["architectures"] = json!(["Qwen4ExpTextForCausalLM"]);
+    // The quantizer is what tells Qwen3.8's two releases apart: a text-only checkpoint
+    // carries it at the root as the nested one does.
     for field in [
         "tie_word_embeddings",
         "image_token_id",
         "vision_start_token_id",
         "vision_end_token_id",
+        "quantization_config",
     ] {
         flat[field] = nested[field].clone();
     }
@@ -64,6 +74,33 @@ fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
     .expect("the tokenizer");
     let path = directory.path().to_path_buf();
     (directory, path)
+}
+
+fn text_only_checkpoint() -> (tempfile::TempDir, PathBuf) {
+    text_only_checkpoint_of(QWEN_TINY_FP8)
+}
+
+/// The flat NVFP4 document names the base's release: without a rank it is refused by
+/// name, never served on DeepSeek's reference path.
+#[test]
+fn a_text_only_qwen_nvfp4_checkpoint_is_the_base_release() {
+    let (_directory, checkpoint) = text_only_checkpoint_of(QWEN_TINY);
+    let hub_cache = tempfile::tempdir().expect("hub cache");
+    let serve = binary()
+        .arg("serve")
+        .arg("--checkpoint")
+        .arg(&checkpoint)
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .env("HF_HUB_CACHE", hub_cache.path())
+        .output()
+        .expect("serve runs");
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert!(!serve.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("nvidia/Qwen3.8-Flash-Next-NVFP4 serves on the base as a device group"),
+        "{stderr}"
+    );
 }
 
 fn tokenizer() -> Value {
@@ -113,10 +150,10 @@ fn tokenizer() -> Value {
 }
 
 #[test]
-fn a_text_only_qwen_checkpoint_converts_through_the_qwen_pack() {
+fn a_text_only_qwen_checkpoint_converts_through_the_base() {
     let (_directory, checkpoint) = text_only_checkpoint();
     let output = tempfile::tempdir().expect("output");
-    // D89: a fixture process never reads or writes the operator's hub cache.
+    // A fixture process never reads or writes the operator's hub cache.
     let hub_cache = tempfile::tempdir().expect("hub cache");
     let convert = binary()
         .arg("convert")
@@ -124,6 +161,9 @@ fn a_text_only_qwen_checkpoint_converts_through_the_qwen_pack() {
         .arg(&checkpoint)
         .arg("--output-dir")
         .arg(output.path())
+        // The fixture's two heads do not divide over the release's four ranks.
+        .arg("--tp-world-size")
+        .arg("1")
         .env("HF_HUB_CACHE", hub_cache.path())
         .output()
         .expect("convert runs");
@@ -134,125 +174,30 @@ fn a_text_only_qwen_checkpoint_converts_through_the_qwen_pack() {
     );
     assert!(
         output.path().join("rank-0-of-1.bin").is_file(),
-        "the Qwen converter wrote no rank file: {}",
+        "the base converter wrote no rank file: {}",
         String::from_utf8_lossy(&convert.stdout)
     );
 }
 
+/// The flat FP8 document names the base's FP8 release (doc 11 C2a): without a rank it is refused
+/// by name, never served on DeepSeek's reference path or the dynamic host path.
 #[test]
-fn a_text_only_qwen_checkpoint_serves_through_the_qwen_arm() {
+fn a_text_only_qwen_fp8_checkpoint_is_the_base_release() {
     let (_directory, checkpoint) = text_only_checkpoint();
-    // D89: a fixture process never reads or writes the operator's hub cache. An empty cache also
-    // keeps the Qwen arm's optional drafter from resolving a released one on a Spark.
     let hub_cache = tempfile::tempdir().expect("hub cache");
-    let mut child = binary()
+    let serve = binary()
         .arg("serve")
         .arg("--checkpoint")
         .arg(&checkpoint)
         .arg("--bind")
         .arg("127.0.0.1:0")
         .env("HF_HUB_CACHE", hub_cache.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("serve starts");
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let (tx, rx) = mpsc::channel();
-    for pipe in [
-        child
-            .stdout
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let log = Arc::clone(&log);
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                let _ = tx.send(line.clone());
-                log.lock().expect("log").push(line);
-            }
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let mut listening = false;
-    let mut exited = false;
-    while Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(line) => {
-                if line.contains("listening on ") {
-                    listening = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if child.try_wait().ok().flatten().is_some() {
-                    exited = true;
-                    break;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                exited = true;
-                break;
-            }
-        }
-    }
-    let status = child.try_wait().ok().flatten();
-    let _ = child.kill();
-    let _ = child.wait();
-    let lines = log.lock().expect("log").join("\n");
-    if listening {
-        return;
-    }
-    let code = status.and_then(|status| status.code());
+        .output()
+        .expect("serve runs");
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert!(!serve.status.success(), "{stderr}");
     assert!(
-        exited || code.is_some(),
-        "the serve process neither bound nor exited; log:\n{lines}"
+        stderr.contains("Qwen/Qwen3.8-Flash-Next-FP8 serves on the base as a device group"),
+        "{stderr}"
     );
-    // The pre-arm "profile" line used to be enough for this test to pass, which hid a fixture
-    // whose tokenizer disagreed with its own configuration. A refusal must now be the Qwen pack's
-    // own gate, never the codec/tokenizer that runs before it.
-    assert!(
-        !lines.to_ascii_lowercase().contains("tokenizer")
-            && !lines.contains("ChatML")
-            && !lines.contains("special token"),
-        "the text-only Qwen fixture was refused by its tokenizer/codec: {lines}"
-    );
-    // On a host without the Qwen CUDA image the pack's own gate refuses before it dispatches:
-    // either the device open names the arm, a Qwen rank reports its loaded step, or the Qwen
-    // pack's loadable-image check reports the parts this build does not carry. The pre-arm
-    // profile line also contains "Qwen3.8-Flash-Next", so it must not be accepted as proof:
-    // match the post-profile refusal/load spellings instead. Either is the Qwen path; the
-    // dynamic host fallback (and its HOST_REFERENCE_PARTS gate) must not be the refusal.
-    assert!(
-        lines.contains("cannot open Qwen3.8-Flash-Next at")
-            || lines.contains("Qwen3.8-Flash-Next cannot execute")
-            || lines.contains("Qwen rank ")
-            || lines.contains("parts this build does not carry for sm121"),
-        "the refusal did not reach the Qwen pack gate: {lines}"
-    );
-    assert!(
-        !lines.contains("parts the dynamic host path does not execute")
-            && !lines.contains("dynamic host reference"),
-        "the text-only checkpoint fell through to the dynamic host path: {lines}"
-    );
-}
-
-#[test]
-fn the_flat_text_fixture_tokenizer_agrees_with_its_configuration() {
-    let (_directory, checkpoint) = text_only_checkpoint();
-    let config = Qwen4ExpConfig::from_checkpoint_dir(&checkpoint)
-        .expect("the flattened text-only document parses as the Qwen pack");
-    QwenCodec::from_path_with_architecture(
-        &checkpoint.join("tokenizer.json"),
-        &config.architecture,
-    )
-    .expect("the fixture tokenizer carries the configuration's eos, image and vision ids");
 }

@@ -78,8 +78,8 @@ impl TokenBytes {
             let id = u32::try_from(id).ok()?;
             let spelling = codec.token_str(id)?;
             if (spelling.starts_with("<｜") && spelling.ends_with("｜>"))
-                || spelling == "<think>"
-                || spelling == "</think>"
+                || spelling == sparkflash_model::prompt::THINK_OPEN
+                || spelling == sparkflash_model::prompt::THINK_CLOSE
             {
                 return None;
             }

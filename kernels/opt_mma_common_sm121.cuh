@@ -65,6 +65,11 @@ __device__ __forceinline__ void om_cp16(uint32_t dst, const void *src, bool vali
 __device__ __forceinline__ void om_cp4(uint32_t dst, const void *src, bool valid) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(valid ? 4 : 0));
 }
+// 8 bytes global -> shared through L1, zero-filled when !valid (the source is then not read).
+// A packed MXFP4 block is 16 bytes, so a half-block is the unit a decode thread reads.
+__device__ __forceinline__ void om_cp8(uint32_t dst, const void *src, bool valid) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(dst), "l"(src), "r"(valid ? 8 : 0));
+}
 __device__ __forceinline__ void om_commit() { asm volatile("cp.async.commit_group;"); }
 template <int N>
 __device__ __forceinline__ void om_wait() {
@@ -97,6 +102,24 @@ __device__ __forceinline__ void om_mma_e4m3(float d[4], const uint32_t a[4], uin
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0),
           "h"((uint16_t)0), "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+// D += A (e4m3) x B (e2m1 in bits 5:2) with ue8m0 block scales.
+__device__ __forceinline__ void opt_mma_e4m3_e2m1(float d[4], const uint32_t a[4], uint32_t b0,
+                                                   uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0),
+          "h"((uint16_t)0), "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+// Four packed E2M1 values (16 bits, ascending nibbles) -> four 8-bit containers 0b00xxxx00.
+__device__ __forceinline__ uint32_t opt_spread_fp4(uint32_t x) {
+    x &= 0xFFFFu;
+    const uint32_t y = (x & 0x000Fu) | ((x & 0x00F0u) << 4) | ((x & 0x0F00u) << 8) | ((x & 0xF000u) << 12);
+    return y << 2;
 }
 
 #endif  // SPARKFLASH_OPT_MMA_COMMON_SM121_CUH

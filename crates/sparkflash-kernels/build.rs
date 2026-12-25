@@ -640,10 +640,10 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 /// (kernels/routed_gate_up_sm121.cu), the serving tail's standalone final RMSNorm
 /// (kernels/rmsnorm_sm121.cu), the certified head's device reduce
 /// (kernels/lm_head_reduce_sm121.cu), the deferred sequence's position-causal CSA2 attention entry
-/// (kernels/flash_mla_csa2_seq_sm121.cu) and the D37 precision-first BF16-activation projection pair
+/// (kernels/flash_mla_csa2_seq_sm121.cu) and the precision-first BF16-activation projection pair
 /// (kernels/b12x_bf16a_mxfp8w_dense_sm121.cu and kernels/b12x_bf16a_mxfp8w_wo_a_sm121.cu), and the
 /// stored-layout variant of the routed combine (kernels/b12x_mxfp4_moe_stored_sm121.cu, pinned by
-/// src/mxfp4_moe_stored_abi.rs instead of m4_abi for the same D26 reason), and, as of WS-D, the
+/// src/mxfp4_moe_stored_abi.rs instead of m4_abi for the same reason: the m4 ABI lint is frozen (D26)), and, as of WS-D, the
 /// columns-only M=1 dense projection (kernels/b12x_mxfp8_dense_m1_sm121.cu) whose symbol is loaded
 /// by name and has no KernelId, and the layer port's kv-path triple in one cubin
 /// (kernels/kv_path_sm121.cu: rope rotation, whole-row window quantiser and cache append, three
@@ -655,7 +655,7 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 /// per-slot bf16 round plus ordered f32 add, two by-name symbols, one pin), and the S1 ratio>0
 /// compressor pooling (kernels/pool_group_sm121.cu: `pool_group_f32`, a by-name symbol with no
 /// KernelId, one pin), and the eleven `opt_*_sm121` sources (kernels/opt_*_sm121.cu: the
-/// M=1 and multi-row decode path, the bulk-prefill MMA and the D59 vision tower, loaded by name
+/// M=1 and multi-row decode path, the bulk-prefill MMA and the vision tower, loaded by name
 /// from their own cubins, one pin each). They are
 /// device sources this crate ships, the clang/nvcc probes compile them like the others, and
 /// baseline/kernel_baseline.txt records their cubins. Every one of the fifty-three is probed on every
@@ -1284,8 +1284,8 @@ fn report_clang_probe(clang: &Path, arch: &str, groups: &[(String, String, Vec<S
                  probed kernels (the six Milestone 4 ABI kernels, the M7 SwiGLU quantiser \
                  epilogue and its weighted routed variant, the task-37 device router, the \
                  task-8 routed gate/up GEMM, the serving tail's RMSNorm, the certified head's \
-                 device reduce, the CSA2 sequence attention entry, D49's ring-capacity CSA2 \
-                 entry, the D37 BF16-activation projection pair and the task-6 stored-layout \
+                 device reduce, the CSA2 sequence attention entry, the ring-capacity CSA2 \
+                 entry, the BF16-activation projection pair and the task-6 stored-layout \
                  down projection; {missing} missing), kernels/dory_sm121.cu and the combined \
                  probe with the trace macros enabled, against stub headers (-fsyntax-only, \
                  {arch}). That checks syntax, types and every static_assert, NOT PTX and NOT \

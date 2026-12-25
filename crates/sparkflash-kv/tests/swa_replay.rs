@@ -33,6 +33,7 @@ fn small_cache(uma: u64, dram: u64, nvme: u64, swa_slots: usize) -> KvCache {
         nvme_pages: nvme,
         swa_tail_slots: swa_slots,
         nvme_path: None,
+        pool: None,
     };
     KvCache::new(config).expect("cache")
 }

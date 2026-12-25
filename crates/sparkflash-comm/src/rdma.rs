@@ -920,6 +920,19 @@ impl Transport for RdmaTransport {
             exchange::all_gather(plane, rank, local, out, seq, world)
         })
     }
+
+    fn scatter_bf16(
+        &self,
+        root: usize,
+        parts: &[u16],
+        out: &mut [u16],
+        seq: u64,
+    ) -> Result<(), CommError> {
+        let (rank, world) = (self.rank, self.world_size);
+        self.run_exchange("scatter", move |plane| {
+            exchange::scatter(plane, rank, root, parts, out, seq, world)
+        })
+    }
 }
 
 #[cfg(test)]

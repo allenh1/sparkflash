@@ -59,12 +59,93 @@ pub fn rotate_half_rounded(
     if rotated < 2 {
         return;
     }
-    let half = rotated / 2;
-    for pair in 0..half {
-        let frequency = 1.0 / theta.powf((2 * pair) as f32 / rotated as f32) / scaling;
+    rotate_half_at(
+        values,
+        (heads, head_dim),
+        &rotary_frequencies(theta, rotated, scaling),
+        1.0,
+        position,
+        round,
+    );
+}
+
+/// The plain rotary's frequency of each of a head's `rotated / 2` pairs:
+/// `1 / theta^(2i / rotated) / scaling`, in f32 (Hugging Face's default `inv_freq`).
+#[must_use]
+pub fn rotary_frequencies(theta: f32, rotated: usize, scaling: f32) -> Vec<f32> {
+    (0..rotated / 2)
+        .map(|pair| 1.0 / theta.powf((2 * pair) as f32 / rotated as f32) / scaling)
+        .collect()
+}
+
+/// A YaRN-scaled rotary as Hugging Face states it (`rope_type = "yarn"`): the interpolation
+/// factor over the original context, the two rotation counts that bound the blended band, and
+/// the attention factor that multiplies the cosine and sine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Yarn {
+    /// `factor`: how far the context is stretched.
+    pub factor: f64,
+    /// `original_max_position_embeddings`.
+    pub original: usize,
+    /// `beta_fast`: pairs turning at least this often inside the original context keep their
+    /// frequency.
+    pub beta_fast: f64,
+    /// `beta_slow`: pairs turning at most this often are divided by the factor.
+    pub beta_slow: f64,
+    /// `attention_factor`: the cosine and sine are multiplied by it.
+    pub attention_factor: f64,
+}
+
+/// YaRN's frequency of each of a head's `rotated / 2` pairs, as transformers'
+/// `_compute_yarn_parameters` computes them with its default `truncate`: the plain frequencies
+/// (extrapolation) and those divided by the factor (interpolation), blended over the pairs between
+/// the floored `beta_fast` and ceiled `beta_slow` correction dimensions by a clamped linear ramp.
+/// The band edges are Python floats there (f64 here); every tensor step is f32.
+#[must_use]
+pub fn yarn_frequencies(theta: f64, rotated: usize, yarn: &Yarn) -> Vec<f32> {
+    let pairs = rotated / 2;
+    let dim = rotated as f64;
+    let corrected = |rotations: f64| {
+        dim * (yarn.original as f64 / (rotations * 2.0 * std::f64::consts::PI)).ln()
+            / (2.0 * theta.ln())
+    };
+    let low = corrected(yarn.beta_fast).floor().max(0.0);
+    let mut high = corrected(yarn.beta_slow).ceil().min(dim - 1.0);
+    if low == high {
+        high += 0.001;
+    }
+    let (low, span) = (low as f32, (high - low) as f32);
+    let factor = yarn.factor as f32;
+    (0..pairs)
+        .map(|pair| {
+            let position = (theta as f32).powf((2 * pair) as f32 / rotated as f32);
+            let extrapolation = 1.0 / position;
+            let interpolation = 1.0 / (factor * position);
+            let ramp = ((pair as f32 - low) / span).clamp(0.0, 1.0);
+            let keep = 1.0 - ramp;
+            interpolation * (1.0 - keep) + extrapolation * keep
+        })
+        .collect()
+}
+
+/// Hugging Face's `rotate_half` over `heads` heads of `head_dim` floats at `position`, at the
+/// given frequency of each pair (`frequencies.len()` pairs, so the first `2 * len` dimensions of
+/// a head turn): dimension `i` pairs with `i + len` inside the turned span. The cosine and sine
+/// are multiplied by `attention_factor` (YaRN's, 1 otherwise) before `round` casts them, as the
+/// rotary embedding returns them; each product and their sum pass through `round` too.
+pub fn rotate_half_at(
+    values: &mut [f32],
+    (heads, head_dim): (usize, usize),
+    frequencies: &[f32],
+    attention_factor: f32,
+    position: usize,
+    round: impl Fn(f32) -> f32,
+) {
+    let half = frequencies.len();
+    for (pair, frequency) in frequencies.iter().enumerate() {
         let angle = position as f32 * frequency;
         let (sin, cos) = angle.sin_cos();
-        let (sin, cos) = (round(sin), round(cos));
+        let (sin, cos) = (round(sin * attention_factor), round(cos * attention_factor));
         for head in 0..heads {
             let base = head * head_dim;
             let left = values[base + pair];
@@ -218,5 +299,37 @@ mod tests {
         let first = (row[0] * row[0] + row[2] * row[2]).sqrt();
         let second = (row[1] * row[1] + row[3] * row[3]).sqrt();
         assert!((first - 5.0).abs() < 1e-5 && (second - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn yarn_keeps_the_fast_pairs_and_divides_the_slow_ones() {
+        // Laguna's full layers: theta 500,000 over the first 64 dimensions, a factor of 128 over
+        // 8,192 positions, beta 32 and 1. The first pairs keep the plain frequency, the last are
+        // divided by the factor, and the band between blends them.
+        let yarn = Yarn {
+            factor: 128.0,
+            original: 8192,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attention_factor: 1.0,
+        };
+        let plain = rotary_frequencies(500_000.0, 64, 1.0);
+        let scaled = yarn_frequencies(500_000.0, 64, &yarn);
+        assert_eq!(scaled.len(), 32);
+        assert_eq!(scaled[0], plain[0]);
+        assert_eq!(scaled[31], 1.0 / (128.0 * 500_000f32.powf(62.0 / 64.0)));
+        assert!(scaled[15] < plain[15] && scaled[15] > plain[15] / 128.0);
+    }
+
+    #[test]
+    fn the_attention_factor_scales_a_turned_pair() {
+        let mut plain = vec![3.0, 0.0, 4.0, 1.0];
+        let mut scaled = plain.clone();
+        let frequencies = rotary_frequencies(10_000.0, 4, 1.0);
+        rotate_half_at(&mut plain, (1, 4), &frequencies, 1.0, 7, |value| value);
+        rotate_half_at(&mut scaled, (1, 4), &frequencies, 2.0, 7, |value| value);
+        for (plain, scaled) in plain.iter().zip(&scaled) {
+            assert!((2.0 * plain - scaled).abs() < 1e-5);
+        }
     }
 }

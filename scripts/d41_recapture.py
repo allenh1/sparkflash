@@ -13,17 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""D41 idle re-capture: capture the D41 floor classes from a RUNNING vLLM, with an idleness proof.
+"""parity idle re-capture: capture the parity floor classes from a RUNNING vLLM, with an idleness proof.
 
 Why this exists
 ---------------
-D41 freezes its floor from a measured floor at >=3x noise. The cheapest legitimate floor is the
+The parity floor rule freezes its floor from a measured floor at >=3x noise. The cheapest legitimate floor is the
 class that can be captured WITHOUT stopping the instance: repeated identical requests (the
 zero-noise control) and close-margin distractor pairs captured while the server is idle. An
 untrustworthy capture is worse than no capture, so this script proves idleness from the server's own
 /metrics instead of asserting it:
 
-* /v1/models is read first and the served root must be the released snapshot (D38). A mismatch is a
+* /v1/models is read first and the served root must be the released snapshot (D38: vLLM parity only on the same weights). A mismatch is a
   refusal before any completion request is sent.
 * /metrics must expose num_requests_running and num_requests_waiting. A missing metrics endpoint,
   or a missing metric, is a refusal before any completion request is sent.
@@ -53,7 +53,7 @@ The plan file (schema "sparkflash-d41-capture-plan/1") lists blocks and their re
   that evidence the capture refuses instead of writing a busy class the floor script would reject.
 
 The output is schema "sparkflash-d41-capture/1", exactly the input of scripts/d41_floors.py
-(task-41, serve-dev). Token ids are never compared as evidence (D39) and determinism across runs is
+(task-41, serve-dev). Token ids are never compared as evidence (D39: native arithmetic, numeric acceptance) and determinism across runs is
 never assumed: the repeat class is compared only inside one capture, and the floor script decides
 whether it is bit-identical.
 
@@ -234,7 +234,7 @@ class HttpTransport:
 
 
 # --------------------------------------------------------------------------------------------
-# Serving contract (D38)
+# Serving contract (D38: vLLM parity only on the same weights)
 # --------------------------------------------------------------------------------------------
 
 
@@ -265,7 +265,7 @@ def check_served(transport, expect_root: str) -> dict:
     if not root_matches(served_root, expect_root):
         raise RecaptureError(
             f"served root {served_root!r} is not the released snapshot {expect_root!r}; "
-            "refusing to capture D41 evidence against another checkpoint (D38)"
+            "refusing to capture parity evidence against another checkpoint (D38)"
         )
     return {"id": served_id, "root": served_root, "models_response_sha256": sha256_bytes(raw)}
 

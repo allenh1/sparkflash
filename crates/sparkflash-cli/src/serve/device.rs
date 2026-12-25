@@ -48,21 +48,22 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
+use sparkflash_api::Metrics;
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, MAX_SEQ_LEN_ENV,
-    MODEL_ID, MissingCapability,
+    MissingCapability,
 };
+use sparkflash_api::reply::ReasoningIds;
 use sparkflash_api::telemetry_types::DSparkStepStats;
-use sparkflash_api::{AppState, Metrics};
+use sparkflash_engine::encoding::{HfTokenizerEncoder, TokenizerSeam};
 use sparkflash_model::numerics::ConfigKey;
-use sparkflash_model_deepseek_v41::encoding::{HfTokenizerEncoder, TokenizerSeam};
 
 use super::{
     ENGINE_ERROR_CODE, ENGINE_GONE_CODE, EXIT_REFUSED, REFUSED_CODE, RequestTiming, RunSummary,
     ServeOptions, StopBuffer, TP4_CONTROL_TIMEOUT, TP4_TICK_PROMPT_IDS, Tp4ControlFrame,
     Tp4ControlHub, Tp4ControlWorker, Tp4DeviceAdmit, Tp4DeviceImage, Tp4ServeOptions,
-    bind_and_serve, control_frame_bytes, control_pixels_bytes, default_tokenizer, epoch_millis,
+    control_frame_bytes, control_pixels_bytes, default_tokenizer, epoch_millis,
     finished_event_with_fabric, load_tokenizer, refused, tp4_cluster_snapshot,
 };
 use crate::device_link::{DeviceFinish, DeviceJob, DeviceLink, DeviceOutcome, DeviceTick};
@@ -91,11 +92,6 @@ const SAMPLING_EPS: f32 = 1e-5;
 
 /// The fabric the device path reports: NCCL over the RoCE rail, plus the TCP control channel.
 const DEVICE_FABRIC: &str = "nccl roce tp4 device";
-
-/// The template's reasoning close and the end of sequence, resolved by name from the tokenizer
-/// (the open is the codec's: [`sparkflash_model::prompt::PromptCodec::opens_thinking`]).
-const THINK_END: &str = "</think>";
-const END_OF_SEQUENCE: &str = "<｜end▁of▁sentence｜>";
 
 /// Set once a worker has read rank 0's End, so its watchdog does not treat the close that
 /// follows as a lost leader.
@@ -179,13 +175,16 @@ impl DeviceHealth {
 }
 
 /// The device path's flags, parsed only with `--tp4-device`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DeviceServeOptions {
     /// The kernel cubin directory (the harness's `--cubin-dir` and `--kernel-cubin-dir`).
     pub cubins: PathBuf,
     /// The longest prompt plus completion served; the device capacity is this plus
     /// [`POSITION_HEADROOM`].
     pub max_model_len: usize,
+    /// `--memory-utilization`: the share of each node's memory the serve may leave in use, when
+    /// the flag names one (it sets SPARKFLASH_MEMORY_UTILIZATION for the epoch).
+    pub memory_utilization: Option<f64>,
     /// Where each rank's epoch writes its bind evidence.
     pub evidence_dir: PathBuf,
 }
@@ -194,10 +193,12 @@ impl DeviceServeOptions {
     /// Builds the options from the flags, or `None` without `--tp4-device`.
     ///
     /// # Errors
-    /// A `--max-model-len` of zero, or one whose capacity exceeds [`DEVICE_MAX_POSITIONS`].
+    /// A `--max-model-len` of zero, or one whose capacity exceeds [`DEVICE_MAX_POSITIONS`]; a
+    /// `--memory-utilization` outside (0, 1].
     pub(super) fn from_cli(
         cubins: Option<PathBuf>,
         max_model_len: Option<usize>,
+        memory_utilization: Option<f64>,
         evidence_dir: Option<PathBuf>,
     ) -> Result<Option<Self>, String> {
         let Some(cubins) = cubins else {
@@ -209,9 +210,18 @@ impl DeviceServeOptions {
                 "--max-model-len {max_model_len}: the device path serves 1..={DEFAULT_MAX_MODEL_LEN} tokens ({DEVICE_MAX_POSITIONS} positions, less {POSITION_HEADROOM} for the last verify block)"
             ));
         }
+        if let Some(share) = memory_utilization
+            && !(share > 0.0 && share <= 1.0)
+        {
+            return Err(format!(
+                "--memory-utilization {share}: the share of each node's memory the serve may \
+                 leave in use is in (0, 1]"
+            ));
+        }
         Ok(Some(Self {
             cubins,
             max_model_len,
+            memory_utilization,
             evidence_dir: evidence_dir.unwrap_or_else(|| PathBuf::from(".")),
         }))
     }
@@ -255,6 +265,9 @@ struct Pending {
     /// Whether the template opened a reasoning block: the output starts in the reasoning channel.
     reasoning: bool,
     skip_special_tokens: bool,
+    /// The control tokens the text keeps when special tokens are skipped: the reply format's
+    /// markers ([`sparkflash_api::reply::Reply::marker_ids`]).
+    markers: Arc<[u32]>,
     stop: Vec<String>,
     enqueued_at: Instant,
     events: tokio::sync::mpsc::UnboundedSender<EngineEvent>,
@@ -262,12 +275,16 @@ struct Pending {
 
 /// The HTTP side of the device path: validates and queues requests for rank 0's device loop.
 pub struct DeviceDriver {
+    /// The served card's id (the deployment's served id, doc 11 S4).
+    model: String,
     jobs: mpsc::SyncSender<Pending>,
     max_tokens: usize,
     max_model_len: usize,
     vocab_size: usize,
     /// The checkpoint's prompt codec: whether a prompt left its thinking block open.
     codec: Arc<dyn sparkflash_model::prompt::PromptCodec>,
+    /// The reply format's markers: control tokens every stream's text keeps.
+    markers: Arc<[u32]>,
     end_of_sequence: u32,
     /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
     stop_ids: Vec<u32>,
@@ -275,7 +292,7 @@ pub struct DeviceDriver {
     metrics: Arc<Metrics>,
     seeds: RandomState,
     draws: AtomicU64,
-    /// Whether the epoch runs the vision tower (the cubin is staged; DECISIONS.md D59).
+    /// Whether the epoch runs the vision tower (the cubin is staged; D59: the vision path).
     vision: bool,
     health: Arc<DeviceHealth>,
 }
@@ -385,7 +402,7 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: Option<u32>) -
 
 impl ApiInferenceEngine for DeviceDriver {
     fn model_id(&self) -> &str {
-        MODEL_ID
+        &self.model
     }
 
     /// Each generate call is its own request with its own seed (a fresh draw when the request
@@ -398,7 +415,7 @@ impl ApiInferenceEngine for DeviceDriver {
         if let Err(reason) = self.health.check() {
             return refused(&reason, ENGINE_GONE_CODE);
         }
-        if !request.images.is_empty() || (!request.vision.is_empty() && !self.vision) {
+        if !request.vision.is_empty() && !self.vision {
             let missing = MissingCapability::vision();
             return refused(&missing.to_string(), missing.code());
         }
@@ -463,6 +480,12 @@ impl ApiInferenceEngine for DeviceDriver {
             } else {
                 u32::try_from(request.top_k).unwrap_or(0)
             },
+            // +0.0 unless it cuts, so a request without min_p admits the frame it did before.
+            min_p: if greedy || request.min_p <= 0.0 {
+                0.0
+            } else {
+                request.min_p.min(1.0)
+            },
             seed,
             stop_ids: if forced {
                 Vec::new()
@@ -474,6 +497,9 @@ impl ApiInferenceEngine for DeviceDriver {
             constraint,
             forced_tokens: request.forced_tokens,
             scored: request.logprobs.wants_sample(),
+            state_at: None,
+            state: None,
+            fork: None,
         };
         let (events, answers) = tokio::sync::mpsc::unbounded_channel();
         let pending = Pending {
@@ -481,25 +507,21 @@ impl ApiInferenceEngine for DeviceDriver {
             logprobs: request.logprobs,
             reasoning,
             skip_special_tokens: request.skip_special_tokens,
+            markers: Arc::clone(&self.markers),
             stop: request.stop,
             enqueued_at: Instant::now(),
             events,
         };
-        self.metrics.request_enqueued();
-        if let Err(error) = self.jobs.try_send(pending) {
-            self.metrics.request_enqueue_refused();
-            return match error {
-                mpsc::TrySendError::Full(_) => refused(
-                    &format!(
-                        "the device queue is full: {DEVICE_JOB_QUEUE} requests are waiting for the device"
-                    ),
-                    REFUSED_CODE,
-                ),
-                mpsc::TrySendError::Disconnected(_) => {
-                    refused("the device loop stopped", ENGINE_GONE_CODE)
+        // A request the store may hold a state for is queued once it has been asked.
+        let asking = match pool_store(&pending.job) {
+            Some(store) => Some((store, pending)),
+            None => {
+                if let Some(refusal) = enqueue(&self.jobs, &self.metrics, pending) {
+                    return refusal;
                 }
-            };
-        }
+                None
+            }
+        };
         let head = stream::once(async move {
             EngineEvent::Started {
                 prompt_tokens,
@@ -527,7 +549,30 @@ impl ApiInferenceEngine for DeviceDriver {
                 )),
             }
         });
-        head.chain(answers).boxed()
+        let body = head.chain(answers).boxed();
+        let Some((store, mut pending)) = asking else {
+            return body;
+        };
+        // The store is asked on a blocking thread of the request's own, before the request is
+        // queued: the device loop never waits on the network.
+        let (jobs, metrics) = (self.jobs.clone(), Arc::clone(&self.metrics));
+        stream::once(async move {
+            let prompt = pool_names(&pending.job);
+            let found = tokio::task::spawn_blocking(move || {
+                let held = crate::device_link::lanes_hold(&prompt);
+                find_state(store.as_ref(), &prompt, held)
+            })
+            .await
+            .unwrap_or_default();
+            pending.job.fork = found.fork;
+            if let Some(state) = found.state {
+                pending.job.state_at = Some(state.position);
+                pending.job.state = Some(Arc::new(state));
+            }
+            enqueue(&jobs, &metrics, pending).unwrap_or(body)
+        })
+        .flatten()
+        .boxed()
     }
 
     fn cluster_stats(&self) -> ClusterStatsSnapshot {
@@ -541,7 +586,7 @@ impl ApiInferenceEngine for DeviceDriver {
         Capabilities {
             vision: self.vision,
             // The head masks its logits for a constrained row, so `response_format` is a
-            // guarantee on this path rather than an instruction (DECISIONS.md D62/D64). It needs
+            // guarantee on this path rather than an instruction (structured output is enforced on every rank, D64). It needs
             // the vocabulary table the tokenizer builds, which every rank installs before it
             // joins the group; a process without one keeps refusing the request.
             // `runtime.constrained = false` turns it back off for a run without a rebuild.
@@ -553,6 +598,9 @@ impl ApiInferenceEngine for DeviceDriver {
             // Teacher forcing: every rank feeds the forced ids in place of its pick and gathers
             // each row whole for its logprobs (DeviceJob::forced_tokens, DeviceJob::scored).
             forced_decoding: true,
+            // The shared Gumbel cut applies min_p on every row (D193: vLLM v1's min_p order): a min_p row takes the
+            // host cut over the exchanged candidates, as a top_p or top_k row does.
+            min_p: true,
             ..Capabilities::ALL
         }
     }
@@ -642,7 +690,20 @@ impl Live {
             &mut self.decode.prefix,
             &mut self.decode.prefix_index,
         )
-        .map(|piece| piece.filter(|piece| !piece.is_empty()))
+        .map(|piece| {
+            // A reply marker is a control token the dialect's response layer frames a call
+            // with: it is spelled out where the detokeniser skipped it.
+            let marker = (self.pending.skip_special_tokens
+                && self.pending.markers.contains(&token))
+            .then(|| tokenizer.tokenizer().id_to_token(token))
+            .flatten();
+            match (piece, marker) {
+                (Some(piece), Some(marker)) => Some(piece + &marker),
+                (None, marker) => marker,
+                (piece, None) => piece,
+            }
+            .filter(|piece| !piece.is_empty())
+        })
         .map_err(|error| format!("the tokenizer could not decode token {token}: {error}"))
     }
 
@@ -660,10 +721,10 @@ impl Live {
         &mut self,
         tokens: &[u32],
         tokenizer: &HfTokenizerEncoder,
-        think_end: Option<u32>,
+        reasoning: Option<ReasoningIds>,
         metrics: &Metrics,
     ) -> bool {
-        self.emit_scored(tokens, &[], tokenizer, think_end, metrics)
+        self.emit_scored(tokens, &[], tokenizer, reasoning, metrics)
     }
 
     /// [`Self::emit`] with each token's scored row (`scores`, one a token, or none for a request
@@ -675,7 +736,7 @@ impl Live {
         tokens: &[u32],
         scores: &[Vec<f32>],
         tokenizer: &HfTokenizerEncoder,
-        think_end: Option<u32>,
+        reasoning: Option<ReasoningIds>,
         metrics: &Metrics,
     ) -> bool {
         let wanted = self.pending.logprobs.wants_sample();
@@ -710,7 +771,7 @@ impl Live {
                 },
                 None => None,
             };
-            if !self.emit_token(token, tokenizer, think_end, metrics) {
+            if !self.emit_token(token, tokenizer, reasoning, metrics) {
                 return false;
             }
             if let Some(entry) = entry {
@@ -763,7 +824,7 @@ impl Live {
         &mut self,
         token: u32,
         tokenizer: &HfTokenizerEncoder,
-        think_end: Option<u32>,
+        reasoning: Option<ReasoningIds>,
         metrics: &Metrics,
     ) -> bool {
         self.completion_tokens += 1;
@@ -773,13 +834,16 @@ impl Live {
             metrics.observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
             self.ttft = Some(self.started.elapsed());
         }
-        if self.reasoning && Some(token) == think_end {
+        let close = reasoning.filter(|ids| ids.close == token);
+        if self.reasoning
+            && let Some(close) = close
+        {
             self.reasoning_tokens += 1;
             if self.pending_end {
                 // Two delimiters with no token between them: the first was quoted, so it is
                 // reasoning text, not the channel boundary.
-                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                self.reasoning_tail = Some('>');
+                self.send(EngineEvent::ReasoningDelta(close.close_text.to_owned()));
+                self.reasoning_tail = close.close_text.chars().next_back();
             }
             self.pending_end = true;
             return true;
@@ -798,8 +862,10 @@ impl Live {
             let quoted = self.reasoning_tail == Some('`')
                 && piece.as_deref().is_some_and(|text| text.starts_with('`'));
             if quoted {
-                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                self.reasoning_tail = Some('>');
+                // A delimiter is pending only where the format's close was resolved.
+                let close_text = reasoning.map_or("", |ids| ids.close_text);
+                self.send(EngineEvent::ReasoningDelta(close_text.to_owned()));
+                self.reasoning_tail = close_text.chars().next_back();
             } else {
                 // The content channel starts after the delimiter, with its own decoder.
                 self.reasoning = false;
@@ -861,9 +927,10 @@ impl Live {
                     outcome.drafts_accepted,
                 );
                 println!(
-                    "sparkflash serve: device_request epoch_ms={} prompt_tokens={prompt_tokens} cached_tokens={} completion_tokens={} reasoning_tokens={} finish={finish_reason:?} prefill_ms={:.1} ttft_ms={:.1} decode_tok_s={:.2} steps={} accept_length={:.3}",
+                    "sparkflash serve: device_request epoch_ms={} prompt_tokens={prompt_tokens} cached_tokens={} pool_tokens={} completion_tokens={} reasoning_tokens={} finish={finish_reason:?} prefill_ms={:.1} ttft_ms={:.1} decode_tok_s={:.2} steps={} accept_length={:.3}",
                     epoch_millis(),
                     outcome.cached_tokens,
+                    outcome.stored_tokens.unwrap_or(0),
                     self.completion_tokens,
                     self.reasoning_tokens,
                     outcome.prefill_ms,
@@ -879,8 +946,8 @@ impl Live {
                         finish_reason,
                         timing,
                         dspark,
-                        // The driver patches this request's prefix count into the event below.
-                        cached_tokens: 0,
+                        cached_tokens: outcome.cached_tokens,
+                        pool_tokens: outcome.stored_tokens,
                     },
                     DEVICE_FABRIC,
                 );
@@ -888,12 +955,8 @@ impl Live {
                 self.send(EngineEvent::TokenIds(ids));
                 if let EngineEvent::Finished { usage, .. } = &mut event {
                     usage.completion_tokens_details.reasoning_tokens = self.reasoning_tokens;
-                    usage.prompt_tokens_details.cached_tokens = outcome.cached_tokens;
                     usage.prompt_tokens_details.image_tokens =
                         sparkflash_api::vision::image_tokens(&self.pending.job.images);
-                    usage.prompt_cache_hit_tokens = outcome.cached_tokens;
-                    usage.prompt_cache_miss_tokens =
-                        prompt_tokens.saturating_sub(outcome.cached_tokens);
                 }
                 self.send(event);
             }
@@ -909,6 +972,69 @@ impl Live {
     }
 }
 
+/// The process's state store, when it is asked for a state of `job`'s prompt: one that takes
+/// states up, for a prompt longer than a page (a shorter state saves nothing).
+fn pool_store(job: &DeviceJob) -> Option<Arc<dyn sparkflash_model::state::StateStore>> {
+    let store = sparkflash_model::state::installed()?;
+    (store.uses().resume && job.prompt.len() > sparkflash_model::state::STATE_PAGE_TOKENS)
+        .then_some(store)
+}
+
+/// The names the store and the scheduler's lanes know the positions of `job`'s prompt by: an
+/// image's are its content's, not its placeholder's id ([sparkflash_model::state::state_ids]).
+fn pool_names(job: &DeviceJob) -> Vec<u32> {
+    let spans = job.images.iter().map(|image| image.span);
+    sparkflash_model::state::state_ids(&job.prompt, spans).into_owned()
+}
+
+/// States a lookup fetches for one prompt before it gives up: the ones that end too close to the
+/// prompt's end for the scheduler to resume at.
+const STATE_TRIES: usize = 3;
+
+/// What `store` holds of `prompt` past the `held` positions the lanes do: the longest state the
+/// scheduler takes up ([crate::device_link::state_resumes]), and the prompt's fork.
+fn find_state(
+    store: &dyn sparkflash_model::state::StateStore,
+    prompt: &[u32],
+    held: usize,
+) -> sparkflash_model::state::Resumed {
+    let mut found = store.resume(prompt, held);
+    for tried in 1..=STATE_TRIES {
+        let Some(state) = found.state.take() else {
+            break;
+        };
+        if crate::device_link::state_resumes(&state, prompt.len()) {
+            found.state = Some(state);
+            break;
+        }
+        if tried < STATE_TRIES {
+            // Only a state below this one is left to ask for.
+            found.state = store.resume(&prompt[..state.position], held).state;
+        }
+    }
+    found
+}
+
+/// Queues `pending` for the device loop: the refusal to stream instead when it cannot be.
+fn enqueue(
+    jobs: &mpsc::SyncSender<Pending>,
+    metrics: &Metrics,
+    pending: Pending,
+) -> Option<BoxStream<'static, EngineEvent>> {
+    metrics.request_enqueued();
+    let error = jobs.try_send(pending).err()?;
+    metrics.request_enqueue_refused();
+    Some(match error {
+        mpsc::TrySendError::Full(_) => refused(
+            &format!(
+                "the device queue is full: {DEVICE_JOB_QUEUE} requests are waiting for the device"
+            ),
+            REFUSED_CODE,
+        ),
+        mpsc::TrySendError::Disconnected(_) => refused("the device loop stopped", ENGINE_GONE_CODE),
+    })
+}
+
 /// The admission every worker runs.
 fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
     Tp4DeviceAdmit {
@@ -918,6 +1044,7 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
         temperature_bits: job.temperature.to_bits(),
         top_p_bits: job.top_p.to_bits(),
         top_k: job.top_k,
+        min_p_bits: job.min_p.to_bits(),
         seed: job.seed,
         stop_ids: job.stop_ids.clone(),
         images: job
@@ -940,6 +1067,8 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
         constraint: job.constraint.as_ref().map(|spec| spec.schema.to_string()),
         forced_tokens: job.forced_tokens.clone(),
         scored: job.scored,
+        state_at: job.state_at.map(|at| at as u64),
+        fork: job.fork.map(|at| at as u64),
     }
 }
 
@@ -984,7 +1113,7 @@ fn admitted_job(
     // A rank that cannot enforce a schema the group was admitted with must fail the sequence
     // rather than run it unconstrained: every rank has to build the same automaton, so a silent
     // drop here would mask one rank's head while another's stays free, and the collectives after
-    // it would disagree (DECISIONS.md D64).
+    // it would disagree (D64: structured output enforced on every rank).
     let constraint = match admit.constraint.as_deref() {
         None => None,
         Some(schema) => {
@@ -1009,11 +1138,19 @@ fn admitted_job(
             temperature: f32::from_bits(admit.temperature_bits),
             top_p: f32::from_bits(admit.top_p_bits),
             top_k: admit.top_k,
+            min_p: f32::from_bits(admit.min_p_bits),
             seed: admit.seed,
             stop_ids: admit.stop_ids,
             images,
             forced_tokens: admit.forced_tokens,
             scored: admit.scored,
+            state_at: admit
+                .state_at
+                .map(|at| usize::try_from(at).unwrap_or(usize::MAX)),
+            state: None,
+            fork: admit
+                .fork
+                .map(|at| usize::try_from(at).unwrap_or(usize::MAX)),
         },
     ))
 }
@@ -1093,7 +1230,8 @@ struct HubLink {
     /// Fired at the first tick: the epoch is open and HTTP may bind.
     ready: Option<mpsc::Sender<()>>,
     tokenizer: HfTokenizerEncoder,
-    think_end: Option<u32>,
+    /// The reply format's reasoning ids: the close splits the reasoning channel.
+    reasoning: Option<ReasoningIds>,
     metrics: Arc<Metrics>,
     /// The requests on the device, by sequence id.
     live: std::collections::BTreeMap<u64, Live>,
@@ -1230,7 +1368,7 @@ impl DeviceLink for HubLink {
             tokens,
             scores,
             &self.tokenizer,
-            self.think_end,
+            self.reasoning,
             &self.metrics,
         ) && !last
             && !self.ending.contains(&seq)
@@ -1398,6 +1536,33 @@ fn epoch_args(
     chain_args(checkpoint, options.tokenizer.clone(), tp4, device)
 }
 
+/// The tokenizer a device serve reads: `--tokenizer` when given; else the file the checkpoint
+/// ships (`tokenizer.json`, or the `tokenizer-compat/tokenizer.json` a release whose own tokenizer
+/// is not a HuggingFace file puts beside it); else the staged reference tokenizer
+/// ([`default_tokenizer`]) for a checkpoint directory that carries none.
+///
+/// Every layout reads its checkpoint's own file first (S7). DeepSeek's used to take the
+/// staged file first, which named a model's prompt format in the build; its checkpoints ship the
+/// same bytes as the staged file, so its serves read the same vocabulary either way.
+fn serve_tokenizer(
+    configured: Option<PathBuf>,
+    checkpoint: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = configured {
+        return Ok(path);
+    }
+    let own = checkpoint.and_then(|checkpoint| {
+        ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
+            .iter()
+            .map(|name| checkpoint.join(name))
+            .find(|path| path.is_file())
+    });
+    match own {
+        Some(path) => Ok(path),
+        None => default_tokenizer(),
+    }
+}
+
 /// [`epoch_args`] for `checkpoint` and `tokenizer` (the default tokenizer when `None`).
 fn chain_args(
     checkpoint: &std::path::Path,
@@ -1417,10 +1582,7 @@ fn chain_args(
     // one-token prompt (id 0, the BOS), which the serving loop never runs.
     let ids = vec!["0"; positions].join(",");
     // The Engram n-grams hash the compressed ids of the tokenizer the requests are encoded with.
-    let tokenizer = match tokenizer {
-        Some(path) => path,
-        None => default_tokenizer()?,
-    };
+    let tokenizer = serve_tokenizer(tokenizer, Some(checkpoint))?;
     let args: Vec<String> = [
         "--run-stage",
         "tp4-chain",
@@ -1480,70 +1642,10 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
             std::env::set_var("SPARKFLASH_DSPARK", "1");
         }
         std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
+        if let Some(share) = device.memory_utilization {
+            std::env::set_var("SPARKFLASH_MEMORY_UTILIZATION", share.to_string());
+        }
     }
-}
-
-/// The families whose carried profile's `prefill` section the device arm installs at boot.
-///
-/// Every other family's device epoch keeps reading the default profile with the environment's
-/// overrides, as it always has: its carried profile was written for its own crate's arm and has
-/// not been checked against this one, so installing it would change what that model serves.
-const CARRIED_PREFILL_FAMILIES: &[&str] = &["inkling2"];
-
-/// Installs the default profile with the checkpoint's carried `prefill` section (and its
-/// identity) on this rank when its family is in [CARRIED_PREFILL_FAMILIES], the environment's
-/// overrides applied last, before the epoch reads it. Without it the epoch read
-/// [sparkflash_model::ModelProfile::default] wherever it asked `active_profile()`, so the
-/// profile's prefill settings (Inkling's `prefill.activation`, D155) were inert and only an
-/// environment override took effect.
-///
-/// Only the prefill section is taken: the rest of the carried file (Inkling's
-/// `decode.tensor_cores = false`) still describes its deleted crate arm, and the base has served
-/// without it, so taking it would change the served decode.
-///
-/// # Errors
-/// A profile that does not parse or whose environment override is refused, or a profile read
-/// before this boot installed one.
-fn install_carried_prefill(
-    checkpoint: Option<&std::path::Path>,
-    world: usize,
-) -> Result<(), String> {
-    let Some(checkpoint) = checkpoint else {
-        return Ok(());
-    };
-    let (plan, _) = super::checkpoint_plan(checkpoint, world)?;
-    let family = plan.family();
-    if !CARRIED_PREFILL_FAMILIES.contains(&family) {
-        return Ok(());
-    }
-    let Some(toml) = super::pack::profile_toml_for_family(family) else {
-        return Ok(());
-    };
-    let carried = sparkflash_model::ModelProfile::from_toml(toml)
-        .map_err(|error| format!("the {family} profile: {error}"))?;
-    let mut profile = sparkflash_model::ModelProfile {
-        model: carried.model,
-        family: carried.family,
-        weights: carried.weights,
-        prefill: carried.prefill,
-        ..sparkflash_model::ModelProfile::default()
-    };
-    profile
-        .apply_process_env()
-        .map_err(|error| format!("the {family} profile: {error}"))?;
-    sparkflash_model::install_active(profile.clone());
-    if sparkflash_model::active_profile() != &profile {
-        return Err(format!(
-            "the {family} profile was read before the device boot installed it; its prefill \
-             settings would not apply"
-        ));
-    }
-    eprintln!(
-        "sparkflash serve: {family} carried prefill model={} prefill.activation={:?}",
-        profile.model.as_deref().unwrap_or("-"),
-        profile.prefill.activation
-    );
-    Ok(())
 }
 
 /// Runs one rank of the device serving group until its epoch ends.
@@ -1558,7 +1660,8 @@ pub(super) fn run(
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
-    if let Err(message) = install_carried_prefill(options.checkpoint.as_deref(), tp4.world_size) {
+    // The layout's whole profile, after the epoch's environment (doc 11 S3b, D228: a profile states only what the serve applies).
+    if let Err(message) = options.deployment.install_profile() {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
@@ -1578,8 +1681,15 @@ pub(super) fn run(
     if tp4.rank != 0 {
         let started = (|| -> Result<(), String> {
             // Before the control channel: an admit frame may carry a constraint schema on the
-            // first tick, and a rank without the table would have to refuse it (D64).
+            // first tick, and a rank without the table would have to refuse it (D64: structured output enforced on every rank).
             install_constraint_vocabulary(options)?;
+            if let Some(pool) = &options.kv_pool {
+                eprintln!(
+                    "sparkflash serve: rank {}: kv pool {} is rank 0's; this rank's share of each \
+                     state goes through it",
+                    tp4.rank, pool.addr
+                );
+            }
             let rank = u32::try_from(tp4.rank).map_err(|_| "rank does not fit in u32")?;
             let mut worker =
                 Tp4ControlWorker::connect(control, rank, tp4.world_size, TP4_CONTROL_TIMEOUT)
@@ -1629,10 +1739,7 @@ pub(super) fn run(
 /// an admit frame can carry a schema on the first tick; rank 0 installs it beside its seam in
 /// [`start_leader`].
 fn install_constraint_vocabulary(options: &ServeOptions) -> Result<(), String> {
-    let tokenizer_path = match options.tokenizer.clone() {
-        Some(path) => path,
-        None => default_tokenizer()?,
-    };
+    let tokenizer_path = serve_tokenizer(options.tokenizer.clone(), options.checkpoint.as_deref())?;
     let seam = TokenizerSeam::new(load_tokenizer(&tokenizer_path)?);
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(&seam, seam.tokenizer().get_vocab_size(true)),
@@ -1651,20 +1758,17 @@ fn start_leader(
     // The served weights' id, not the released default: the numerics key and the model card name
     // the same checkpoint. A GLM serve here used to announce DeepSeek's registered arithmetic
     // (`deepseek-ai/DeepSeek-V4.1-Flash world=4 ... status=registered`) while answering as GLM.
-    let descriptor = Arc::new(crate::serve::served_descriptor(
-        options.model.as_deref(),
-        options.checkpoint.as_deref(),
-    ));
-    let numerics = crate::serve::announce_numerics(ConfigKey::tp(
-        descriptor.id.clone(),
-        tp4.world_size,
-        options.numerics,
-        sparkflash_kernels::images::CUDA_ARCH,
-    ))?;
-    let tokenizer_path = match options.tokenizer.clone() {
-        Some(path) => path,
-        None => default_tokenizer()?,
-    };
+    let descriptor = crate::serve::served_descriptor(options);
+    let numerics = crate::serve::announce_numerics(
+        ConfigKey::tp(
+            descriptor.id.clone(),
+            tp4.world_size,
+            options.numerics,
+            sparkflash_kernels::images::CUDA_ARCH,
+        )
+        .describing(options.deployment.description.clone()),
+    )?;
+    let tokenizer_path = serve_tokenizer(options.tokenizer.clone(), options.checkpoint.as_deref())?;
     let tokenizer = load_tokenizer(&tokenizer_path)?;
     // The prompt codec the served checkpoint names, not this path's own: it is the checkpoint's
     // template that renders the turns and the checkpoint's front end that plans an image. A GLM
@@ -1677,56 +1781,52 @@ fn start_leader(
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
         .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
     let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
+    let reply = crate::serve::dynamic::checkpoint_reply(codec.as_ref(), &architecture)?;
+    // Rank 0 holds the group's state store; its scheduler binds it to the lanes (every rank's
+    // share gathered through rank 0) or refuses to serve.
+    super::kv_pool::install_group(options, tp4.world_size, checkpoint)?;
     // The vocabulary table a structured-output constraint masks with: built once here from the
     // same tokenizer every rank loads, so every rank admits the same ids.
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(
-            codec.0.as_ref(),
+            codec.as_ref(),
             tokenizer.tokenizer().get_vocab_size(true),
         ),
     ));
-    let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
-    let think_end = id(THINK_END);
-    // The stop token is the file's, not this build's: a tokenizer from another family stops on its
-    // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
-    // tried first, so a family that has it is unchanged; else the first candidate the file does
-    // carry is taken and said out loud, and only a file with none of them is refused - naming
-    // every candidate costs a reader one line instead of a four-rank window that dies before its
-    // first bind.
-    const END_OF_SEQUENCE_CANDIDATES: &[&str] = &[
-        "<|endoftext|>",
-        "</s>",
-        "<|end_of_text|>",
-        "<|eot_id|>",
-        "<|im_end|>",
-        "<|end|>",
-    ];
-    let end_of_sequence = match id(END_OF_SEQUENCE) {
-        Some(id) => id,
-        None => {
-            let chosen = END_OF_SEQUENCE_CANDIDATES.iter().find_map(|name| {
-                tokenizer
-                    .tokenizer()
-                    .token_to_id(name)
-                    .map(|id| (*name, id))
-            });
-            match chosen {
-                Some((name, id)) => {
-                    println!(
-                        "sparkflash serve: this tokenizer has no {END_OF_SEQUENCE}; it stops on {name} (id {id})"
-                    );
-                    id
-                }
-                None => {
-                    return Err(format!(
-                        "--tokenizer {}: no stop token: it has none of {END_OF_SEQUENCE} or {}",
-                        tokenizer_path.display(),
-                        END_OF_SEQUENCE_CANDIDATES.join(", ")
-                    ));
-                }
-            }
-        }
-    };
+    // The reasoning close and the reply's markers are the format's spellings in this vocabulary
+    // (D189): the same ids as the `</think>` and call tags every served model spells today.
+    let reasoning = reply.reasoning_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling));
+    let special_ids: std::collections::HashMap<String, u32> = tokenizer
+        .tokenizer()
+        .get_added_tokens_decoder()
+        .into_iter()
+        .filter(|(_, token)| token.special)
+        .map(|(id, token)| (token.content, id))
+        .collect();
+    let markers: Arc<[u32]> = reply
+        .marker_ids(|spelling| special_ids.get(spelling).copied())
+        .into();
+    // The stop ids are the checkpoint's (doc 11 G1): its first eos_token_id ends a generation
+    // and a constraint, and every other id it names ends a turn too. A checkpoint that names
+    // none is refused here rather than given a spelling from this build.
+    let end_of_sequence = architecture.tokens.end_of_sequence().ok_or_else(|| {
+        format!(
+            "{}: the checkpoint names no eos_token_id in config.json or generation_config.json, so the device path has no id to stop on",
+            checkpoint.display()
+        )
+    })?;
+    let stop_ids = architecture.tokens.turn_ends(end_of_sequence);
+    println!(
+        "sparkflash serve: it stops on {}",
+        stop_ids
+            .iter()
+            .map(|id| match tokenizer.tokenizer().id_to_token(*id) {
+                Some(spelling) => format!("{spelling} (id {id})"),
+                None => format!("id {id}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     println!(
         "sparkflash serve: TP=4 device rank 0/{}: waiting for the workers on control {control}",
         tp4.world_size
@@ -1745,7 +1845,7 @@ fn start_leader(
         jobs: queued,
         ready: Some(ready),
         tokenizer,
-        think_end,
+        reasoning,
         metrics: Arc::clone(&metrics),
         live: std::collections::BTreeMap::new(),
         ending: Vec::new(),
@@ -1757,16 +1857,17 @@ fn start_leader(
     cluster.fabric_mode = DEVICE_FABRIC.to_owned();
     cluster.transport.fabric_mode = DEVICE_FABRIC.to_owned();
     let driver = DeviceDriver {
+        model: descriptor.id.clone(),
         jobs,
-        max_tokens: options
-            .max_tokens
-            .unwrap_or(sparkflash_api::engine::MODEL_MAX_OUTPUT_TOKENS),
+        // The card's ceiling: the served checkpoint's, not another release's protocol bound.
+        max_tokens: options.output_ceiling(descriptor.max_output_tokens),
         max_model_len: device.max_model_len,
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
-        codec: Arc::clone(&codec.0),
+        markers,
+        codec: Arc::clone(&codec),
         end_of_sequence,
-        stop_ids: architecture.tokens.turn_ends(end_of_sequence),
+        stop_ids,
         cluster,
         metrics: Arc::clone(&metrics),
         seeds: RandomState::new(),
@@ -1774,37 +1875,33 @@ fn start_leader(
         // The plan is not installed here (the epoch installs it): the checkpoint's own values.
         vision: crate::device_link::vision_enabled(
             &device.cubins,
-            &super::checkpoint_values(checkpoint, tp4.world_size)?,
+            &super::checkpoint_plan(checkpoint, tp4.world_size)?.0,
         ),
         health,
     };
-    let state = AppState::new(crate::serve::dynamic::respond_device(
-        codec.1,
+    // The driver splits the `</think>` channel itself, so a format's layer lifts only the calls
+    //; DSML is parsed at the router.
+    // The checkpoint's stated defaults and the installed profile's thinking recipe (request, then generation_config, then DeepSeek's, D174; the recipe is DeepSeek's profile data, D192;
+    // doc 11 S3b).
+    let sampling = super::sampling::served(
+        Some(checkpoint),
+        &sparkflash_model::active_profile().sampling,
+    )?;
+    let state = crate::serve::served_state(
         Arc::new(driver),
-    ))
-    .with_metrics(metrics)
-    // The card's id is the served weights', not the released default. Without this the device
-    // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
-    // coverage sweep refuses to record a dump whose model disagrees with the card — which is
-    // what three windows measured before this line existed.
-    .with_model_descriptor(descriptor)
-    .with_max_logprobs(options.max_logprobs)
-    // The checkpoint's own codec: its template, its vision front end and its tokenizer.
-    .with_tokenizer(codec.0)
-    .with_api_key(options.api_key.clone())
-    .with_cors(options.cors.clone())
-    .with_model_aliases(crate::serve::model_aliases())
-    // This is the path a `--tp4-device` launch takes, so it is the one the model card is
-    // actually served from: without these two the card reports the released id for a served
-    // finetune and no build identifier (DECISIONS.md D38, D61).
-    .with_served_checkpoint(
-        options
-            .checkpoint
-            .as_ref()
-            .map(|path| path.display().to_string()),
-    )
-    .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
-    .with_numerics(numerics);
+        crate::serve::Served {
+            codec,
+            descriptor,
+            numerics,
+            reply: (reply, sparkflash_api::reply::Layer::CallsOnly),
+            sampling,
+            metrics: Arc::clone(&metrics),
+            // A recorded window replays through the host twin; the parse refuses
+            // --device-token-dir beside --tp4-device.
+            device_tokens: None,
+        },
+        options,
+    )?;
     let bind = options.bind;
     let boot = Instant::now();
     std::thread::Builder::new()
@@ -1819,18 +1916,7 @@ fn start_leader(
                 epoch_millis(),
                 boot.elapsed().as_secs_f64()
             );
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    eprintln!("sparkflash serve: cannot start the async runtime: {error}");
-                    exit_now(1);
-                }
-            };
-            let router = sparkflash_api::server::router(state.clone());
-            let code = runtime.block_on(bind_and_serve(router, state, bind));
+            let code = crate::serve::serve_router(state, bind);
             // The HTTP side is the server: when it ends (a drain, or a bind failure), so does
             // the process, and the workers follow when the control channel closes.
             exit_now(i32::from(code != ExitCode::SUCCESS));
@@ -1842,8 +1928,31 @@ fn start_leader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkflash_model_deepseek_v41::encoding::{load_hf_tokenizer, reference_tokenizer_path};
+    use sparkflash_engine::encoding::{load_hf_tokenizer, reference_tokenizer_path};
     use std::net::TcpStream;
+
+    #[test]
+    fn a_checkpoint_serves_its_own_tokenizer_whatever_its_layout() {
+        // S7: no prompt format takes the staged file first; the flag still wins.
+        let dir = tempfile::tempdir().expect("a temporary checkpoint");
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat).expect("the compat directory");
+        std::fs::write(compat.join("tokenizer.json"), "{}").expect("the compat tokenizer");
+        assert_eq!(
+            serve_tokenizer(None, Some(dir.path())),
+            Ok(compat.join("tokenizer.json"))
+        );
+        std::fs::write(dir.path().join("tokenizer.json"), "{}").expect("the own tokenizer");
+        assert_eq!(
+            serve_tokenizer(None, Some(dir.path())),
+            Ok(dir.path().join("tokenizer.json"))
+        );
+        let flag = PathBuf::from("/models/elsewhere/tokenizer.json");
+        assert_eq!(
+            serve_tokenizer(Some(flag.clone()), Some(dir.path())),
+            Ok(flag)
+        );
+    }
 
     #[test]
     fn a_control_frame_the_sockets_cannot_hold_does_not_wait_for_the_worker() {
@@ -1908,7 +2017,7 @@ mod tests {
 
     #[test]
     fn the_capacity_is_bounded_by_the_select_table() {
-        let options = DeviceServeOptions::from_cli(Some("cubins".into()), None, None)
+        let options = DeviceServeOptions::from_cli(Some("cubins".into()), None, None, None)
             .unwrap()
             .unwrap();
         assert_eq!(options.positions(), DEVICE_MAX_POSITIONS);
@@ -1916,12 +2025,27 @@ mod tests {
             DeviceServeOptions::from_cli(
                 Some("cubins".into()),
                 Some(DEFAULT_MAX_MODEL_LEN + 1),
+                None,
                 None
             )
             .is_err()
         );
-        assert!(DeviceServeOptions::from_cli(Some("cubins".into()), Some(0), None).is_err());
-        assert_eq!(DeviceServeOptions::from_cli(None, Some(5), None), Ok(None));
+        assert!(DeviceServeOptions::from_cli(Some("cubins".into()), Some(0), None, None).is_err());
+        for share in [0.0, -0.5, 1.01, f64::NAN] {
+            assert!(
+                DeviceServeOptions::from_cli(Some("cubins".into()), None, Some(share), None)
+                    .is_err(),
+                "{share}"
+            );
+        }
+        let options = DeviceServeOptions::from_cli(Some("cubins".into()), None, Some(0.9), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.memory_utilization, Some(0.9));
+        assert_eq!(
+            DeviceServeOptions::from_cli(None, Some(5), None, None),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -1932,6 +2056,7 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 20,
+            min_p: 0.05,
             seed: u64::MAX - 3,
             stop_ids: vec![1],
             images: Vec::new(),
@@ -1939,6 +2064,9 @@ mod tests {
             // Every rank feeds the forced ids and joins the scored row's gather, so both travel.
             forced_tokens: vec![11, 12],
             scored: true,
+            state_at: None,
+            state: None,
+            fork: None,
         };
         let frame = Tp4ControlFrame::DeviceTick {
             admit: vec![admit_frame(9, &job)],
@@ -1959,6 +2087,39 @@ mod tests {
         let [admit] = <[Tp4DeviceAdmit; 1]>::try_from(admit).unwrap();
         let mut pixels = std::collections::HashMap::new();
         assert_eq!(admitted_job(admit, &mut pixels), Ok((9, job)));
+    }
+
+    /// A frame without min_p is the bytes it was before the field (DeepSeek's admissions do not
+    /// change), and a frame from before the field admits with min_p 0.
+    #[test]
+    fn an_admission_without_min_p_is_the_frame_it_was() {
+        let mut job = DeviceJob {
+            prompt: vec![0, 5],
+            max_tokens: 8,
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 1,
+            stop_ids: vec![1],
+            images: Vec::new(),
+            constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
+            state_at: None,
+            state: None,
+            fork: None,
+        };
+        let wire = serde_json::to_string(&admit_frame(3, &job)).unwrap();
+        assert!(!wire.contains("min_p"), "{wire}");
+        let mut pixels = std::collections::HashMap::new();
+        let admit: Tp4DeviceAdmit = serde_json::from_str(&wire).unwrap();
+        assert_eq!(admitted_job(admit, &mut pixels), Ok((3, job.clone())));
+        job.min_p = 0.1;
+        let wire = serde_json::to_string(&admit_frame(3, &job)).unwrap();
+        assert!(wire.contains("min_p_bits"), "{wire}");
+        let admit: Tp4DeviceAdmit = serde_json::from_str(&wire).unwrap();
+        assert_eq!(admitted_job(admit, &mut pixels), Ok((3, job)));
     }
 
     /// The released tower's placeholder id (V4.1's `image_token_id`).
@@ -2003,24 +2164,52 @@ mod tests {
         (image, [400_001, placeholder, placeholder, 400_002])
     }
 
-    #[test]
-    fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
+    /// A question about [image], which stands at positions 2..7 of its eight.
+    fn image_job() -> DeviceJob {
         let mut prompt = vec![0, 5];
         prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
-        let job = DeviceJob {
+        DeviceJob {
             prompt,
             max_tokens: 8,
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             seed: 1,
             stop_ids: vec![1],
             images: vec![image(2)],
             constraint: None,
             forced_tokens: Vec::new(),
             scored: false,
-        };
+            state_at: None,
+            state: None,
+            fork: None,
+        }
+    }
+
+    #[test]
+    fn a_lookup_names_an_image_by_its_content_as_the_scheduler_does() {
+        let mut job = image_job();
+        let named = pool_names(&job);
+        assert_eq!((&named[..2], &named[7..]), (&[0, 5][..], &[9][..]));
+        assert!(named[2..7].iter().all(|&name| name != PLACEHOLDER));
+        // The scheduler's sequence holds dead tokens where the image stands, and names them
+        // alike.
+        let mut seq = job.prompt.clone();
+        seq[2..7].fill(sparkflash_engine::forward::engram::HASH_SENTINEL);
+        let spans = job.images.iter().map(|image| image.span);
+        assert_eq!(sparkflash_model::state::state_ids(&seq, spans)[..], named);
+        // Another picture in its place is another prompt, and a text is its ids.
+        job.images[0].span.key = [0x5a; 32];
+        assert_ne!(pool_names(&job)[2..7], named[2..7]);
+        job.images.clear();
+        assert_eq!(pool_names(&job), job.prompt);
+    }
+
+    #[test]
+    fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
+        let job = image_job();
         assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
@@ -2140,18 +2329,23 @@ mod tests {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             seed: 0,
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
             forced_tokens: Vec::new(),
             scored: false,
+            state_at: None,
+            state: None,
+            fork: None,
         };
         let pending = Pending {
             job,
             logprobs: sparkflash_api::LogprobsRequest::default(),
             reasoning: true,
             skip_special_tokens: true,
+            markers: Arc::from([]),
             stop: Vec::new(),
             enqueued_at: Instant::now(),
             events,
@@ -2183,26 +2377,39 @@ mod tests {
         (reasoning, content)
     }
 
+    /// DSML's reasoning ids in the reference vocabulary: the format's close is the `</think>`
+    /// id the device split on before the format named it (D189).
+    fn deepseek_reasoning(tokenizer: &HfTokenizerEncoder) -> ReasoningIds {
+        let reasoning = sparkflash_api::reply::Reply::router_default()
+            .reasoning_ids(|spelling| tokenizer.tokenizer().token_to_id(spelling))
+            .expect("DSML's reasoning close is one token of the reference vocabulary");
+        assert_eq!(
+            Some(reasoning.close),
+            tokenizer.tokenizer().token_to_id("</think>"),
+            "the reference tokenizer spells the delimiter"
+        );
+        assert_eq!(reasoning.close_text, "</think>");
+        reasoning
+    }
+
     #[test]
     fn a_real_delimiter_splits_the_reasoning_from_the_content() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "Weigh the options."),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "Use the second one."),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2213,31 +2420,29 @@ mod tests {
     #[test]
     fn a_delimiter_quoted_in_inline_code_does_not_close_the_reasoning() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "The model can write `"),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "` inside its reasoning. "),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         // The real delimiter: the reasoning tail is a space, not a backtick.
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "Done."),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2251,23 +2456,21 @@ mod tests {
     #[test]
     fn content_that_starts_with_a_backtick_is_still_content() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "Use "),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "`cargo test`"),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2285,14 +2488,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(
             dir.path().join(crate::serve::CHECKPOINT_CONFIG_NAME),
-            include_str!(
-                "../../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
-            ),
+            include_str!("../../../sparkflash-forward/tests/fixtures/second-shape/config.json"),
         )
         .expect("the second-shape configuration");
         let device = DeviceServeOptions {
             cubins: PathBuf::from("/nonexistent/cubins-w1"),
             max_model_len: DEFAULT_MAX_MODEL_LEN,
+            memory_utilization: None,
             evidence_dir: dir.path().join("evidence"),
         };
         assert!(
@@ -2309,24 +2511,22 @@ mod tests {
     #[test]
     fn two_delimiters_side_by_side_keep_the_first_as_reasoning() {
         let tokenizer = tokenizer();
-        let think_end = tokenizer
-            .tokenizer()
-            .token_to_id("</think>")
-            .expect("the reference tokenizer spells the delimiter");
+        let reasoning = deepseek_reasoning(&tokenizer);
+        let think_end = reasoning.close;
         let (mut live, mut answers) = live();
         let metrics = Metrics::new();
         assert!(live.emit(
             &ids(&tokenizer, "Tail "),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
-        assert!(live.emit(&[think_end], &tokenizer, Some(think_end), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
+        assert!(live.emit(&[think_end], &tokenizer, Some(reasoning), &metrics));
         assert!(live.emit(
             &ids(&tokenizer, "Body"),
             &tokenizer,
-            Some(think_end),
+            Some(reasoning),
             &metrics
         ));
         let (reasoning, content) = drain(&mut answers);
@@ -2336,13 +2536,13 @@ mod tests {
 }
 
 /// The DeepSeek base's generated conformance checks: one device epoch at world 1, its walk
-/// server driven through [`sparkflash_deepseek_forward::base_walk::BaseWalk`].
+/// server driven through [`sparkflash_forward::base_walk::BaseWalk`].
 #[cfg(all(test, feature = "cuda"))]
 mod base_conformance {
     use super::{DeviceServeOptions, Tp4ServeOptions, chain_args, epoch_env};
-    use sparkflash_deepseek_forward::base_walk::{BaseWalk, CODE, layout};
-    use sparkflash_deepseek_forward::device_link::{WalkRequest, install_walk, take_walk};
-    use sparkflash_deepseek_forward::tp4_forward::{VERIFY_ROWS, prefill_chunk, step_wall};
+    use sparkflash_forward::base_walk::{BaseWalk, CODE, layout};
+    use sparkflash_forward::device_link::{WalkRequest, install_walk, take_walk};
+    use sparkflash_forward::tp4_forward::{VERIFY_ROWS, prefill_chunk, step_wall};
     use sparkflash_model::TpPlan;
     use sparkflash_model::backend::BackendError;
     use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
@@ -2391,6 +2591,7 @@ mod base_conformance {
         let device = DeviceServeOptions {
             cubins: cubins.clone(),
             max_model_len: CONTEXT,
+            memory_utilization: None,
             evidence_dir: evidence,
         };
         let tp4 = Tp4ServeOptions {
@@ -2493,7 +2694,7 @@ mod base_conformance {
     /// checks read the layout's kind, so its bytes a row are a placeholder for the epoch's.
     fn stated() -> ArmProfile {
         let limits = Limits::new(prefill_chunk(), 1_048_576).with_members(32);
-        ArmProfile::new("DeepSeek", layout(1, 0), limits)
+        ArmProfile::new("deepseek", layout(1, 0), limits)
             .with_code(CODE)
             .drafting(5, DraftBudget::OnePass(VERIFY_ROWS))
             .with_wall(step_wall())

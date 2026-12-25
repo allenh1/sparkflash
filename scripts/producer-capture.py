@@ -36,6 +36,14 @@ either ran. The tolerance is an argument here, never a constant the script can r
   --capture-served URL --model ID [--max-tokens N] sends --prompt-ids (a JSON list of token ids)
   to URL's /v1/completions at temperature 0 and writes that document to --host, then exits.
 
+  --anchor-from CAPTURE --out ANCHOR.json writes a numerics anchor instead: the producer is run
+  teacher-forced over a free capture's tokens (every prompt's ids and generated ids), and its own
+  logprob of each generated token and its top-k alternatives (the capture's k) replace the
+  capture's. `numerics.py capture --forced-from ANCHOR` then feeds the same tokens through a serve,
+  and `numerics.py compare` scores it: the release's floor against its producer (doc 12 L5).
+  --stream-layers runs a release past one node's memory one decoder layer at a time
+  (`layer_stream`), reading the checkpoint once.
+
   --device is the device the producer runs on. A checkpoint that declares the release's fp8
   quantization is dequantized to bfloat16 when it loads on a CPU, so a capture of the release's
   dynamic scheme must name cuda: on a CPU the comparison would be the host's quantized arithmetic
@@ -64,8 +72,19 @@ def fail(message: str) -> "NoReturn":
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--host", required=True, type=Path)
+    parser.add_argument("--host", type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--anchor-from", type=Path, default=None, help="a free numerics capture: write an anchor from it")
+    parser.add_argument(
+        "--stream-layers",
+        action="store_true",
+        help="with --anchor-from: run the producer one decoder layer at a time from the checkpoint",
+    )
+    parser.add_argument(
+        "--experts",
+        default="eager",
+        help="the producer's experts implementation (transformers' per-expert loop is eager)",
+    )
     parser.add_argument(
         "--revision",
         default="42efcfde46e668067a74bbd439d33f107b4a7c6c",
@@ -177,6 +196,7 @@ def stored_bf16_modules(checkpoint: Path) -> list[str]:
 # than opened through an auto class that might pick another architecture's module.
 PRODUCERS = {
     "glm5_next": "Glm5NextForConditionalGeneration",
+    "laguna": "LagunaForCausalLM",
     "qwen4_exp": "Qwen4ExpForConditionalGeneration",
 }
 
@@ -517,6 +537,12 @@ def main() -> int:
         return capture_served(args)
     if args.checkpoint is None:
         fail("--checkpoint is required")
+    if args.anchor_from is not None:
+        return anchor_from(args)
+    if args.stream_layers:
+        fail("--stream-layers runs the producer for --anchor-from only")
+    if args.host is None:
+        fail("--host is required")
     host = json.loads(args.host.read_text())
     if host.get("schema") not in ("sparkflash-host-logits/1", SERVED_SCHEMA):
         fail(f"{args.host} is neither a sparkflash-host-logits/1 nor a {SERVED_SCHEMA} document")
@@ -604,6 +630,112 @@ def main() -> int:
         f"(bar {args.nll:.2f}): {'PASS' if passed else 'FAIL'}"
     )
     return 0 if passed else 1
+
+
+def numerics_module():
+    """scripts/numerics.py, for its reference loader, fingerprint and file form."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent / "numerics.py"
+    spec = importlib.util.spec_from_file_location("numerics", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["numerics"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def anchor_from(args: argparse.Namespace) -> int:
+    """An anchor: the producer's logprobs along a free capture's tokens (see the module doc)."""
+    import datetime
+
+    import torch
+    import transformers
+    from transformers import AutoConfig
+
+    numerics = numerics_module()
+    try:
+        capture = numerics.load_reference(args.anchor_from)
+    except numerics.NumericsFailure as error:
+        fail(str(error))
+    if capture["evidence"] != "logprobs":
+        fail(f"{args.anchor_from} holds {capture['evidence']} evidence; an anchor needs logprobs")
+    if capture.get("forced_from"):
+        fail(f"{args.anchor_from} is itself forced; an anchor follows a free capture's own tokens")
+    top_k = capture["settings"].get("top_logprobs")
+    if not top_k:
+        fail(f"{args.anchor_from} records no top_logprobs")
+    python_headers_on_the_compile_path()
+    config = AutoConfig.from_pretrained(str(args.checkpoint), trust_remote_code=False)
+    model_class = producer_class(getattr(config, "model_type", None))
+    if quant_method(config) is not None:
+        fail("--anchor-from runs an unquantized release; this checkpoint declares a quantization")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        fail("--device cuda was asked for and torch reports no CUDA device")
+    sequences = [prompt["prompt_ids"] + prompt["tokens"] for prompt in capture["prompts"]]
+    prompts = [None] * len(sequences)
+
+    def keep(index: int, logits) -> None:
+        prompt = capture["prompts"][index]
+        start, count = len(prompt["prompt_ids"]), len(prompt["tokens"])
+        rows = torch.log_softmax(logits[start - 1 : start - 1 + count].to(torch.float32), dim=-1)
+        chosen = rows.gather(1, torch.tensor(prompt["tokens"], device=rows.device)[:, None])[:, 0]
+        values, ids = rows.topk(top_k, dim=-1)
+        prompts[index] = {
+            **prompt,
+            "logprobs": chosen.tolist(),
+            "top": [[[int(i), float(v)] for i, v in zip(row_ids, row_values)] for row_ids, row_values in zip(ids.tolist(), values.tolist())],
+        }
+
+    if args.stream_layers:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import layer_stream
+
+        try:
+            producer = layer_stream.StreamedProducer(args.checkpoint, model_class, config, args.device, args.experts)
+            producer.logits(sequences, keep, log=lambda line: print(line, file=sys.stderr, flush=True))
+        except layer_stream.StreamError as error:
+            fail(str(error))
+        mode = "layer-stream"
+    else:
+        model = model_class.from_pretrained(
+            str(args.checkpoint),
+            config=config,
+            torch_dtype=getattr(config, "dtype", None) or torch.bfloat16,
+            attn_implementation="eager",
+            experts_implementation=args.experts,
+            low_cpu_mem_usage=True,
+            **({"device_map": {"": "cuda"}} if args.device == "cuda" else {}),
+        ).eval()
+        where = next(model.parameters()).device
+        with torch.no_grad():
+            for index, ids in enumerate(sequences):
+                keep(index, model(input_ids=torch.tensor([ids], device=where), use_cache=False).logits[0])
+        mode = "from_pretrained"
+    anchor = {
+        "schema": capture["schema"],
+        "captured": datetime.date.today().isoformat(),
+        "evidence": "logprobs",
+        "forced_from": None,
+        "key": capture.get("key"),
+        "settings": capture["settings"],
+        "server": {
+            "binary_sha256": None,
+            "commit": None,
+            "build": {"id": None, "version": f"transformers {transformers.__version__}"},
+            "build_note": (
+                f"the producer ({model_class.__name__}, transformers {transformers.__version__}, torch "
+                f"{torch.__version__}, {args.device}, {mode}, eager attention, {args.experts} experts), "
+                f"teacher-forced along {capture['fingerprint']} ({args.anchor_from.name})"
+            ),
+            "checkpoint": str(args.checkpoint),
+        },
+        "prompts": prompts,
+    }
+    anchor["fingerprint"] = numerics.fingerprint(anchor)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(numerics.render_reference(anchor))
+    print(f"producer-capture: anchor {anchor['fingerprint'][:16]} over {sum(map(len, (p['tokens'] for p in prompts)))} positions -> {args.out}")
+    return 0
 
 
 if __name__ == "__main__":

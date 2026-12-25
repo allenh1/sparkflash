@@ -32,6 +32,23 @@
 //! * a producer callback that re-enters the cache panics with a message naming
 //!   [SwaProducer::fill_layer] instead of deadlocking on the lock order inversion;
 //! * a test fingerprints every resident page before and after a replay and rereads them.
+//!
+//! # The remote pool
+//!
+//! A cache built with [KvCacheConfig::pool] set has a fourth tier below NVMe, the disk tier of
+//! a KV pool another machine contributes (crate::pool). Three things use it:
+//!
+//! * spill: a page NVMe has no room for moves to the pool instead of being evicted;
+//! * record: [KvCache::archive_prefix] copies a prompt's cached pages to the pool, where they
+//!   outlive this process;
+//! * resume: [KvCache::resume_prefix] turns a prompt's token ids into page uids, asks the pool
+//!   which it holds, and imports the unbroken run from the start into local NVMe.
+//!
+//! The pool can only lose cache hits. A pool that is away makes a spill fall back to eviction
+//! and a resume import nothing; a page the pool has lost is dropped from the index, with
+//! everything cached beneath it, so the next prefill writes it again; and a read never goes to
+//! the pool at all. Network requests are made without the global-KV lock held, except the one
+//! a spill or an admission makes for a single page.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -47,6 +64,10 @@ use crate::layout::{
     SWA_DECODER_LAYERS, SWA_ENCODER_LAYERS, SWA_SLOT_BYTES, SWA_SLOTS_PER_TAIL, SWA_TAIL_BYTES,
 };
 use crate::plan::{KvCacheStatsSnapshot, KvCacheTelemetry, PrefixMatchPlan};
+use crate::pool::{
+    PageUid, PageUidBook, PoolClient, PoolConfig, PoolDiskBackend, PoolSnapshot, PutStatus,
+    batch_pages, chain_uids,
+};
 use crate::radix::{NodeId, RadixTree};
 use crate::swa::{ReplayKind, ReplayOutcome, SwaProducer, SwaTailRing, TailId};
 use crate::telemetry::{KvStoreSnapshot, KvStoreTelemetry};
@@ -103,6 +124,9 @@ pub struct KvCacheConfig {
     pub swa_tail_slots: usize,
     /// When set, the NVMe tier is file-backed at this path; otherwise it is in memory.
     pub nvme_path: Option<PathBuf>,
+    /// When set, the cache has a remote pool tier below NVMe. [PoolConfig::from_env] reads it
+    /// from SPARKFLASH_POOL.
+    pub pool: Option<PoolConfig>,
 }
 
 impl Default for KvCacheConfig {
@@ -121,6 +145,7 @@ impl Default for KvCacheConfig {
             nvme_pages: DEFAULT_NVME_CAPACITY_BYTES / page,
             swa_tail_slots: DEFAULT_SWA_TAIL_SLOTS,
             nvme_path: None,
+            pool: None,
         }
     }
 }
@@ -189,6 +214,46 @@ pub struct CacheOutcome {
     pub pages_evicted: usize,
 }
 
+/// What [KvCache::archive_prefix] sent to the remote pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArchiveOutcome {
+    /// Cached pages of the prompt, which is how many the call set out to record.
+    pub pages_in_prefix: usize,
+    /// Pages the pool stored.
+    pub pages_stored: usize,
+    /// Pages the pool already held, from this session or any other.
+    pub pages_already_held: usize,
+    /// Pages the pool would not take, or that left the cache before they could be read.
+    pub pages_skipped: usize,
+    /// True when the pool was away and the call stopped early.
+    pub pool_away: bool,
+}
+
+impl ArchiveOutcome {
+    /// True when every cached page of the prompt is now in the pool.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.pages_stored + self.pages_already_held == self.pages_in_prefix
+    }
+}
+
+/// What [KvCache::resume_prefix] brought back from the remote pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResumeOutcome {
+    /// Tokens of the prompt the cache covers after the call, a whole number of pages.
+    pub cached_tokens: usize,
+    /// Pages that were already cached locally before anything was fetched.
+    pub pages_local: usize,
+    /// Pages the pool was asked about.
+    pub pages_probed: usize,
+    /// Pages in the unbroken run the pool said it holds, counted from the first one asked for.
+    pub pages_held: usize,
+    /// Pages fetched, checked against their digest and placed in local NVMe.
+    pub pages_imported: usize,
+    /// True when the pool was away. Nothing is wrong locally; the prompt prefills in full.
+    pub pool_away: bool,
+}
+
 /// A consistent-enough view of both telemetry families plus residency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KvCacheSnapshot {
@@ -204,6 +269,12 @@ pub struct KvCacheSnapshot {
     pub nvme_pages: u64,
     /// Pages the store tracks across every tier.
     pub tracked_pages: usize,
+    /// Pages this cache has placed in the remote pool's disk tier and not taken back.
+    #[serde(default)]
+    pub pool_disk_pages: u64,
+    /// The pool client's counters, when the cache has a pool.
+    #[serde(default)]
+    pub pool: Option<PoolSnapshot>,
     /// SWA tails in the ring.
     pub swa_tails: usize,
     /// SWA tails that have all 40 layers and can be served.
@@ -218,9 +289,17 @@ struct Inner {
     next_page: u64,
 }
 
+/// A cache's link to the remote pool: the client, and the uid of every page it has written.
+struct PoolLink {
+    client: Arc<PoolClient>,
+    book: PageUidBook,
+}
+
 /// The paged three-tier KV cache.
 pub struct KvCache {
     inner: Mutex<Inner>,
+    /// The remote pool below NVMe, when the configuration names one.
+    pool: Option<PoolLink>,
     swa: Mutex<SwaTailRing>,
     telemetry: KvCacheTelemetry,
     store_telemetry: Arc<KvStoreTelemetry>,
@@ -279,9 +358,15 @@ impl KvCache {
     /// Builds a cache over injected backends, which is how the tests get file-backed tiers
     /// on every level.
     ///
+    /// When the configuration names a remote pool, its tier is built here and joins the store
+    /// below NVMe. A pool that is away does not stop the cache from being built: the tier
+    /// starts degraded and the cache runs on its local tiers. A pool that answers and refuses
+    /// (it holds this model's section under another page size or layout version) does.
+    ///
     /// # Errors
-    /// Returns KvError::BudgetExceeded for an over-budget configuration and
-    /// KvError::InvalidLength when the backends disagree about the page size.
+    /// Returns KvError::BudgetExceeded for an over-budget configuration,
+    /// KvError::InvalidLength when the backends disagree about the page size, and
+    /// KvError::PoolRefused when the remote pool refuses this consumer.
     pub fn with_backends(
         config: KvCacheConfig,
         uma: Box<dyn TierBackend>,
@@ -290,7 +375,29 @@ impl KvCache {
     ) -> Result<Self, KvError> {
         config.validate()?;
         let store_telemetry = Arc::new(KvStoreTelemetry::default());
-        let store = TieredPageStore::new(uma, dram, nvme, Arc::clone(&store_telemetry))?;
+        let pool = match &config.pool {
+            Some(pool_config) => {
+                let client = Arc::new(PoolClient::new(pool_config.clone(), uma.page_bytes()));
+                match client.check() {
+                    // Away is not an error: the pool can only ever cost cache hits.
+                    Ok(_) | Err(KvError::PoolUnavailable { .. }) => {}
+                    Err(refused) => return Err(refused),
+                }
+                Some(PoolLink {
+                    client,
+                    book: PageUidBook::new(),
+                })
+            }
+            None => None,
+        };
+        let pool_tier = pool.as_ref().map(|link| -> Box<dyn TierBackend> {
+            Box::new(PoolDiskBackend::new(
+                Arc::clone(&link.client),
+                link.book.clone(),
+            ))
+        });
+        let store =
+            TieredPageStore::with_pool(uma, dram, nvme, pool_tier, Arc::clone(&store_telemetry))?;
         let replay = store.replay_state();
         let telemetry = KvCacheTelemetry::default();
         telemetry.set_total_pages(config.uma_pages);
@@ -301,12 +408,29 @@ impl KvCache {
                 store,
                 next_page: 0,
             }),
+            pool,
             swa: Mutex::new(swa),
             telemetry,
             store_telemetry,
             replay,
             config,
         })
+    }
+
+    /// The remote pool's client, when this cache has a pool.
+    #[must_use]
+    pub fn pool_client(&self) -> Option<&Arc<PoolClient>> {
+        self.pool.as_ref().map(|link| &link.client)
+    }
+
+    /// Drops a page the index has already let go of, from the store and from the uid book.
+    fn drop_freed(&self, inner: &mut Inner, page: PageId) -> Result<(), KvError> {
+        inner.store.drop_page(page)?;
+        if let Some(link) = &self.pool {
+            link.book.unbind(page);
+        }
+        self.telemetry.note_page_freed();
+        Ok(())
     }
 
     /// Configuration this cache was built with.
@@ -350,8 +474,14 @@ impl KvCache {
             let mut uma_hit = 0usize;
             let mut nvme_hit = 0usize;
             let mut served = 0usize;
+            let mut lost = None;
             for block in 0..blocks {
-                match inner.store.promote(matched.pages[block], &protected) {
+                let page = matched.pages[block];
+                let pooled = inner
+                    .store
+                    .location(page)
+                    .is_some_and(|entry| !entry.tier.is_local());
+                match inner.store.promote(page, &protected) {
                     Ok(Tier::Uma) => {
                         uma_hit += KV_PAGE_TOKENS;
                         served += 1;
@@ -360,7 +490,21 @@ impl KvCache {
                         nvme_hit += KV_PAGE_TOKENS;
                         served += 1;
                     }
+                    Err(KvError::PageNotResident(_)) if pooled => {
+                        // The pool answered and no longer has the page. That is final, unlike
+                        // a pool that is away, so the page leaves the index (below).
+                        lost = Some(page);
+                        break;
+                    }
                     Err(_) => break,
+                }
+            }
+            if let Some(page) = lost {
+                // A pooled page is never pinned (a pinned page is in UMA and protected from
+                // demotion), so neither is anything beneath it, and the whole subtree goes.
+                // The next prefill of this prompt writes these pages again.
+                for freed in inner.tree.remove_subtree(page) {
+                    self.drop_freed(&mut inner, freed)?;
                 }
             }
             let path = path[..served].to_vec();
@@ -398,6 +542,12 @@ impl KvCache {
     where
         F: FnMut(usize, &mut [u8]) -> Result<(), KvError>,
     {
+        // Hashed before the lock is taken: every page written below is bound to its uid, so
+        // the pool tier can name it if it is ever spilled or recorded.
+        let uids = self
+            .pool
+            .as_ref()
+            .map(|link| (link, chain_uids(link.client.config().fingerprint, tokens)));
         let mut inner = self.lock_inner();
         let matched = inner.tree.match_prefix(tokens);
         let mut node = matched
@@ -442,8 +592,7 @@ impl KvCache {
                                 });
                             }
                             for victim in freed {
-                                inner.store.drop_page(victim)?;
-                                self.telemetry.note_page_freed();
+                                self.drop_freed(&mut inner, victim)?;
                                 outcome.pages_evicted += 1;
                             }
                         }
@@ -452,6 +601,9 @@ impl KvCache {
                 }
                 inner.next_page += 1;
                 self.telemetry.note_page_allocated();
+                if let Some((link, uids)) = &uids {
+                    link.book.bind(page, uids[block_index]);
+                }
                 node = inner.tree.insert_page(node, &block, page);
                 building.insert(page);
                 outcome.pages_added += 1;
@@ -459,6 +611,187 @@ impl KvCache {
             offset += KV_PAGE_TOKENS;
             block_index += 1;
             outcome.cached_tokens = offset;
+        }
+        Ok(outcome)
+    }
+
+    /// The pool link, or the error a pool-only call returns without one.
+    fn pool_link(&self) -> Result<&PoolLink, KvError> {
+        self.pool.as_ref().ok_or(KvError::Unsupported(
+            "this cache was built without a remote pool",
+        ))
+    }
+
+    /// Copies every cached page of a prompt to the remote pool, where it outlives this process.
+    ///
+    /// The pages stay where they are locally; this is a copy, not a spill. A page the pool
+    /// already holds (from this session, another, or an earlier call) costs one hash and no
+    /// payload on disk there. Each batch is read under the global-KV lock and sent without it.
+    /// By the time the call returns, every page it counts as stored is durable in the pool.
+    ///
+    /// A pool that is away ends the call early with [ArchiveOutcome::pool_away] set. That is
+    /// not an error: nothing local changed, and the call can be made again.
+    ///
+    /// # Errors
+    /// Returns KvError::Unsupported when the cache has no pool, KvError::PoolRefused when the
+    /// pool refuses this consumer, and any error from reading a local tier.
+    pub fn archive_prefix(&self, tokens: &[u32]) -> Result<ArchiveOutcome, KvError> {
+        let link = self.pool_link()?;
+        let uids = chain_uids(link.client.config().fingerprint, tokens);
+        let pages = self.lock_inner().tree.match_prefix(tokens).pages;
+        let mut outcome = ArchiveOutcome {
+            pages_in_prefix: pages.len(),
+            ..ArchiveOutcome::default()
+        };
+        let batch = batch_pages(GLOBAL_PAGE_BYTES);
+        for (batch_pages, batch_uids) in pages.chunks(batch).zip(uids.chunks(batch)) {
+            let mut payloads: Vec<(PageUid, Vec<u8>)> = Vec::with_capacity(batch_pages.len());
+            {
+                let inner = self.lock_inner();
+                for (page, uid) in batch_pages.iter().zip(batch_uids) {
+                    let mut buffer = vec![0u8; GLOBAL_PAGE_BYTES];
+                    match inner.store.read(*page, &mut buffer) {
+                        Ok(_) => payloads.push((*uid, buffer)),
+                        // Spilled there already: the pool has it.
+                        Err(KvError::PageRemote(_)) => outcome.pages_already_held += 1,
+                        // Evicted between the match and this read.
+                        Err(KvError::PageNotResident(_)) => outcome.pages_skipped += 1,
+                        Err(other) => return Err(other),
+                    }
+                }
+            }
+            let request: Vec<(PageUid, &[u8])> = payloads
+                .iter()
+                .map(|(uid, payload)| (*uid, payload.as_slice()))
+                .collect();
+            match link.client.put(&request) {
+                Ok(statuses) => {
+                    for status in statuses {
+                        match status {
+                            PutStatus::Stored => outcome.pages_stored += 1,
+                            PutStatus::Exists => outcome.pages_already_held += 1,
+                            PutStatus::Full | PutStatus::DigestMismatch => {
+                                outcome.pages_skipped += 1;
+                            }
+                        }
+                    }
+                }
+                Err(KvError::PoolUnavailable { .. }) => {
+                    outcome.pool_away = true;
+                    break;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Brings a prompt's recorded pages back from the remote pool into local NVMe.
+    ///
+    /// The prompt's token ids are chained into page uids, the pool is asked which of the pages
+    /// past the locally cached prefix it holds, and the unbroken run from the first of them is
+    /// fetched, checked against its digests and imported: each page is placed in the NVMe tier
+    /// and only then given to the radix index, exactly as a locally written page is. A page
+    /// that is missing, or whose bytes fail their digest, ends the run there, because a prefix
+    /// is only usable up to its first gap.
+    ///
+    /// After the call [KvCache::begin_sequence] plans the prompt against local residency as it
+    /// always does. The SWA tail is not part of the pool; the plan asks for the bounded replay
+    /// of the last window as for any restored prefix.
+    ///
+    /// A pool that is away returns an outcome with [ResumeOutcome::pool_away] set and nothing
+    /// imported, and the prompt prefills in full.
+    ///
+    /// # Errors
+    /// Returns KvError::Unsupported when the cache has no pool, KvError::PoolRefused when the
+    /// pool refuses this consumer, KvError::ReplayWroteGlobalKv from inside a bounded replay,
+    /// and any error from a local tier.
+    pub fn resume_prefix(&self, tokens: &[u32]) -> Result<ResumeOutcome, KvError> {
+        let link = self.pool_link()?;
+        let uids = chain_uids(link.client.config().fingerprint, tokens);
+        let local = self.lock_inner().tree.match_prefix(tokens).pages.len();
+        let mut outcome = ResumeOutcome {
+            cached_tokens: local * KV_PAGE_TOKENS,
+            pages_local: local,
+            ..ResumeOutcome::default()
+        };
+        let wanted = &uids[local.min(uids.len())..];
+        if wanted.is_empty() {
+            return Ok(outcome);
+        }
+        let held = match link.client.probe(wanted) {
+            Ok(held) => held,
+            Err(KvError::PoolUnavailable { .. }) => {
+                outcome.pool_away = true;
+                return Ok(outcome);
+            }
+            Err(other) => return Err(other),
+        };
+        outcome.pages_probed = wanted.len();
+        outcome.pages_held = held.iter().take_while(|present| **present).count();
+        let mut block_index = local;
+        'fetch: for batch in wanted[..outcome.pages_held].chunks(batch_pages(GLOBAL_PAGE_BYTES)) {
+            let payloads = match link.client.get(batch) {
+                Ok(payloads) => payloads,
+                Err(KvError::PoolUnavailable { .. }) => {
+                    outcome.pool_away = true;
+                    break;
+                }
+                Err(other) => return Err(other),
+            };
+            let mut inner = self.lock_inner();
+            // The lock was not held across the fetch, so find the place again. If the prefix
+            // this batch continues was evicted meanwhile there is nothing to attach to.
+            let covered = block_index * KV_PAGE_TOKENS;
+            let matched = inner.tree.match_prefix(&tokens[..covered]);
+            if matched.matched_tokens != covered {
+                break;
+            }
+            let mut node = matched
+                .path
+                .last()
+                .copied()
+                .unwrap_or_else(|| inner.tree.root());
+            let pinned: HashSet<PageId> = inner.tree.pinned_pages().into_iter().collect();
+            let mut building: HashSet<PageId> = matched.pages.iter().copied().collect();
+            for (uid, payload) in batch.iter().zip(payloads) {
+                let Some(payload) = payload else {
+                    break 'fetch;
+                };
+                let offset = block_index * KV_PAGE_TOKENS;
+                let block = &tokens[offset..offset + KV_PAGE_TOKENS];
+                if let Some(existing) = inner.tree.child_for(node, block) {
+                    // Another thread cached it while this one was fetching.
+                    node = existing;
+                } else {
+                    let page = PageId(inner.next_page);
+                    loop {
+                        match inner.store.import(page, &payload, &pinned) {
+                            Ok(()) => break,
+                            Err(KvError::CapacityExceeded { .. }) => {
+                                let freed = inner.tree.evict_lru_avoiding(1, &building);
+                                if freed.is_empty() {
+                                    // No room and nothing to evict: the resume stops here with
+                                    // what it has, which is still a usable prefix.
+                                    break 'fetch;
+                                }
+                                for victim in freed {
+                                    self.drop_freed(&mut inner, victim)?;
+                                }
+                            }
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    inner.next_page += 1;
+                    self.telemetry.note_page_allocated();
+                    link.book.bind(page, *uid);
+                    node = inner.tree.insert_page(node, block, page);
+                    building.insert(page);
+                    outcome.pages_imported += 1;
+                }
+                block_index += 1;
+                outcome.cached_tokens = block_index * KV_PAGE_TOKENS;
+            }
         }
         Ok(outcome)
     }
@@ -636,10 +969,12 @@ impl KvCache {
         self.lock_swa().capacity()
     }
 
-    /// Reads one page from whichever tier holds it.
+    /// Reads one page from whichever local tier holds it.
     ///
     /// # Errors
-    /// Returns KvError::PageNotResident when the store does not track the page.
+    /// Returns KvError::PageNotResident when the store does not track the page, and
+    /// KvError::PageRemote when the page lives only in the remote pool: a read never goes to
+    /// the network, and [KvCache::begin_sequence] is what brings a pooled page local.
     pub fn read_page(&self, page: PageId, out: &mut [u8]) -> Result<Tier, KvError> {
         let inner = self.lock_inner();
         inner.store.read(page, out)
@@ -653,8 +988,7 @@ impl KvCache {
         let mut inner = self.lock_inner();
         let freed = inner.tree.evict_lru(count);
         for page in &freed {
-            inner.store.drop_page(*page)?;
-            self.telemetry.note_page_freed();
+            self.drop_freed(&mut inner, *page)?;
         }
         Ok(freed.len())
     }
@@ -741,6 +1075,11 @@ impl KvCache {
             uma_pages: inner.store.resident(Tier::Uma),
             dram_pages: inner.store.resident(Tier::Dram),
             nvme_pages: inner.store.resident(Tier::Nvme),
+            pool_disk_pages: inner.store.resident(Tier::PoolDisk),
+            pool: self
+                .pool
+                .as_ref()
+                .map(|link| link.client.telemetry().snapshot()),
             tracked_pages: inner.store.tracked_pages(),
             swa_tails: swa.len(),
             swa_complete_tails: swa.complete_len(),
@@ -801,6 +1140,7 @@ mod tests {
             nvme_pages: nvme,
             swa_tail_slots: 2,
             nvme_path: None,
+            pool: None,
         })
         .expect("cache")
     }

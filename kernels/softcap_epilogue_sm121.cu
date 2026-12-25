@@ -33,7 +33,7 @@
 // vocabulary, in BF16, so the sampler never sees a padded row.
 //
 // The activation rules are the release's `required_activation_quantization` for its experts'
-// inputs (doc 09 D127): on an NVFP4 layer a per-row global 1536 / amax and one E4M3 scale a
+// inputs (D127: activations follow the release's recipe): on an NVFP4 layer a per-row global 1536 / amax and one E4M3 scale a
 // 16-element block, chosen between the /6 and /4 candidates by the smaller summed error after
 // the E2M1 round trip (ties keep /6); on an MXFP8 layer one ceiled ue8m0 scale a 32-element
 // block. They run as fake quantization: each row becomes the value its codes decode to, times
@@ -101,6 +101,7 @@
 //
 //   epilogue_expert_mix_wire(out, ...) is the same mix with out [rows][width] bf16: each sum
 //     rounded once (RN), the bits token_narrow_bf16 makes of the f32 row.
+//   epilogue_expert_mix_wire_narrow(out, partials, ...) is that mix over bf16 partials.
 //
 //   epilogue_join_pieces(dst, src, rows, piece, world)
 //     src  [world][rows][piece] 16-byte words, dst [rows][world * piece]
@@ -377,10 +378,10 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_widen_f32(
 }
 
 // The routed experts' mix: out = sum over the selected slots of scales[slot] * partials[slot].
-template <typename Out>
+template <typename Out, typename In = float>
 __device__ __forceinline__ void epilogue_expert_mix_body(
     Out* __restrict__ out,
-    const float* __restrict__ partials,
+    const In* __restrict__ partials,
     const float* __restrict__ scales,
     int rows,
     int slots,
@@ -393,7 +394,7 @@ __device__ __forceinline__ void epilogue_expert_mix_body(
     if (row >= rows || slots <= 0 || width <= 0) {
         return;
     }
-    const float* band = partials + (uint64_t)row * slots * width;
+    const In* band = partials + (uint64_t)row * slots * width;
     const float* shares = scales + (uint64_t)row * slots;
     const int* picks = indices != nullptr ? indices + (uint64_t)row * slots : nullptr;
     const bool grouped = owners > 0 && owner_experts > 0 && picks != nullptr;
@@ -409,8 +410,13 @@ __device__ __forceinline__ void epilogue_expert_mix_body(
                 // finite stale value, and keeps a stale non-finite one out of the row.
                 const float share = shares[slot];
                 if (share != 0.0f && (!grouped || picks[slot] / owner_experts == owner)) {
-                    value =
-                        __fadd_rn(value, __fmul_rn(share, band[(uint64_t)slot * width + column]));
+                    float partial;
+                    if constexpr (sizeof(In) == 2) {
+                        partial = __bfloat162float(band[(uint64_t)slot * width + column]);
+                    } else {
+                        partial = band[(uint64_t)slot * width + column];
+                    }
+                    value = __fadd_rn(value, __fmul_rn(share, partial));
                 }
             }
             // Ungrouped, the one mix is the row; grouped, the ranks' mixes fold from 0.0.
@@ -460,6 +466,25 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
                              owners, out_stride);
 }
 
+// epilogue_expert_mix_wire over BF16 partials ([rows][slots][width] bf16, the block-scaled
+// passes' `_narrow` down rows): the same sum of the shares' products, each partial widened.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix_wire_narrow(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ partials,
+    const float* __restrict__ scales,
+    int rows,
+    int slots,
+    int width,
+    const int* __restrict__ indices,
+    int owner_experts,
+    int owners,
+    int out_stride) {
+    OPT_PDL_ENTRY();
+    epilogue_expert_mix_body<__nv_bfloat16, __nv_bfloat16>(out, partials, scales, rows, slots,
+                                                           width, indices, owner_experts, owners,
+                                                           out_stride);
+}
+
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_pieces(
     uint4* __restrict__ dst,
     const uint4* __restrict__ src,
@@ -479,7 +504,7 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_piece
 }
 
 // ---------------------------------------------------------------------------------------------
-// The release's expert activation rules (doc 09 D127), as fake quantization in f32: each row is
+// The release's expert activation rules (D127: activations follow the release's recipe), as fake quantization in f32: each row is
 // replaced by the value its quantized form decodes to, which the expert walks read unchanged.
 // sparkflash_weights::quant::{four_over_six_row, mxfp8_activation_row} are the definition; these
 // kernels equal them bit for bit. A row is read and written in one of three forms: f32
@@ -789,7 +814,7 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quan
 
 // ---------------------------------------------------------------------------------------------
 // The same two rules written as the quantized form itself, for the block-scaled tensor-core
-// passes (bulk_moe_*_nvf4 / _mxf8, doc 09 D156): the codes, the block scales and (NVFP4) the
+// passes (bulk_moe_*_nvf4 / _mxf8): the codes, the block scales and (NVFP4) the
 // row's outer scale, whose product is the value epilogue_quantize_*_rows writes. One block a row.
 //
 //   epilogue_pack_nvfp4_rows(x, x_plane, in_planes, amax, codes, scales, outer, rows, width,

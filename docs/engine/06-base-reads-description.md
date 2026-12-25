@@ -598,7 +598,7 @@ silently computing a truncated tile.
 #### D.7 Attention and selection
 
 The attention and candidate-selection family follows D.1 with two new shape vocabularies:
-`mla` (the three CSA2 attention entries, the split-KV decode entry and D49's ring entry) and
+`mla` (the three CSA2 attention entries, the split-KV decode entry and the ring-capacity entry (D49)) and
 `select` (the reference and optimized candidate selection). Six sources are listed in
 `kernels/instances.toml`; `kernels/flash_mla_csa2_common_sm121.cuh` and
 `kernels/select_body_sm121.cuh` are bodies the listed entries include, so they carry no

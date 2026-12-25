@@ -401,7 +401,7 @@ fn run_checked(args: &[&str]) -> Result<ExitCode, String> {
                 .tokenizer
                 .as_deref()
                 .ok_or("--prompt needs --tokenizer PATH")?;
-            let encoder = sparkflash_model_deepseek_v41::encoding::load_hf_tokenizer(path)
+            let encoder = sparkflash_engine::encoding::load_hf_tokenizer(path)
                 .map_err(|error| format!("tokenizer: {error}"))?;
             encoder
                 .tokenizer()
@@ -1843,10 +1843,8 @@ fn checkpoint_config(directory: &std::path::Path) -> Result<ModelConfig, String>
 }
 
 /// Writes the deterministic 40-layer twin fixture and its index.
-fn write_twin_fixture(
-    dir: &Path,
-) -> Result<sparkflash_model_deepseek_v41::checkpoint::FixtureSummary, String> {
-    sparkflash_model_deepseek_v41::checkpoint::write_twin_fixture(dir, &twin_config())
+fn write_twin_fixture(dir: &Path) -> Result<sparkflash_engine::checkpoint::FixtureSummary, String> {
+    sparkflash_engine::checkpoint::write_twin_fixture(dir, &twin_config())
 }
 
 /// Every non-Engram tensor the forward can touch, held in this process's memory exactly once.
@@ -1899,12 +1897,20 @@ fn boot_config(
             }
         ),
     );
+    // The rank holds no card: the window it logs is its configuration's (the trained length
+    // scaled by the RoPE factor), as SPARK_MAX_SEQ_LEN narrows it.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    let window = (config.original_seq_len as f64 * config.rope_factor) as usize;
     crate::bootlog::info(
         &role,
         "tp4_host.rs:984",
         format!(
             "Using max model len {} (trained {}, rope factor {})",
-            sparkflash_api::engine::max_seq_len(),
+            sparkflash_api::engine::max_seq_len_for(window),
             config.original_seq_len,
             config.rope_factor
         ),
@@ -2688,38 +2694,6 @@ struct Tp4Seam {
     world: usize,
     collective: Arc<TpCollective>,
     wire: Wire,
-}
-
-/// One rank's reduce and gather seams, as a model's `TpRuntime` and `BitGatherHandle` take them.
-pub(crate) type Seams = (
-    Box<dyn sparkflash_engine::parallel_tp::TpCollective>,
-    Box<dyn BitGather>,
-);
-
-/// Both of one rank's seams over one collective, so they share its sequence counter, reducing in
-/// the arithmetic of `wire`.
-pub(crate) fn tp4_seams(
-    rank: usize,
-    world: usize,
-    transport: Option<Box<dyn Transport>>,
-    wire: Wire,
-) -> Seams {
-    let collective = Arc::new(TpCollective::new(world, transport));
-    let reduce = Tp4Seam {
-        rank,
-        world,
-        collective: Arc::clone(&collective),
-        wire,
-    };
-    (
-        Box::new(reduce),
-        Box::new(Tp4Seam {
-            rank,
-            world,
-            collective,
-            wire,
-        }),
-    )
 }
 
 /// The TCP collective of rank `rank` of `peers`, where rank `r` listens on `base_port + r`. A
@@ -3567,7 +3541,7 @@ fn run_rank_with_transport(
     }
     let completion_text = match &input.tokenizer {
         Some(path) => {
-            let encoder = sparkflash_model_deepseek_v41::encoding::load_hf_tokenizer(path)
+            let encoder = sparkflash_engine::encoding::load_hf_tokenizer(path)
                 .map_err(|error| format!("tokenizer: {error}"))?;
             encoder.tokenizer().decode(&generated, false).ok()
         }

@@ -47,6 +47,23 @@ ssh -N -L 8790:127.0.0.1:8790 user@node0
 # then open http://127.0.0.1:8790
 ```
 
+### As the console's agent
+
+With the [console](console.md) in use, the lead keeps this process but not its page. Set
+
+```toml
+[web]
+agent_secret_file = "/etc/sparkflash/agent.secret"   # owner-only file, the same text on the console
+serve_key_file    = "/etc/sparkflash/serve.key"      # optional: rank 0 then answers only the gateway
+```
+
+and every `/api/` route needs the header `x-sparkflash-agent-secret`, the built-in page is off,
+and the console becomes the one way in: it has users, API tokens and an audit log, where this
+listener alone has none. `GET /api/config/schema` publishes every setting of `sparkflash.toml`
+with its help text and the condition under which it matters; the console draws its **Cluster**
+settings from it. A secret file that is missing, empty or readable by other accounts refuses
+every call (or the launch, for the serving key) rather than leaving the listener open.
+
 Two guards protect the listener from other pages in the operator's browser:
 
 - Every request that changes something (`PUT`, `POST`) must carry `x-sparkflash-web: 1`. The UI
@@ -190,7 +207,7 @@ it names. The converted rank files default to `~/.cache/sparkflash/converted` th
 | :-- | :-- |
 | `[model]` | Architecture (`weights`), Hugging Face model `id`, checkpoint (empty: looked up in the hub cache), hub cache, tokenizer, converted weights, cubins |
 | `[engine]` | How the weights run (`kind`, `device`) |
-| `[runtime]` | `SPARK_MAX_SEQ_LEN` and the concurrency: `SPARKFLASH_LANES` for V4.1 and for the GLM and Inkling groups, which serve on the base (four lanes by default, 1 for one request at a time). The lane groups also take `drafting` (`default`, `on`, `off`; `SPARKFLASH_DRAFT`), `lane_memory_mb` (`SPARKFLASH_LANE_MEMORY_MB`), `joint_rounds` (`SPARKFLASH_JOINT_ROUNDS`) and `prefill_chunk` (`SPARKFLASH_PREFILL_CHUNK`; empty keeps the profile's 4,096, and a 1M window leaves no room for 8,192). Validation refuses one of these for a model that would not read it |
+| `[runtime]` | `SPARK_MAX_SEQ_LEN` and the concurrency: `SPARKFLASH_LANES` for V4.1 and for the GLM and Inkling groups, which serve on the base (four lanes by default, 1 for one request at a time). The lane groups also take `drafting` (`default`, `on`, `off`; `SPARKFLASH_DRAFT`), `lane_memory_mb` (`SPARKFLASH_LANE_MEMORY_MB`), `memory_utilization` (`SPARKFLASH_MEMORY_UTILIZATION`; the share of each node's memory in use once the lanes are full, 0.95 by default, which sizes the lanes when `lane_memory_mb` is empty), `joint_rounds` (`SPARKFLASH_JOINT_ROUNDS`) and `prefill_chunk` (`SPARKFLASH_PREFILL_CHUNK`; empty keeps the profile's 4,096, and a 1M window leaves no room for 8,192). Validation refuses one of these for a model that would not read it |
 | `[cluster]` | Rank 0 HTTP bind, collective base port, SSH user/options, and the rank list: exactly four nodes for V4.1, exactly one local node for Qwen |
 | `[paths]` | Checkout, binary, launcher, NCCL library, log root on every node |
 | `[network]` | `NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_GID_INDEX`, extra rank environment |
@@ -375,9 +392,9 @@ cannot remove. `scripts/setup.sh` runs it for the Sparks picked in the terminal.
 | :-- | :-- |
 | **Download** | `python3 -I scripts/hf-download.py --repo <model.id> --cache <hub cache>` on the lead |
 | **Deploy** / **Copy** | `python3 -I scripts/sync-nodes.py --prune --host <address>,<ssh name> … --path …` on the lead (software: binary, cubins, NCCL; model: the model's cache folder without `*.incomplete` files). Deploy runs automatically when the node check finds a missing or older copy |
-| **Prepare the weights** / per-rank **Convert** | One job per rank: rank 0 locally when `local = true`, the others over SSH. Each runs `sparkflash convert --checkpoint … --output-dir … --tp-world-size <world_size> --tp-rank R --no-verify`, plus `--no-pad-moe-640` for V4.1; the TP=1 Qwen pack converts rank 0 of 1 |
+| **Prepare the weights** / per-rank **Convert** | One job per rank: rank 0 locally when `local = true`, the others over SSH. Each runs `sparkflash convert --checkpoint … --output-dir … --tp-world-size <world_size> --tp-rank R --no-verify`; the TP=1 Qwen pack converts rank 0 of 1 |
 | **Launch cluster** | `scripts/serve-four-node.sh launch` with `SPARK_NODES`, `SPARK_PEERS`, `SPARK_LOCAL_RANKS` (the `local = true` ranks, started on the lead without SSH), `SPARK_MAX_SEQ_LEN`, `SPARKFLASH_LANES` and the lane knobs for a lane group, paths, and every `NCCL_*` value from the TOML. Every model's ranks take `--tp4-rank`: GLM and Inkling serve on the base's four-rank group. Each rank is started detached, so the job ends once all four are running |
-| **Start server** (local) | `scripts/serve-single-node.sh launch` with the binary, checkpoint, tokenizer, context, HTTP bind and `SPARKFLASH_QWEN_CONVERTED_DIR` (the one rank file the pack boots from). The one TP=1 process is started detached; its log and pid file are under `paths.log_root` |
+| **Start server** (local) | `scripts/serve-single-node.sh launch` with the binary, checkpoint, tokenizer, context and HTTP bind, for a plan on the dynamic engine (Dory, or a checkpoint the registry does not name). A released model's one-Spark plan is a base group of one and starts through `serve-four-node.sh` with `SPARK_WORLD=1`. The one TP=1 process is started detached; its log and pid file are under `paths.log_root` |
 | **Stop** | `scripts/serve-four-node.sh stop`, or `scripts/serve-single-node.sh stop` (SIGTERM; rank 0 drains first) |
 | **Rank status** | `scripts/serve-four-node.sh status`, or `scripts/serve-single-node.sh status` |
 
@@ -453,6 +470,7 @@ fresh control plane does not draw everything served so far as a one-sample spike
 | `GET /api/state` | Config summary, latest sample, totals, jobs, cached discovery, advertised name |
 | `GET /api/config` | `{path, exists, load_error, config}` |
 | `PUT /api/config` | Validate and atomically save `{config: …}` |
+| `GET /api/config/schema` | Every setting: section, label, kind, help, advice, when it applies and when it is relevant |
 | `POST /api/config/reload` | Re-read the file (an invalid file leaves the running config in place) |
 | `GET /api/health` | `200 ok` once the console is up (the setup script waits for it) |
 | `POST /api/discover` | mDNS browse + concurrent SSH probes |

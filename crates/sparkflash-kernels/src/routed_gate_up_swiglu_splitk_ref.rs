@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CPU twin, split-K model and the D51 tolerance row for the fused routed gate/up kernel
+//! CPU twin, split-K model and the per-kernel tolerance row (D51) for the fused routed gate/up kernel
 //! (pending_kernels/routed_gate_up_swiglu_splitk_sm121.cu).
 //!
 //! Two arms, one arithmetic class:
@@ -23,21 +23,21 @@
 //!   [crate::swiglu_ref::weighted_activation] and [crate::m4_quant::act_quant_fp8_row] for the
 //!   weighted SwiGLU and the activation quantiser. That is what the pinned
 //!   `routed_gate_up_sm121` (twice) and `swiglu_mxfp8_quant_weighted_sm121` compute on the
-//!   device, and it is the arm D51 keeps as the regression anchor;
+//!   device, and it is the arm the reassociation rule (D51) keeps as the regression anchor;
 //! * the **performance arm** ([splitk_activation]) is this crate's model of the new kernel: the
 //!   same block terms in the same quantisation, with the f32 K-sum reassociated exactly as the
 //!   kernel's warp-sharded schedule reassociates it ([splitk_fold]), and the same epilogue.
 //!
-//! The measured difference between the arms IS the D51 per-kernel tolerance row
+//! The measured difference between the arms IS the per-kernel tolerance row (D51)
 //! ([deviation] -> [DeviationRow]). It is recorded, asserted against [DECLARED_TOLERANCE], and -
 //! on a host with a device - reproduced by the kernel itself; [summary] formats the row so a log
 //! carries the numbers rather than a claim.
 //!
 //! Why this is not a second implementation of the engine's f32 expert body: the operands are the
-//! quantised ones (D14/D39 rule 1), the block term is the twin's
+//! quantised ones (W4A8, D14; the released rule, D39), the block term is the twin's
 //! `(32-value f32 dot) * act_scale * w_scale` with one rounding per multiply/add pair, and the
 //! epilogue calls the SAME Rust functions in both arms. The only difference the row can see is the
-//! order in which the 160 block terms are added, which is the only thing D51 amendment A permits a
+//! order in which the 160 block terms are added, which is the only thing the reassociation rule (D51) permits a
 //! performance kernel to change. One epilogue difference is inherited, not introduced: the pinned
 //! weighted-SwiGLU kernel computes silu with CUDA's `__expf` while the reference uses `exp`, so
 //! the device chain's own epilogue already differs from the twin there; both arms here use the
@@ -60,7 +60,7 @@ use crate::swiglu_ref;
 pub const HIDDEN: usize = 5120;
 /// The routed width per rank before padding.
 pub const WIDTH: usize = 576;
-/// The padded routed width of the activation operand (D30).
+/// The padded routed width of the activation operand (D30: routed experts split by intermediate width).
 pub const WIDTH_PADDED: usize = 640;
 /// Routed slots per token.
 pub const TOP_K: usize = 6;
@@ -523,9 +523,9 @@ pub fn weighted_value(gate: f32, up: f32, limit: f32, weight: f32) -> f32 {
     bf16_value(bf16_bits(activated * weight))
 }
 
-/// The declared D51 tolerance of the performance arm against the reference arm.
+/// The declared per-kernel tolerance (D51) of the performance arm against the reference arm.
 ///
-/// Declared BEFORE the harness measured the row (D51 amendment A, rule 3: the tolerance is not
+/// Declared BEFORE the harness measured the row (the reassociation rule, D51: the tolerance is not
 /// inferred from a pass), from the arithmetic rather than from a run: a 160-term f32 sum
 /// reassociated over eight shards changes each element by a few f32 ulps at most; a bf16 round can
 /// therefore move by one bf16 ulp on a small fraction of elements; and the activation quantiser -
@@ -640,7 +640,7 @@ impl Tolerance {
     }
 }
 
-/// The measured per-element deviation of the performance arm against the reference arm: the D51
+/// The measured per-element deviation of the performance arm against the reference arm: the per-kernel tolerance (D51)
 /// per-kernel tolerance row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeviationRow {
@@ -871,7 +871,7 @@ pub fn bf16_ulp_distance(first: u16, second: u16) -> u32 {
     monotonic(first).abs_diff(monotonic(second))
 }
 
-/// The D51 ledger line: the measured row plus the declared bounds, one line per arm.
+/// The per-kernel tolerance ledger line (D51): the measured row plus the declared bounds, one line per arm.
 #[must_use]
 pub fn summary(row: &DeviationRow) -> String {
     let declared = DECLARED_TOLERANCE;

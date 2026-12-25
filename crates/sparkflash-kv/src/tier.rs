@@ -14,11 +14,17 @@
 
 //! Storage tiers behind a trait, plus the promotion/demotion policy that joins them.
 //!
-//! Three tiers, exactly the ones the telemetry names:
+//! Three local tiers, exactly the ones the telemetry names:
 //!
 //! * Tier::Uma is the coherent, GPU-visible pool (Tier 1);
 //! * Tier::Dram is the staging and promotion tier;
 //! * Tier::Nvme is the persistent 72-hour cache (Tier 2).
+//!
+//! A store may also be given a fourth, remote one, Tier::PoolDisk: the disk tier of a KV pool
+//! another machine contributes (crate::pool). It sits below NVMe, takes the pages NVMe has no
+//! room for, and gives them back at admission. It is a cache of a cache: a spill it does not
+//! take falls back to the local capacity path, a page it has lost is a miss, and a read never
+//! goes to it ([TieredPageStore::read] refuses with KvError::PageRemote).
 //!
 //! The NVMe tier mirrors the alignment contract the Milestone 2 Engram store uses rather
 //! than hardcoding a sector size: it *asks the device*. [probe_direct_alignment] opens a
@@ -70,6 +76,8 @@ pub enum Tier {
     Dram,
     /// Tier 2: the persistent NVMe cache.
     Nvme,
+    /// The disk tier of a remote KV pool, present only in a store that was given one.
+    PoolDisk,
 }
 
 impl Tier {
@@ -80,17 +88,28 @@ impl Tier {
             Self::Uma => "uma",
             Self::Dram => "dram",
             Self::Nvme => "nvme",
+            Self::PoolDisk => "pool-disk",
         }
     }
 
     /// The next tier down, or None for the terminal tier.
+    ///
+    /// This is the order of the tiers, not of any one store: NVMe is followed by the pool's
+    /// disk tier here, and a store that has no pool stops at NVMe.
     #[must_use]
     pub const fn next_down(self) -> Option<Self> {
         match self {
             Self::Uma => Some(Self::Dram),
             Self::Dram => Some(Self::Nvme),
-            Self::Nvme => None,
+            Self::Nvme => Some(Self::PoolDisk),
+            Self::PoolDisk => None,
         }
+    }
+
+    /// True for a tier on this machine, false for one that is reached over the network.
+    #[must_use]
+    pub const fn is_local(self) -> bool {
+        !matches!(self, Self::PoolDisk)
     }
 }
 
@@ -953,11 +972,13 @@ pub struct PageLocation {
     pub recency: u64,
 }
 
-/// The three-tier page store.
+/// The three-tier page store, with an optional remote tier below it.
 pub struct TieredPageStore {
     uma: Box<dyn TierBackend>,
     dram: Box<dyn TierBackend>,
     nvme: Box<dyn TierBackend>,
+    /// The remote pool's disk tier, when this store was given one.
+    pool: Option<Box<dyn TierBackend>>,
     location: HashMap<PageId, PageLocation>,
     clock: u64,
     telemetry: Arc<KvStoreTelemetry>,
@@ -972,6 +993,7 @@ impl std::fmt::Debug for TieredPageStore {
             .field("uma", &self.uma.name())
             .field("dram", &self.dram.name())
             .field("nvme", &self.nvme.name())
+            .field("pool", &self.pool.as_ref().map(|pool| pool.name()))
             .field("pages", &self.location.len())
             .finish()
     }
@@ -994,8 +1016,30 @@ impl TieredPageStore {
         nvme: Box<dyn TierBackend>,
         telemetry: Arc<KvStoreTelemetry>,
     ) -> Result<Self, KvError> {
+        Self::with_pool(uma, dram, nvme, None, telemetry)
+    }
+
+    /// Assembles a store from three local backends and, optionally, a remote pool tier below
+    /// them.
+    ///
+    /// The pool tier is what NVMe demotes into when it is full, and what admission promotes
+    /// out of. Everything [TieredPageStore::new] asks of a backend is asked of it too.
+    ///
+    /// # Errors
+    /// As [TieredPageStore::new].
+    pub fn with_pool(
+        uma: Box<dyn TierBackend>,
+        dram: Box<dyn TierBackend>,
+        nvme: Box<dyn TierBackend>,
+        pool: Option<Box<dyn TierBackend>>,
+        telemetry: Arc<KvStoreTelemetry>,
+    ) -> Result<Self, KvError> {
         let page_bytes = uma.page_bytes();
-        for backend in [&dram, &nvme] {
+        let backends: Vec<&Box<dyn TierBackend>> = [&uma, &dram, &nvme]
+            .into_iter()
+            .chain(pool.as_ref())
+            .collect();
+        for backend in &backends {
             if backend.page_bytes() != page_bytes {
                 return Err(KvError::InvalidLength {
                     context: "tier page size",
@@ -1004,7 +1048,7 @@ impl TieredPageStore {
                 });
             }
         }
-        for backend in [&uma, &dram, &nvme] {
+        for backend in &backends {
             let resident = backend.resident_pages();
             if resident > 0 {
                 return Err(KvError::Corrupt(format!(
@@ -1015,13 +1059,14 @@ impl TieredPageStore {
         }
         let replay = Arc::new(ReplayState::new(Arc::clone(&telemetry)));
         let guard = ReplayGuard::new(Arc::clone(&replay), Arc::clone(&telemetry));
-        for backend in [&uma, &dram, &nvme] {
+        for backend in &backends {
             backend.set_replay_guard(guard.clone());
         }
         Ok(Self {
             uma,
             dram,
             nvme,
+            pool,
             location: HashMap::new(),
             clock: 0,
             telemetry,
@@ -1036,13 +1081,43 @@ impl TieredPageStore {
     /// replay check. It is still a raw handle - a write through it does not update the store's
     /// location map - so the published path stays [TieredPageStore::insert], and the accessor
     /// is for diagnostics and for a caller that keeps its own bookkeeping.
+    ///
+    /// # Panics
+    /// Panics when asked for Tier::PoolDisk in a store that has no pool; check
+    /// [TieredPageStore::has_pool] first, or use [TieredPageStore::capacity] and
+    /// [TieredPageStore::resident], which answer zero for an absent tier.
     #[must_use]
     pub fn backend(&self, tier: Tier) -> &dyn TierBackend {
+        self.backend_of(tier)
+            .expect("this store has no remote pool tier")
+    }
+
+    /// Backend of a tier, None for the pool tier of a store that has none.
+    fn backend_of(&self, tier: Tier) -> Option<&dyn TierBackend> {
         match tier {
-            Tier::Uma => self.uma.as_ref(),
-            Tier::Dram => self.dram.as_ref(),
-            Tier::Nvme => self.nvme.as_ref(),
+            Tier::Uma => Some(self.uma.as_ref()),
+            Tier::Dram => Some(self.dram.as_ref()),
+            Tier::Nvme => Some(self.nvme.as_ref()),
+            Tier::PoolDisk => self.pool.as_deref(),
         }
+    }
+
+    /// Whether this store has a remote pool tier below NVMe.
+    #[must_use]
+    pub fn has_pool(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// The tiers this store has, top first.
+    fn tiers(&self) -> impl Iterator<Item = Tier> + use<> {
+        let pool = self.pool.is_some().then_some(Tier::PoolDisk);
+        [Tier::Uma, Tier::Dram, Tier::Nvme].into_iter().chain(pool)
+    }
+
+    /// The tier below one of this store's, None at the bottom.
+    fn below(&self, tier: Tier) -> Option<Tier> {
+        tier.next_down()
+            .filter(|next| self.backend_of(*next).is_some())
     }
 
     /// Logical page size.
@@ -1054,13 +1129,13 @@ impl TieredPageStore {
     /// Capacity of a tier in pages.
     #[must_use]
     pub fn capacity(&self, tier: Tier) -> u64 {
-        self.backend(tier).capacity_pages()
+        self.backend_of(tier).map_or(0, TierBackend::capacity_pages)
     }
 
     /// Resident pages in a tier.
     #[must_use]
     pub fn resident(&self, tier: Tier) -> u64 {
-        self.backend(tier).resident_pages()
+        self.backend_of(tier).map_or(0, TierBackend::resident_pages)
     }
 
     /// Pages the store tracks across every tier.
@@ -1093,7 +1168,7 @@ impl TieredPageStore {
     /// Returns KvError::Corrupt describing the first inconsistency found.
     pub fn check_invariants(&self) -> Result<(), KvError> {
         let mut counted = 0u64;
-        for tier in [Tier::Uma, Tier::Dram, Tier::Nvme] {
+        for tier in self.tiers() {
             let backend = self.backend(tier);
             let tracked = self
                 .location
@@ -1121,7 +1196,10 @@ impl TieredPageStore {
             )));
         }
         for (page, entry) in &self.location {
-            if !self.backend(entry.tier).contains(*page) {
+            if !self
+                .backend_of(entry.tier)
+                .is_some_and(|backend| backend.contains(*page))
+            {
                 return Err(KvError::Corrupt(format!(
                     "page {} is tracked in {:?} but not resident there",
                     page.0, entry.tier
@@ -1284,7 +1362,48 @@ impl TieredPageStore {
                     }
                 }
             }
+            Tier::PoolDisk => {
+                // The one network read a page ever gets, and it happens here, at admission. The
+                // pool's copy takes no local slot, so nothing has to be given up before UMA has
+                // room: a refusal at any point leaves the page exactly where it was.
+                let buffer = self.read_into_buffer(page, Tier::PoolDisk)?;
+                self.ensure_room(Tier::Uma, protected, page)?;
+                self.place(page, Tier::Uma, &buffer, Some(Tier::PoolDisk))?;
+                // The pool keeps its copy (it is named by content, and a later boot may want
+                // it); this only stops counting the page against this consumer's share.
+                self.backend(Tier::PoolDisk).remove_page(page)?;
+                Ok(Tier::PoolDisk)
+            }
         }
+    }
+
+    /// Places a page that came from the remote pool straight into the NVMe tier.
+    ///
+    /// This is the import half of a resume: the payload was fetched by uid and checked against
+    /// its digest by the caller, and it lands where a page restored from the last run would be,
+    /// below the tiers a live sequence is using. The radix index learns of the page after this
+    /// returns, as with [TieredPageStore::insert].
+    ///
+    /// # Errors
+    /// Returns KvError::DuplicatePage when the page is already tracked,
+    /// KvError::ReplayWroteGlobalKv from inside a bounded replay, and
+    /// KvError::CapacityExceeded when NVMe is full and nothing below it has room.
+    pub fn import(
+        &mut self,
+        page: PageId,
+        data: &[u8],
+        protected: &HashSet<PageId>,
+    ) -> Result<(), KvError> {
+        if self.location.contains_key(&page) {
+            return Err(KvError::DuplicatePage(page));
+        }
+        self.note_global_publish(page)?;
+        self.ensure_room(Tier::Nvme, protected, page)?;
+        self.place(page, Tier::Nvme, data, None)?;
+        self.telemetry
+            .page_inserts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Reads a page into a bounce buffer without changing where it lives.
@@ -1299,6 +1418,7 @@ impl TieredPageStore {
             Tier::Uma => &self.telemetry.uma_reads,
             Tier::Dram => &self.telemetry.dram_reads,
             Tier::Nvme => &self.telemetry.nvme_reads,
+            Tier::PoolDisk => &self.telemetry.pool_reads,
         };
         counter.fetch_add(1, order);
         Ok(buffer)
@@ -1344,14 +1464,22 @@ impl TieredPageStore {
         Ok(())
     }
 
-    /// Reads a page from whichever tier currently holds it, without promoting it.
+    /// Reads a page from whichever local tier currently holds it, without promoting it.
+    ///
+    /// A page that lives only in the remote pool is refused: a read is what a decode step
+    /// does, and a step never waits on the network. Admission ([TieredPageStore::promote])
+    /// brings a pooled page local first.
     ///
     /// # Errors
-    /// Returns KvError::PageNotResident when untracked, or a backend error.
+    /// Returns KvError::PageNotResident when untracked, KvError::PageRemote when the page is
+    /// in the remote pool, or a backend error.
     pub fn read(&self, page: PageId, out: &mut [u8]) -> Result<Tier, KvError> {
         let Some(entry) = self.location.get(&page) else {
             return Err(KvError::PageNotResident(page));
         };
+        if !entry.tier.is_local() {
+            return Err(KvError::PageRemote(page));
+        }
         self.backend(entry.tier).read_page(page, out)?;
         let bytes = out.len() as u64;
         self.telemetry
@@ -1360,7 +1488,7 @@ impl TieredPageStore {
         let counter = match entry.tier {
             Tier::Uma => &self.telemetry.uma_reads,
             Tier::Dram => &self.telemetry.dram_reads,
-            Tier::Nvme => &self.telemetry.nvme_reads,
+            Tier::Nvme | Tier::PoolDisk => &self.telemetry.nvme_reads,
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(entry.tier)
@@ -1400,7 +1528,8 @@ impl TieredPageStore {
     pub fn flush(&self) -> Result<(), KvError> {
         self.uma.flush()?;
         self.dram.flush()?;
-        self.nvme.flush()
+        self.nvme.flush()?;
+        self.pool.as_ref().map_or(Ok(()), |pool| pool.flush())
     }
 
     fn tick(&mut self) -> u64 {
@@ -1446,7 +1575,7 @@ impl TieredPageStore {
             if self.resident(tier) < self.capacity(tier) {
                 return Ok(());
             }
-            let Some(next) = tier.next_down() else {
+            let Some(next) = self.below(tier) else {
                 self.telemetry
                     .capacity_refusals
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1467,7 +1596,35 @@ impl TieredPageStore {
             let mut extended = keeps.to_vec();
             extended.push(victim);
             self.ensure_room_keeping(next, protected, &extended)?;
-            self.move_page(victim, tier, next)?;
+            if next.is_local() {
+                self.move_page(victim, tier, next)?;
+                continue;
+            }
+            // A spill into the remote pool. The pool is allowed to say no - it may be away, or
+            // full - and then this tier is simply as full as it would be with no pool at all:
+            // the victim stays where it is (move_page writes before it removes) and the caller
+            // takes the same capacity path, evicting from the index instead.
+            match self.move_page(victim, tier, next) {
+                Ok(()) => {
+                    self.telemetry
+                        .pool_spills
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(
+                    KvError::PoolUnavailable { .. }
+                    | KvError::PoolRefused(_)
+                    | KvError::CapacityExceeded { .. },
+                ) => {
+                    let order = std::sync::atomic::Ordering::Relaxed;
+                    self.telemetry.pool_refusals.fetch_add(1, order);
+                    self.telemetry.capacity_refusals.fetch_add(1, order);
+                    return Err(KvError::CapacityExceeded {
+                        requested: 1,
+                        available: 0,
+                    });
+                }
+                Err(other) => return Err(other),
+            }
         }
     }
 

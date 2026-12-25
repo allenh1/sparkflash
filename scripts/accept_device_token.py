@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""D40/D41 device-token acceptance runner (M1 gate preparation).
+"""serving-parity device-token acceptance runner (M1 gate preparation).
 
 Consumes what a four-rank device window actually emits and reports **separate** verdicts; it never
 blends them into one pass and never treats a host artefact as device evidence.
@@ -38,8 +38,8 @@ Inputs (all explicit; nothing is auto-promoted):
     UNMEASURED when the device evidence has no explicit positions).
   * --oracle-bars - a real "sparkflash-d41-bars/1" gate file; without it the oracle leg is
     **UNBARED** (measured metrics, no verdict). No bars file exists today (see
-    docs/archive/build/d41-floor-verdict-20261020.md). --provisional-d40 prints the published D40
-    provisional values as D40-PROVISIONAL-NOT-A-GATE diagnostics only.
+    docs/archive/build/d41-floor-verdict-20261020.md). --provisional-d40 prints the published
+    provisional parity values as PARITY-PROVISIONAL-NOT-A-GATE diagnostics only.
 
 Verdicts written to the JSON/MD (each independent):
 
@@ -49,7 +49,7 @@ Verdicts written to the JSON/MD (each independent):
                      2*layers*steps, canonical bf16 check, plan/rank consistency.
   twin_match       - device vs host-twin, per position when both sides carry explicit positions,
                      otherwise sequence-index alignment; PASS/FAIL/UNMEASURED/NOT_ATTEMPTED.
-  oracle_comparison - PASS/FAIL with a D41 gate file, UNBARED without, NOT_LIKE_FOR_LIKE if the
+  oracle_comparison - PASS/FAIL with a parity gate file, UNBARED without, NOT_LIKE_FOR_LIKE if the
                      dump cannot prove its prefix, UNMEASURED if not comparable.
   step_time        - reported only when the arm records step timings; the D48 42 ms /
                      3.8 accepted tok/step / 90 tok/s target is shown as a TARGET-ONLY comparison
@@ -93,9 +93,9 @@ DEVICE_VOCAB_RELEASED = 129280
 D40_POSITIONS_MIN = 9
 FULL_POSITIONS = (129, 130, 131, 132, 133, 134, 135, 136, 137)
 
-#: The published D40 provisional values (docs/DECISIONS.md D40, quoted as PROVISIONAL_BARS in
-#: scripts/d41_floors.py). They are NOT a gate: D41 freezes the gate floor from a reviewed capture,
-#: and no D41 bars file exists. Used only to print a labelled diagnostic when the operator asks for
+#: The published provisional parity values (the serving-parity protocol, quoted as PROVISIONAL_BARS in
+#: scripts/d41_floors.py). They are NOT a gate: the parity floor rule freezes the gate floor from a reviewed capture,
+#: and no parity bars file exists. Used only to print a labelled diagnostic when the operator asks for
 #: it; never to turn a run into PASS/FAIL.
 D40_PROVISIONAL_BARS = {
     "positions_min": 9,
@@ -967,7 +967,7 @@ def oracle_distributional(args, dump: dict) -> dict:
     if not compare.root_matches(oracle.get("served", {}).get("root"), args.expect_root):
         raise compare.CompareError(
             f"oracle served root {oracle.get('served', {}).get('root')!r} is not the released snapshot "
-            f"{args.expect_root!r} (D38)"
+            f"{args.expect_root!r} (D38: vLLM parity only on the same weights)"
         )
     prompt = compare.select_oracle_prompt(oracle, args.oracle_prompt)
     oracle_positions = {int(row["position"]): row for row in prompt["positions"]}
@@ -1003,9 +1003,9 @@ def oracle_distributional(args, dump: dict) -> dict:
     provisional = None
     if args.provisional_d40:
         provisional = {
-            "label": "D40-PROVISIONAL-NOT-A-GATE",
+            "label": "PARITY-PROVISIONAL-NOT-A-GATE",
             "evaluation": compare.evaluate_bars({"bars": D40_PROVISIONAL_BARS}, aggregate),
-            "note": "published D40 provisional values only; no D41 gate file exists, so this is a diagnostic, not acceptance",
+            "note": "published provisional parity values only; no parity gate file exists, so this is a diagnostic, not acceptance",
         }
     return {
         "verdict": verdict,
@@ -1030,7 +1030,7 @@ def oracle_token_only(args, device: dict) -> dict:
     if not compare.root_matches(oracle.get("served", {}).get("root"), args.expect_root):
         raise compare.CompareError(
             f"oracle served root {oracle.get('served', {}).get('root')!r} is not the released snapshot "
-            f"{args.expect_root!r} (D38)"
+            f"{args.expect_root!r} (D38: vLLM parity only on the same weights)"
         )
     prompt = compare.select_oracle_prompt(oracle, args.oracle_prompt)
     oracle_positions = {int(row["position"]): row for row in prompt["positions"]}
@@ -1081,10 +1081,10 @@ def oracle_token_only(args, device: dict) -> dict:
     provisional = None
     if args.provisional_d40:
         provisional = {
-            "label": "D40-PROVISIONAL-NOT-A-GATE",
+            "label": "PARITY-PROVISIONAL-NOT-A-GATE",
             "top1_agreement_rate": hits / len(rows),
             "positions": len(rows),
-            "note": "token-only top-1 hit rate against the oracle argmax; D40 also bars distributional metrics that need a logits dump, so this can never be a gate pass",
+            "note": "token-only top-1 hit rate against the oracle argmax; the serving-parity protocol also bars distributional metrics that need a logits dump, so this can never be a gate pass",
         }
     return {
         "verdict": "UNBARED",
@@ -1098,7 +1098,7 @@ def oracle_token_only(args, device: dict) -> dict:
         "positions_compared": len(rows),
         "top1_hit_rate": hits / len(rows),
         "provisional_d40": provisional,
-        "reasons": ["no device logits dump: UNBARED by construction (D41 bars would still be required)"],
+        "reasons": ["no device logits dump: UNBARED by construction (parity bars would still be required)"],
     }
 
 
@@ -1554,7 +1554,7 @@ def build_shape(evidence: list, twin: list, dump: dict, expected_positions, args
 
 def render_markdown(result: dict) -> str:
     lines = [
-        "# Device-token acceptance (D40/D41) - separate verdicts, no blended pass",
+        "# Device-token acceptance (serving-parity) - separate verdicts, no blended pass",
         "",
         f"- generated (UTC): {result['generated_utc']}",
         f"- schema: {result['schema']}",
@@ -1613,8 +1613,8 @@ def render_markdown(result: dict) -> str:
     lines += [
         "## Non-claims",
         "",
-        "- No token-equality claim against the reference/vLLM oracle (D39 rule 2).",
-        "- No D41 gate file exists, so the oracle leg is UNBARED: it records metrics, not acceptance.",
+        "- No token-equality claim against the reference/vLLM oracle (D39).",
+        "- No parity gate file exists, so the oracle leg is UNBARED: it records metrics, not acceptance.",
         "- A host dump is never accepted as device evidence.",
         "- Step time (if shown) is D48-TARGET-ONLY here; tonight's M1 gate is a token gate.",
     ]
@@ -1650,7 +1650,7 @@ def overall_verdict(result: dict) -> dict:
     if twin_verdict == "PASS" and oracle_verdict in ("PASS", "UNBARED", "UNMEASURED", "NOT_LIKE_FOR_LIKE"):
         reasons.append("twin match passed")
         if oracle_verdict == "UNBARED":
-            reasons.append("oracle leg UNBARED (no D41 gate file): metrics recorded, no numeric acceptance")
+            reasons.append("oracle leg UNBARED (no parity gate file): metrics recorded, no numeric acceptance")
         if oracle_verdict == "UNMEASURED":
             reasons.append("oracle leg UNMEASURED (no comparable dump/positions)")
         if oracle_verdict == "NOT_LIKE_FOR_LIKE":
@@ -1664,7 +1664,7 @@ def overall_verdict(result: dict) -> dict:
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
-        description="D40/D41 device-token acceptance: separate shape / pre-token / twin-match / oracle / step-time verdicts",
+        description="serving-parity device-token acceptance: separate shape / pre-token / twin-match / oracle / step-time verdicts",
     )
     parser.add_argument("--device", action="append", default=[], help="device evidence JSON file or directory (repeatable)")
     parser.add_argument("--twin", action="append", default=[], help="host-twin evidence JSON file or directory (repeatable)")
@@ -1673,11 +1673,11 @@ def parse_args(argv):
     parser.add_argument("--dump-source", default="device-arm", help="provenance label for the device dump (recorded)")
     parser.add_argument("--oracle", help="frozen sparkflash-native-oracle/1 oracle JSON")
     parser.add_argument("--oracle-prompt", help="prompt id inside the oracle file")
-    parser.add_argument("--oracle-bars", help="D41 gate bars file (sparkflash-d41-bars/1); without it the leg is UNBARED")
-    parser.add_argument("--provisional-d40", action="store_true", help="print the published D40 provisional values labelled NOT-A-GATE")
+    parser.add_argument("--oracle-bars", help="parity gate bars file (sparkflash-d41-bars/1); without it the leg is UNBARED")
+    parser.add_argument("--provisional-d40", action="store_true", help="print the published provisional parity values labelled NOT-A-GATE")
     parser.add_argument("--positions", help="comma-separated positions to compare (dump/oracle leg and pinned-position check)")
     parser.add_argument("--expect-vocab", type=int, help="expected vocabulary (released checkpoint: 129280)")
-    parser.add_argument("--expect-root", default=compare.DEFAULT_EXPECT_ROOT, help="oracle served root (D38)")
+    parser.add_argument("--expect-root", default=compare.DEFAULT_EXPECT_ROOT, help="oracle served root (D38: vLLM parity only on the same weights)")
     parser.add_argument("--twin-positions-min", type=int, default=1, help="minimum compared positions for a twin PASS")
     parser.add_argument("--expect-attention-bound", type=int, help="expected attention tensors_bound (window: 208)")
     parser.add_argument("--expect-moe-bounds", help="expected MoE class bound counts, e.g. routed_experts_gate_up=61440,...")

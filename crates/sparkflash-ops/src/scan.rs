@@ -36,7 +36,7 @@ pub use crate::scan_report::{
 ///
 /// The scan image instantiates the shared body at the three pairs in the catalogue's
 /// `SCAN_HEAD_PAIRS`; the host launches `bulk_gdn_scan_64_64` and `bulk_gdn_scan_128_256` for the
-/// two that are not the released 128/128 body (D98). Selecting the symbol from the launch's own
+/// two that are not the released 128/128 body. Selecting the symbol from the launch's own
 /// head widths is what keeps the plan from always naming the 128/128 template on a 64/64 launch.
 /// Every list keeps `bulk_gdn_scan` and `token_gdn_recur` behind the template so an uninstantiated
 /// pair still has the catalogue's reason (it will be refused by the entry's head-pair rule).

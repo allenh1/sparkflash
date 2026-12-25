@@ -21,7 +21,9 @@
 //! stayed green. These tests count the parameters out of the CUDA source so the two lists cannot
 //! drift again without a failure.
 
-use sparkflash_kernels::moe_routed_device::{OPT_MOE_GATE_UP_DEDUP_ARGS, OPT_MOE_PLAN_ARGS};
+use sparkflash_kernels::moe_routed_device::{
+    OPT_MOE_DOWN_DEDUP_ARGS, OPT_MOE_GATE_UP_DEDUP_ARGS, OPT_MOE_PLAN_ARGS,
+};
 
 fn source() -> String {
     let path =
@@ -80,5 +82,23 @@ fn the_plan_kernel_takes_the_arguments_the_host_passes() {
         parameter_count(&text, open + "opt_moe_plan_sm121".len()),
         OPT_MOE_PLAN_ARGS,
         "kernels/opt_moe_sm121.cu's opt_moe_plan_sm121 grew or lost a parameter"
+    );
+}
+
+#[test]
+fn the_dedup_down_entry_takes_the_arguments_the_host_passes() {
+    let text = source();
+    let define = text
+        .find("#define OPT_MOE_DOWN_TILES_ENTRY(")
+        .expect("the dedup down entry macro");
+    let body = define + "#define OPT_MOE_DOWN_TILES_ENTRY(".len();
+    let declarator = body
+        + text[body..]
+            .find("name(")
+            .expect("the entry's declarator in the macro body");
+    assert_eq!(
+        parameter_count(&text, declarator + "name".len()),
+        OPT_MOE_DOWN_DEDUP_ARGS,
+        "kernels/opt_moe_sm121.cu's OPT_MOE_DOWN_TILES_ENTRY grew or lost a parameter"
     );
 }

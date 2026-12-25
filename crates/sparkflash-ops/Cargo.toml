@@ -43,7 +43,7 @@ toml = { workspace = true }
 rdma = ["sparkflash-kernels/rdma"]
 
 [dev-dependencies]
-sparkflash-model-deepseek-v41 = { workspace = true }
+sparkflash-engine = { workspace = true }
 # tests/one_stack.rs reads the instance list to check what kernel names say.
 toml = { workspace = true }
 flate2 = { workspace = true }

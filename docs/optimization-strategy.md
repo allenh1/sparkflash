@@ -40,7 +40,7 @@ and [models/qwen38-flash-next-nvfp4.md](models/qwen38-flash-next-nvfp4.md) (the 
 Every probe is an environment variable, off by default and free when off (a `OnceLock` check),
 so the serving binary is the profiling binary.
 
-### 1.1 Stage timing: `SPARKFLASH_QWEN4_PROF`
+### 1.1 Stage timing: `SPARKFLASH_PROF`
 
 `DeviceForward::prof_mark(name)` synchronises the stream and charges the host time since the
 previous mark to `name`. At the end of each forward the accumulator prints, sorted by cost:
@@ -100,7 +100,7 @@ pick and attention into separate marks (`sparse_score`, `sparse_pick`, `sparse_a
 showed, in a 6.9 s forward of 4,096 rows, 1.0 s in the score and pick and 2.6 s in the attention,
 where one undivided mark had only said the sparse attention layers were large.
 
-### 1.2 Exactness: `SPARKFLASH_QWEN4_PROBE`
+### 1.2 Exactness: `SPARKFLASH_PROBE`
 
 `probe_finite(layer, label, buffer, elements)` sits after each interesting buffer of each layer.
 
@@ -139,10 +139,9 @@ correctness tool, never a timing one.
 
 | variable | use |
 | :-- | :-- |
-| `SPARKFLASH_QWEN4_TRACE=1` | synchronise after every launch and print it, so a fault the driver reports late is pinned to one kernel |
-| `SPARKFLASH_QWEN4_SPEC_TRACE=1` | each draft's confidence, its rank in the target's row, and whether it was kept: the input for tuning the drafter and the depth policy |
-| `SPARKFLASH_QWEN4_PREFILL_PARTS=dense,experts,gdn` | which tensor-core prefill paths a chunk may take: bisects a difference against the token kernels |
-| `SPARKFLASH_QWEN4_PREFILL_MMA=0`, `SPARKFLASH_QWEN4_PREFILL_CHUNK=N` | the token-kernel prefill, and the chunk width |
+| `SPARKFLASH_TRACE=1` | synchronise after every launch and print it, so a fault the driver reports late is pinned to one kernel |
+| `SPARKFLASH_SPEC_TRACE=1` | each draft's confidence, its rank in the target's row, and whether it was kept: the input for tuning the drafter and the depth policy |
+| `SPARKFLASH_PREFILL_MMA=0`, `SPARKFLASH_PREFILL_CHUNK=N` | the token-kernel prefill, and the chunk width |
 | `SPARKFLASH_DECODE_MMA=off` | decode steps and verifies on the token kernels: bisects a decode difference against the tensor-core image's few-row forms |
 
 ### 1.4 The DeepSeek probes
@@ -150,6 +149,8 @@ correctness tool, never a timing one.
 | variable | what it records |
 | :-- | :-- |
 | `SPARKFLASH_STAGE_TIMING=1` | a per-kernel ledger: CUDA events around every launch, attributed to a (phase, kernel) scope with calls, total, min and max, plus per-step rows with warm-up steps marked so cold and steady state are not averaged together. Byte-identical run when unset |
+| `SPARKFLASH_STAGE_GAPS=1` (with the ledger) | the device idle between consecutive bracketed launches, as `phase=idle` rows named `before>after`: a host wait that starves the device shows as one large pair (Qwen4's prefill chunk boundary was `token_inject>token_embed`, 366 ms each). The idle rows add to the ledger's totals, so read kernel totals from a run without it |
+| `SPARKFLASH_STAGE_GRID=<prefix>` (with the ledger) | a kernel whose name starts with the prefix is keyed by its grid's x too (`name@x`), so one GEMM body's launches over different output widths are told apart (`block_prefill` split Qwen4's prompt GEMMs into the hyper bottleneck's 8192-wide up and 256-wide down from the model's own projections) |
 | `SPARKFLASH_DEVICE_TRACE=1` (`_EVENTS=N`, a power of two) | the in-kernel trace ring: block 0 thread 0 of each seam kernel writes a 32-byte `%globaltimer` record into host-mapped memory, with a stage code in its payload. No synchronise and no copy, so it times the real, overlapped pipeline |
 | `SPARKFLASH_SPEC_TRACE=1`, `SPARKFLASH_BATCH_TRACE=1` | rank 0's per-step speculation and batching decisions |
 | `device-chain --profile` | the host timers of the TP=4 host harness |

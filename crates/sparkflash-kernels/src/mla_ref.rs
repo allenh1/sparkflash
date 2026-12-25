@@ -72,7 +72,7 @@
 //! index again. Unlike the format-0/1 window paths above, an id outside the sliding window but at
 //! or before the query is attended here - that is the Criterion-1 gap this mode closes. The
 //! kernel counterpart is formats 1 and 2 of kernels/flash_mla_csa2_sm121.cu; format 2 is
-//! CPU-pinned only, not yet device-verified (see docs/DECISIONS.md D24). The test
+//! CPU-pinned only, not yet device-verified (CSA attends the window/compressed union, D24). The test
 //! format_two_union_equals_the_engine_reference_on_the_attended_multiset compares this twin bit for
 //! bit with sparkflash_engine::forward::attention::sparse_attention over the concatenated reference
 //! KV (window rows then compressed store rows), so the union is pinned to the engine's attended
@@ -1358,7 +1358,7 @@ mod tests {
         assert_eq!(index_head_of(MLA_HEADS - 1), INDEX_HEADS - 1);
     }
 
-    // ---- engine-format window KV (D4) -------------------------------------------
+    // ---- engine-format window KV -------------------------------------------
 
     /// The engine quantiser and the device-side oracle must produce the same bytes for the same
     /// row, and the reference must decode those bytes to exactly the bf16 values the engine stores.

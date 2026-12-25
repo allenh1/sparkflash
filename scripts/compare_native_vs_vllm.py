@@ -28,7 +28,7 @@ and reports, per position and in aggregate: top-1 agreement, top-k overlap,
 max/mean |logprob delta| over the oracle's ids, KL(oracle || device) and the
 symmetric JS divergence of the renormalised top-k distributions.
 
-Bars are declared by the Lead in D40 (O1, task-13) and passed with --bars; this
+Bars are declared by the Lead in the serving-parity protocol (O1, task-13) and passed with --bars; this
 script never invents a bar and never turns a token match into a pass. Without
 --bars the run is reported as UNBARED: measured evidence, no verdict.
 
@@ -44,7 +44,7 @@ reference_id) is counted as a mismatch rather than silently matched. A run with 
 MISMATCH row is NOT_LIKE_FOR_LIKE and exits 1 whatever the bars say: the metrics are recorded, but the
 run is not a like-for-like comparison.
 
-A --bars file is a gate input, not a hint: it must be a D41 bar file (schema
+A --bars file is a gate input, not a hint: it must be a parity bars file (schema
 "sparkflash-d41-bars/1", status "ok", bar_class "idle_distractor"), and a demo-scale, provisional or
 requires_review file is refused rather than applied. --expect-vocab is the operator's declaration of
 the checkpoint's vocabulary (the released checkpoint is 129,280); a dump whose rows disagree is
@@ -69,7 +69,7 @@ ORACLE_SCHEMA = "sparkflash-native-oracle/1"
 GATE_BARS_SCHEMA = "sparkflash-d41-bars/1"
 
 #: Bars the harness knows how to evaluate. Threshold names carry their
-#: direction: *_min is a floor, *_max is a ceiling. The Lead's D40 record may
+#: direction: *_min is a floor, *_max is a ceiling. The serving-parity protocol may
 #: use any subset; unknown names are an error so a typo cannot silently pass.
 SUPPORTED_BARS = {
     "positions_min": ("positions", "min"),
@@ -440,28 +440,28 @@ def parse_positions(text: str) -> set[int]:
 
 
 def check_gate_bars(bars: dict, path: str) -> None:
-    """Refuse anything that is not a D41 gate bar file (D40/D41)."""
+    """Refuse anything that is not a parity gate bar file (serving-parity)."""
     if not isinstance(bars, dict):
         raise CompareError(f"{path}: bars file is not a JSON object")
     schema = bars.get("schema")
     if schema != GATE_BARS_SCHEMA:
         raise CompareError(
-            f"{path}: not a D41 gate bars file (schema {schema!r}, expected {GATE_BARS_SCHEMA!r}); "
+            f"{path}: not a parity gate bars file (schema {schema!r}, expected {GATE_BARS_SCHEMA!r}); "
             "a demo-scale or hand-copied provisional bar file is not a gate"
         )
     status = bars.get("status")
     if status != "ok":
         raise CompareError(
-            f"{path}: D41 bars status {status!r} is not 'ok'; a requires_review floor file must be "
+            f"{path}: parity bars status {status!r} is not 'ok'; a requires_review floor file must be "
             "reviewed and re-recorded before it can gate"
         )
     bar_class = bars.get("bar_class")
     if bar_class != "idle_distractor":
         raise CompareError(
-            f"{path}: D41 bars were derived from bar_class {bar_class!r}, not 'idle_distractor'"
+            f"{path}: parity bars were derived from bar_class {bar_class!r}, not 'idle_distractor'"
         )
     if not isinstance(bars.get("bars"), dict) or not bars["bars"]:
-        raise CompareError(f"{path}: D41 bars file has no 'bars' object")
+        raise CompareError(f"{path}: parity bars file has no 'bars' object")
 
 
 def render_markdown(result: dict) -> str:
@@ -477,7 +477,7 @@ def render_markdown(result: dict) -> str:
         f"- bars: {result['bars_path'] or 'none (UNBARED - measured metrics, no verdict)'}",
         f"- verdict: {result['verdict']}",
         "",
-        "No token-equality claim is made (D39 rule 2).",
+        "No token-equality claim is made (D39).",
         "",
         "## Aggregate",
         "",
@@ -560,13 +560,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--oracle-prompt", help="prompt id inside the oracle file (needed when it has several)")
     parser.add_argument("--out-json", required=True)
     parser.add_argument("--out-md", help="Markdown evidence (default: --out-json with .md)")
-    parser.add_argument("--bars", help="D41 gate bars JSON (sparkflash-d41-bars/1); without it the run is UNBARED")
+    parser.add_argument("--bars", help="parity gate bars JSON (sparkflash-d41-bars/1); without it the run is UNBARED")
     parser.add_argument("--expect-root", default=DEFAULT_EXPECT_ROOT)
     parser.add_argument("--positions", help="comma-separated device positions to compare (default: intersection)")
     parser.add_argument(
         "--expect-vocab",
         type=int,
-        help="expected logits vocabulary (D40 released checkpoint: 129280); any row disagreeing is refused",
+        help="expected logits vocabulary (released checkpoint, D38: 129280); any row disagreeing is refused",
     )
     args = parser.parse_args(argv)
     if args.expect_root == "":
@@ -578,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         if not root_matches(oracle.get("served", {}).get("root"), args.expect_root):
             raise CompareError(
                 f"oracle served root {oracle.get('served', {}).get('root')!r} is not the released snapshot "
-                f"{args.expect_root!r} (D38)"
+                f"{args.expect_root!r} (D38: vLLM parity only on the same weights)"
             )
         prompt = select_oracle_prompt(oracle, args.oracle_prompt)
         oracle_positions = {int(row["position"]): row for row in prompt["positions"]}
@@ -589,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
                 if int(row["vocab"]) != args.expect_vocab:
                     raise CompareError(
                         f"position {row['position']}: vocab {row['vocab']} is not the expected "
-                        f"{args.expect_vocab} (--expect-vocab, D40 released checkpoint)"
+                        f"{args.expect_vocab} (--expect-vocab, released checkpoint, D38)"
                     )
         wanted = parse_positions(args.positions) if args.positions else None
         if wanted is not None:

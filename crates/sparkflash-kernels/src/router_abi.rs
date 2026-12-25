@@ -14,7 +14,7 @@
 
 //! The ABI and constant pins of the device MoE router (kernels/moe_router_sm121.cu).
 //!
-//! This is a separate module from m4_abi.rs on purpose: that module is frozen by the D26 size
+//! This is a separate module from m4_abi.rs on purpose: that module is frozen by the m4 ABI size
 //! ratchet and its KERNELS array is the six Milestone 4 kernels plus the M7 SwiGLU epilogue, so a
 //! new, non-M4 kernel is pinned here instead of growing it. Nothing in this module is read by the
 //! engine; it exists so that the kernel's signature, its released constants, its geometry asserts

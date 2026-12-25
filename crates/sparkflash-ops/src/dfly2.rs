@@ -42,7 +42,7 @@ pub const PREFIX: &str = "model.";
 ///
 /// Three is the number of mix groups, not the stream multiplicity: the target's own layers
 /// carry the same `[3]` (models/layouts/deepseek-v41.toml:299-303,
-/// crates/sparkflash-model-deepseek-v41/src/forward/mhc.rs:91), so `hc_mult` 4 does not make it
+/// crates/sparkflash-engine/src/forward/mhc.rs:91), so `hc_mult` 4 does not make it
 /// 4.
 pub const HC_SCALES: usize = 3;
 

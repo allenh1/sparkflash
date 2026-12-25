@@ -490,6 +490,7 @@ struct DoryAttnPolicy {
     __device__ __forceinline__ float open_max(int, int, int, int) const { return -INFINITY; }
     __device__ __forceinline__ float open_sum(int, int, int, int, int) const { return 0.0f; }
     __device__ __forceinline__ void tile(uint32_t, int, int, int, int, int) const {}
+    __device__ __forceinline__ void rows(uint32_t, int, int, int, int) const {}
     __device__ __forceinline__ float score(float scaled, uint32_t, int, int, int, int,
                                            int) const {
         return scaled;

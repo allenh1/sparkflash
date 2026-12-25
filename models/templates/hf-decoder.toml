@@ -1,8 +1,8 @@
-# The Hugging Face decoder's arithmetic, for a checkpoint no shipped layout matches (doc 09 D138).
+# The Hugging Face decoder's arithmetic, for a checkpoint no shipped layout matches (D138).
 #
 # This file is a template, not a layout: it matches no checkpoint and is not embedded with the
 # shipped layouts (models/layouts). A layout derived from a checkpoint's own headers
-# (sparkflash_ops::derived_layout, D137) takes its [stacks.language] parts from here and adds the
+# (sparkflash_ops::derived_layout, D137: a layout derived from the shared naming) takes its [stacks.language] parts from here and adds the
 # facts its tensors prove (per-head q/k norms, a gated query, the router's score function).
 #
 # Source: transformers' modeling_llama.py, which the grouped-query decoders the shared naming

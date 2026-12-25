@@ -65,6 +65,28 @@ pub trait Transport: Send + Sync {
     /// # Errors
     /// Returns CommError when the lengths are wrong or a peer fails.
     fn all_gather_bf16(&self, local: &[u16], out: &mut [u16], seq: u64) -> Result<(), CommError>;
+    /// Hands each rank its own segment of rank `root`'s: the root's `parts` holds one segment of
+    /// out.len() elements per rank, in ascending rank order, and every other rank passes none.
+    /// Each peer receives its own segment alone, so a root handing different bytes to every rank
+    /// moves one segment a peer where an [Transport::all_gather_bf16] of the same segments would
+    /// move every rank's to every rank.
+    ///
+    /// # Errors
+    /// The default implementation returns [`CommError::Unsupported`]: a backend without it says
+    /// so rather than running a gather in its place. A real implementation returns
+    /// CommError::InvalidLayout for parts of the wrong length and its transport errors as usual.
+    fn scatter_bf16(
+        &self,
+        root: usize,
+        parts: &[u16],
+        out: &mut [u16],
+        seq: u64,
+    ) -> Result<(), CommError> {
+        let _ = (root, parts, out, seq);
+        Err(CommError::Unsupported(
+            "this backend has no scatter; loopback, TCP and RDMA run one".to_owned(),
+        ))
+    }
     /// All-reduces a **device** buffer in place through the one-shot kernel seam.
     ///
     /// This is the device-buffer form of the collective described in
@@ -299,6 +321,23 @@ impl Transport for LoopbackTransport {
             current: None,
         };
         exchange::all_gather(&mut exchange, self.rank, local, out, seq, self.world_size())
+    }
+
+    fn scatter_bf16(
+        &self,
+        root: usize,
+        parts: &[u16],
+        out: &mut [u16],
+        seq: u64,
+    ) -> Result<(), CommError> {
+        self.check_capacity(out.len())?;
+        let mut exchange = LoopbackExchange {
+            inner: &self.inner,
+            rank: self.rank,
+            current: None,
+        };
+        let world = self.world_size();
+        exchange::scatter(&mut exchange, self.rank, root, parts, out, seq, world)
     }
 }
 
@@ -557,6 +596,57 @@ mod tests {
             Err(CommError::Timeout { timeout_ms, .. }) => assert_eq!(timeout_ms, 40),
             other => panic!("expected a timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_scatter_hands_each_rank_its_own_segment_and_nothing_else() {
+        let (world, segment, root) = (3, 5, 1);
+        let cluster = cluster(world, Duration::from_secs(5));
+        let parts: Vec<u16> = (0..world * segment)
+            .map(|at| [0x8000, 0x7fc1, 0x0001][at % 3] ^ at as u16)
+            .collect();
+        let outs: Vec<Vec<u16>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..world)
+                .map(|rank| {
+                    let transport = cluster
+                        .handle(rank)
+                        .unwrap_or_else(|error| panic!("{error}"));
+                    let parts = &parts;
+                    scope.spawn(move || {
+                        let mine = if rank == root { &parts[..] } else { &[][..] };
+                        let mut out = vec![0u16; segment];
+                        transport
+                            .scatter_bf16(root, mine, &mut out, 7)
+                            .unwrap_or_else(|error| panic!("rank {rank}: {error}"));
+                        out
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| panic!("a rank panicked")))
+                .collect()
+        });
+        for (rank, out) in outs.iter().enumerate() {
+            assert_eq!(out[..], parts[rank * segment..(rank + 1) * segment]);
+        }
+        // Only the root sent: one segment to each other rank.
+        assert_eq!(cluster.rail_ledger().total_bytes(), 2 * segment as u64 * 2);
+        // A peer that passes parts, or a root whose parts are short, is refused before the wire.
+        let transport = cluster.handle(0).unwrap_or_else(|error| panic!("{error}"));
+        let mut out = vec![0u16; segment];
+        assert!(matches!(
+            transport.scatter_bf16(root, &parts, &mut out, 8),
+            Err(CommError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            transport.scatter_bf16(0, &parts[1..], &mut out, 8),
+            Err(CommError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            transport.scatter_bf16(world, &[], &mut out, 8),
+            Err(CommError::RankOutOfRange { .. })
+        ));
     }
 
     #[test]

@@ -8,7 +8,7 @@ bit gate catches it the way it always has.
 The bit gate exists to prove the implementation is correct and that model quality never degrades
 silently. It was never there to block speed. This policy keeps that guarantee for every
 accidental change exactly as it was, and lets a deliberate change land only with evidence at
-least as strong as the bit gate. The decision is [D67](DECISIONS.md); the issue that argued it is
+least as strong as the bit gate. The decision is the numerics policy, [D67](DECISIONS.md); the issue that argued it is
 #7.
 
 ## 1. What stays exactly as it was
@@ -19,7 +19,7 @@ least as strong as the bit gate. The decision is [D67](DECISIONS.md); the issue 
    concurrency invariance, speculation never changes the output, chunk-width invariance, and a
    resumed request matches a fresh one. A change that breaks one says so in its decision, and §7
    names the break of every configuration it measures (DeepSeek's device path; Qwen3.8-Flash-Next
-   version 2, D124); Inkling-2-Small's tensor-core prompt walk records its own in D117. They cost
+   version 2, under the producer's-types rule, D124); Inkling-2-Small's tensor-core prompt walk records its own (D117). They cost
    almost nothing (the batch-invariant tensor-core decode made eight-stream steps faster) and they
    are the guarantees users see.
 3. **Frozen references are never edited quietly.** An anchor (§4) is never edited at all.
@@ -57,6 +57,8 @@ Defaults:
   decision as its `approved` block in the registry (§5).
 - An unknown `--numerics` value is refused. The one profile today is `reference`.
 - DeepSeek production does not change arithmetic until it has been measured under this policy.
+  Version 2 is that measurement: logprobs held to the release's own reference forward (D257:
+  DeepSeek's numerics held to the release's own `inference/model.py`).
 
 ## 3. What catches each kind of mistake
 
@@ -124,6 +126,7 @@ architecture (or `host`):
 
 | Field | Meaning |
 | :-- | :-- |
+| `description` | the fingerprint of the description the release's checkpoint presents (16 hex digits, the card's `numerics.description`, D232: a registry row is held to its description). A serve claims the row only over that description, so a checkpoint read otherwise under the same id is unregistered; a stated description is never edited |
 | `version` | starts at 1; each declared change bumps it by one |
 | `evidence` | `logprobs` (every token's id, logprob and top-k) or `text` (greedy text, for a path that serves neither logprobs nor ids) |
 | `reference` | the capture under `numerics/references/` |
@@ -169,8 +172,8 @@ such key and is grandfathered: the declaration check judges only a reference or 
 this change adds, and a new one whose card carries `build_source` but no commit (or says
 `unknown`) is refused. The capture command writes the key unconditionally, so a new capture is
 always judged; an old reference is accepted without it. `text` evidence is weaker than
-`logprobs`: an arithmetic change that flips no greedy token is invisible to it. DeepSeek's TP=4
-device path is the only `text` configuration.
+`logprobs`: an arithmetic change that flips no greedy token is invisible to it. No served
+configuration is `text` now; DeepSeek's version 1 was the last, retired by its logprobs version 2.
 
 ### The correctness floor
 
@@ -350,7 +353,7 @@ lookup is what refuses that model).
 
 | Prerequisite | State |
 | :-- | :-- |
-| `anchor`: the frozen anchor and the teacher-forced comparison | per model. Qwen3.8, GLM-5.3, Inkling-2 and Dory1.0 each have a `[[anchor]]` and a committed capture teacher-forced from it; DeepSeek is exempt (its device path serves no logprobs, so a text reference has no token ids and cannot teacher-force), and a text-evidence change is refused rather than excused. The aggregate flag is **true**; `scripts/numerics.py ci` prints the covered, exempt and uncovered models, and refuses a true flag whose coverage is incomplete. |
+| `anchor`: the frozen anchor and the teacher-forced comparison | per model. Every captured model has a `[[anchor]]` and a committed capture teacher-forced from it; DeepSeek's text exemption ended with its version 2 (D257: anchored on the release's own `inference/model.py`), and a text-evidence change is still refused rather than excused. The aggregate flag is **true**; `scripts/numerics.py ci` prints the covered, exempt and uncovered models, and refuses a true flag whose coverage is incomplete. |
 | `declaration_check`: the CI check above | **done**, and global: it gates every bump. |
 | `coverage`: inputs that reach at least `coverage_slots` of the routed (layer, expert) slots, with hit counts | per model. **Qwen3.8 world 1 has its row** — the swept dump reaches **24,494 of 24,576** slots (99.67%) over 416 inputs, judged at the declared **0.93** with `min_inputs = 8`. **GLM-5.3 world 4 has its row** — the swept dump reaches **12,096 of 12,096** slots (100.00%), judged at the declared **0.93** with `min_inputs = 8`. **Inkling-2 and Dory1.0 have no row**, so an unapproved bump on either is refused with the model named; the aggregate flag is therefore **false**. |
 | `monitors`: per-layer and per-shared-expert relative error against the reference, with any routing divergence reported | per model. **GLM-5.3 has its row** — the committed pair is judged at layer bar **0.5** and expert bar **0.5**, and passes with maxima **3.158e-01** per layer and **3.511e-01** per shared expert; 7 of 42 layers routed one row to a different expert, leaving 14 experts unshared (7 reference-only, 7 candidate-only) and 329 shared. **Qwen3.8, Inkling-2 and Dory1.0 have no row**, so the aggregate flag is **false**. |
@@ -514,7 +517,6 @@ W=/home/allenh1/cluster-tests/$(date +%Y%m%dT%H%M)-coverage-sweep
 mkdir -p "$W"
 cp "$QWEN_COVERAGE_DUMP" "$W/qwen38-coverage.json"
 
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -645,7 +647,6 @@ cat > "$W/one.json" <<'JSON'
 JSON
 
 # Reference build, into reference.json.
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -660,7 +661,6 @@ python3 scripts/numerics.py capture --url http://127.0.0.1:8002 \
 scripts/serve-single-node.sh stop
 
 # Candidate build, into candidate.json. Same checkpoint, tokenizer, context and probe.
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -707,7 +707,7 @@ run, not merged.
 | :-- | :-- | :-- |
 | Qwen3.8-Flash-Next | `crates/sparkflash-model-qwen4-exp/src/forward.rs`, `moe_forward` (the host reference forward; **wired**, test `the_reference_forward_can_record_routing_for_a_coverage_dump`), and the world-1 device arm's `crates/sparkflash-model-qwen4-exp/src/device/blocks.rs`, `DeviceSequence::mlp_branch` after the router launch (**wired**, `DeviceSequence::record_routing`) | the same host reference `moe_forward` (**wired**, test `the_reference_forward_can_record_a_monitor_dump`), and the world-1 device arm's `DeviceSequence::record_probe` after `moe_combine` (**wired**, sampling `branch` and each slot of `expert_accumulator`); the TP arm is named |
 | GLM-5.3-Flash (**the crate was deleted 2026-11-26; the recorder adapter now lives in the shared `sparkflash_model::numerics_recorder`, and the base's step calls it: coverage since `a394e423`, and version 4's monitor dumps come from the base too, [v4-producer-types.md](numerics/glm53/v4-producer-types.md)**) | the device arm's `the (deleted) GLM crate's src/device.rs`, `DeviceRank::combine_experts` after its combine kernel (**wired**, `DeviceRank::record_routing` reads the router's `expert_indices` back into `the (deleted) GLM crate's src/device/numerics.rs`, `record_routing`; the MTP draft passes `None` and records nothing); the host reference's `the (deleted) GLM crate's src/forward.rs`, `Moe::apply` — **named** | the device arm's `the (deleted) GLM crate's src/device.rs`, `combine_experts` after its combine kernel (**wired**, `DeviceRank::record_layer` and `the (deleted) GLM crate's src/device/numerics.rs`, sampling `partial` and each slot of `expert_out` on rank 0); the host reference's `Moe::apply` — **named** |
-| DeepSeek-V4.1-Flash | `crates/sparkflash-deepseek-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn` (the selected ids are already copied to the host at `moe_device.rs:643`) — **named** | `crates/sparkflash-deepseek-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn`'s routed combine — **named** |
+| DeepSeek-V4.1-Flash | `crates/sparkflash-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn` (the selected ids are already copied to the host at `moe_device.rs:643`) — **named** | `crates/sparkflash-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn`'s routed combine — **named** |
 
 The Qwen host reference is wired for **both** dumps and is covered by the two CPU tests named
 above; the cross-language test `the_dump_round_trips_through_the_python_monitor_command` writes a
@@ -777,7 +777,6 @@ first decode step is the probe, then the two judges):
 ```bash
 W=/home/allenh1/cluster-tests/$(date +%Y%m%dT%H%M)-numerics
 mkdir -p "$W"
-SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 \
 SPARKFLASH_CHECKPOINT="$QWEN_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$QWEN_TOKENIZER" \
 SPARKFLASH_CONTEXT=65536 \
@@ -819,7 +818,7 @@ JSON
 # Reference build: the tip with SPARKFLASH_DECODE_MMA=off, the tiled row GEMV (version 1's
 # arithmetic).
 SPARK_NODES="$GLM_NODES" SPARK_LOCAL_RANKS=0 \
-SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash \
+SPARKFLASH_SERVED_MODEL_NAME=zai-org/GLM-5.3-Flash \
 SPARKFLASH_CHECKPOINT="$GLM_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$GLM_TOKENIZER" \
 SPARKFLASH_CONVERTED_DIR="$GLM_CONVERTED_DIR" \
@@ -840,7 +839,7 @@ scripts/serve-four-node.sh stop
 # regenerate this pair on a build before the flip (18a76075) or one that states the body. Same nodes,
 # checkpoint, tokenizer, context and probe.
 SPARK_NODES="$GLM_NODES" SPARK_LOCAL_RANKS=0 \
-SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash \
+SPARKFLASH_SERVED_MODEL_NAME=zai-org/GLM-5.3-Flash \
 SPARKFLASH_CHECKPOINT="$GLM_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$GLM_TOKENIZER" \
 SPARKFLASH_CONVERTED_DIR="$GLM_CONVERTED_DIR" \
@@ -884,7 +883,7 @@ W=/home/allenh1/cluster-tests/$(date +%Y%m%dT%H%M)-glm53-coverage
 mkdir -p "$W"
 
 SPARK_NODES="$GLM_NODES" SPARK_LOCAL_RANKS=0 \
-SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash \
+SPARKFLASH_SERVED_MODEL_NAME=zai-org/GLM-5.3-Flash \
 SPARKFLASH_CHECKPOINT="$GLM_CHECKPOINT" \
 SPARKFLASH_TOKENIZER="$GLM_TOKENIZER" \
 SPARKFLASH_CONVERTED_DIR="$GLM_CONVERTED_DIR" \
@@ -934,8 +933,10 @@ python3 scripts/numerics.py capture --url http://127.0.0.1:8000 \
   --reference --floor /tmp/v2-floor.json --binary target/release/sparkflash --repo . \
   --out numerics/references/qwen38-tp4-sm121a-v2.json
 
-# The DeepSeek device path serves only greedy text.
-python3 scripts/numerics.py capture --url http://127.0.0.1:8000 --evidence text --out numerics/references/deepseek-v41-tp4-sm121a.json
+# DeepSeek's anchor: the release's own inference/model.py on the CPU, teacher-forced along a free
+# capture of the base (about 500 s a prompt).
+python3 scripts/deepseek-anchor.py SNAPSHOT free.json numerics/references/deepseek-v41-anchor.json \
+  --checkpoint-name DeepSeek-V4.1-Flash-1017
 
 # Check a server against its registered reference, bit for bit.
 python3 scripts/numerics.py check --url http://127.0.0.1:8000
@@ -979,14 +980,15 @@ ignored where they cannot be honoured:
   prompt, `n = 1`, greedy neutral sampling, no stop, and `max_tokens` absent or equal to its
   length; a sequence longer than the output ceiling or the context is refused, never cut. Only a
   driver that declares `forced_decoding` on the model card accepts it: the generic host driver and
-  the Qwen3.8 and GLM-5.3 TP drivers do, while the DeepSeek device path and the reference engine
-  refuse it.
+  the Qwen3.8 and GLM-5.3 TP drivers and the base's device path (DeepSeek included) do, while the
+  reference engine refuses it.
 
 ## 7. Where it stands
 
 Every served configuration below is registered at the version its entry names in
 [`numerics/registry.toml`](../numerics/registry.toml): Qwen3.8-Flash-Next version 3,
-GLM-5.3-Flash version 5, Inkling-2-Small version 3 and Dory1.0 version 2.
+GLM-5.3-Flash version 5, Inkling-2-Small version 3, Dory1.0 version 2 and DeepSeek-V4.1-Flash
+version 2.
 
 | Configuration | Evidence | Anchor | Distance from the anchor |
 | :-- | :-- | :-- | :-- |
@@ -996,7 +998,8 @@ GLM-5.3-Flash version 5, Inkling-2-Small version 3 and Dory1.0 version 2.
 | GLM-5.3-Flash, world 4 | logprobs | world 4, f32 latent cache | mean KL 1.7e-02, top-1 96.70% ([report](numerics/glm53/v1-e4m3-window.md)) |
 | GLM-5.3-Flash, world 4, version 4 (2026-11-28, on the base) | logprobs | world 4, f32 latent cache | mean KL 2.0e-02, top-1 96.60%; 97.89% and 2.85e-02 nat from version 3, rule 2's drift bar missed and recorded (D126; [report](numerics/glm53/v4-producer-types.md)) |
 | GLM-5.3-Flash, world 4, version 5 (2026-11-29, bulk prefill) | logprobs | world 4, f32 latent cache | top-1 97.01%, mean abs NLL 4.52e-02; 97.50% and 3.14e-02 nat from version 4, rule 2's drift bar missed and recorded (D132; [report](numerics/glm53/v5-bulk-prefill.md)) |
-| DeepSeek-V4.1-Flash, world 4 | text | none | not measurable: the path serves no logprobs |
+| GLM-5.3-Flash, world 4, version 6 (2026-12-06, tensor-core GEMV) | logprobs | world 4, f32 latent cache | top-1 97.22%, mean abs NLL 4.15e-02; 98.70% and 2.23e-02 nat from version 5, the NLL half of rule 2's drift bar missed and recorded (D234; [report](numerics/glm53/v6-tc-gemv.md)) |
+| DeepSeek-V4.1-Flash, world 4, version 2 (2026-12-08, official checkpoint) | logprobs | the release's own `inference/model.py` on the CPU | mean KL 1.1e-02, top-1 97.70%, mean abs NLL 3.69e-02 ([report](numerics/deepseek/v2-official-logprobs.md)) |
 
 What the round established:
 
@@ -1030,7 +1033,7 @@ What the round established:
   comparison of the resumed and whole prefills, can. Until it is fixed, DeepSeek's reference is the
   suite's first pass on a freshly booted server, so its check needs one too: the operator boots the
   server and runs `numerics.py check` before any other request, since the tool only takes `--url`.
-- **Qwen3.8's continued turns are the bits of cold ones (D68).** The host driver's prefix reuse
+- **Qwen3.8's continued turns are the bits of cold ones (D68: every Qwen3.8 forward on the tensor-core image).** The host driver's prefix reuse
   (D66) continues a chat turn from the sequence a worker kept and prefills only the new suffix.
   While Qwen3.8 decoded on its token kernels, the continued turn's history had been computed in
   different arithmetic from a cold prefill of the same transcript. On the suite, continued turns
@@ -1050,12 +1053,13 @@ compared", while the flag was false and named DeepSeek as the reason. That readi
 inability to serve logprobs a global veto. The intended reading is the one §4 states: one anchor
 per model, and a configuration is measured against its own model's anchor. The tool now enforces
 that. Qwen3.8 and GLM-5.3 have an anchor and a committed capture teacher-forced from it, so they
-are covered. DeepSeek is **exempt from the anchor requirement and from bumping**: its device path
-serves no logprobs, a text reference has no token ids to teacher-force, and §2 freezes its
-arithmetic until it has been measured under this policy. If a logprobs path for DeepSeek lands,
-the exemption ends with it, and an anchor capture would be the first requirement.
+are covered. DeepSeek was **exempt from the anchor requirement and from bumping** while its
+device path served no logprobs: a text reference has no token ids to teacher-force, and §2 froze
+its arithmetic until it had been measured under this policy. The base's device path now serves
+logprobs, and DeepSeek's version 2 ended the exemption with an anchor from the release's own
+reference forward (D257: DeepSeek's numerics held to the release's own `inference/model.py`).
 
-All four logprobs models now have an anchor and a committed teacher-forced capture, so the
+Every logprobs model now has an anchor and a committed teacher-forced capture, so the
 aggregate `anchor` flag is **true**; a true flag with an uncovered model still fails `ci`. The
 coverage and monitor evidence is per model (§5). Qwen3.8 has a `[[coverage]]` row — its swept
 dump reaches 24,494 of 24,576 slots (99.67%) at the declared 0.93 — and GLM-5.3 has a

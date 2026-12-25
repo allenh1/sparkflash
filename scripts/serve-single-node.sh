@@ -15,9 +15,8 @@
 
 # Single-node TP=1 serving launcher for model packs that bring their own arm.
 #
-# Qwen3.8-Flash-Next boots from its one rank file when SPARKFLASH_QWEN_CONVERTED_DIR names the
-# directory it was converted into, and from the Hugging Face checkpoint otherwise: no NCCL and no
-# SSH either way. This is the local counterpart of serve-four-node.sh.
+# A one-rank release (Qwen3.6 and Dory, on the dynamic engine) boots from its Hugging Face
+# checkpoint: no NCCL and no SSH. This is the local counterpart of serve-four-node.sh.
 #
 # Usage:
 #   scripts/serve-single-node.sh print     print the command (default; no network access)
@@ -26,22 +25,24 @@
 #   scripts/serve-single-node.sh status    report whether the server process is running
 #
 # Environment:
-#   SPARKFLASH_MODEL        pack id, e.g. qwen3.8-flash-next-nvfp4 (required)
+#   SPARKFLASH_SERVED_MODEL_NAME  the id the server answers as: adds --served-model-name. Unset,
+#                           it answers as the checkpoint's hub id. The checkpoint alone names the
+#                           weights, e.g. a Dory release (doc 11 S4, D231); every base release,
+#                           Qwen3.6 included, serves as a group: serve-four-node.sh with
+#                           SPARK_WORLD. SPARKFLASH_MODEL, which named the weights a second way,
+#                           is refused by name
 #   SPARKFLASH_CHECKPOINT   checkpoint directory (required to launch)
 #   SPARKFLASH_TOKENIZER    tokenizer.json path (required to launch)
-#   SPARKFLASH_CONTEXT      context window in tokens (default: the pack's default)
+#   SPARKFLASH_CONTEXT      context window in tokens (default: the model's default)
 #   SPARKFLASH_HTTP_BIND    listen address (default 127.0.0.1:8000)
 #   SPARKFLASH_BIN          binary (default <repo>/target/release/sparkflash)
 #   SPARKFLASH_LOG_ROOT     log and pid directory (default <repo>/target/serve-single)
-#   SPARKFLASH_QWEN_CONVERTED_DIR
-#                           directory holding rank-0-of-1.bin (optional; the checkpoint is read
-#                           per tensor without it). The launched server inherits it.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-print}"
 BIN="${SPARKFLASH_BIN:-$REPO_ROOT/target/release/sparkflash}"
-MODEL="${SPARKFLASH_MODEL:-}"
+SERVED_NAME="${SPARKFLASH_SERVED_MODEL_NAME:-}"
 CHECKPOINT="${SPARKFLASH_CHECKPOINT:-}"
 TOKENIZER="${SPARKFLASH_TOKENIZER:-}"
 CONTEXT="${SPARKFLASH_CONTEXT:-}"
@@ -53,6 +54,8 @@ LOG="$STATE_DIR/rank0.log"
 
 die() { printf 'serve-single-node: %s\n' "$*" >&2; exit 1; }
 
+[ -z "${SPARKFLASH_MODEL:-}" ] || die "SPARKFLASH_MODEL is retired: SPARKFLASH_CHECKPOINT names the weights and SPARKFLASH_SERVED_MODEL_NAME the id they answer as; unset it"
+
 running_pid() {
     [ -s "$PIDFILE" ] || return 1
     local pid
@@ -61,20 +64,19 @@ running_pid() {
 }
 
 command_line() {
-    printf '%s serve --model %s --checkpoint %s --tokenizer %s --bind %s' \
-        "$BIN" "$MODEL" "$CHECKPOINT" "$TOKENIZER" "$HTTP_BIND"
+    printf '%s serve --checkpoint %s --tokenizer %s --bind %s' \
+        "$BIN" "$CHECKPOINT" "$TOKENIZER" "$HTTP_BIND"
+    [ -z "$SERVED_NAME" ] || printf ' --served-model-name %q' "$SERVED_NAME"
     [ -z "$CONTEXT" ] || printf ' --context %s' "$CONTEXT"
 }
 
 case "$MODE" in
     print)
-        [ -n "$MODEL" ] || die "SPARKFLASH_MODEL is required"
         [ -n "$CHECKPOINT" ] || die "SPARKFLASH_CHECKPOINT is required"
         [ -n "$TOKENIZER" ] || die "SPARKFLASH_TOKENIZER is required"
         printf 'serve-single-node: %s\n' "$(command_line)"
         ;;
     launch)
-        [ -n "$MODEL" ] || die "SPARKFLASH_MODEL is required"
         [ -n "$CHECKPOINT" ] || die "SPARKFLASH_CHECKPOINT is required"
         [ -n "$TOKENIZER" ] || die "SPARKFLASH_TOKENIZER is required"
         [ -x "$BIN" ] || die "local binary $BIN is not executable; run scripts/setup.sh first"
@@ -84,7 +86,8 @@ case "$MODE" in
         fi
         mkdir -p "$STATE_DIR"
         cd "$REPO_ROOT"
-        args=(serve --model "$MODEL" --checkpoint "$CHECKPOINT" --tokenizer "$TOKENIZER" --bind "$HTTP_BIND")
+        args=(serve --checkpoint "$CHECKPOINT" --tokenizer "$TOKENIZER" --bind "$HTTP_BIND")
+        [ -z "$SERVED_NAME" ] || args+=(--served-model-name "$SERVED_NAME")
         [ -z "$CONTEXT" ] || args+=(--context "$CONTEXT")
         # Detached from the web job, so the job can finish and the server keeps serving.
         nohup "$BIN" "${args[@]}" >"$LOG" 2>&1 </dev/null &

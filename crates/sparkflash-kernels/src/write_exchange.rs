@@ -101,6 +101,28 @@ pub struct Round {
     pub length_ring: u64,
 }
 
+pub use crate::cuda_driver::ExchangeFence;
+
+impl Round {
+    /// Builds the arrival-poll descriptor watched by `opt_rows_prefetch_l2` for this round.
+    #[must_use]
+    pub fn fence(&self, rank: usize, world: usize) -> ExchangeFence {
+        let flags = (world * self.rails as usize).min(KERNEL_FLAG_LANES);
+        let mut poll_mask = 0u32;
+        for lane in 0..flags {
+            if lane % world != rank {
+                poll_mask |= 1u32 << lane;
+            }
+        }
+        ExchangeFence {
+            control: self.control,
+            seq: self.seq,
+            poll_mask,
+            abort_idx: (world * self.rails as usize + 1) as u32,
+        }
+    }
+}
+
 /// Everything one process needs to run the exchange, kept together so the registration outlives
 /// the exchange that points at it.
 pub struct ExchangeState {

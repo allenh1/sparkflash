@@ -182,6 +182,10 @@ const IGNORABLE: &[(&str, &str)] = &[
         "the Transformers release that serialized the file; it describes the writer, not the model",
     ),
     (
+        "_from_model_config",
+        "Transformers' marker that a generation config was derived from config.json; it names the writer's path, not a model fact",
+    ),
+    (
         "torch_dtype",
         "a producer dtype hint for newly allocated tensors; stored formats come from the quantization block and the tensor index",
     ),
@@ -482,9 +486,7 @@ mod tests {
     const CARRIED: &[(&str, &str)] = &[
         (
             "DeepSeek-V4.1-Flash",
-            include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         ),
         (
             "GLM-5.3-Flash",

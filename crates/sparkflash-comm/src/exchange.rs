@@ -210,6 +210,77 @@ pub(crate) fn all_gather(
     outcome.and(finished)
 }
 
+/// Runs a scatter: rank `root`'s `parts` holds one segment of out.len() elements per rank, in
+/// ascending rank order, and every rank's `out` ends with its own. Only the root sends, and each
+/// peer receives its own segment alone; a rank other than the root passes no parts.
+///
+/// # Errors
+/// Returns CommError::RankOutOfRange, CommError::InvalidLayout when the root's parts are not
+/// world_size * out.len() elements or a peer passes any, and any transport error below that.
+pub(crate) fn scatter(
+    exchange: &mut dyn Exchange,
+    rank: usize,
+    root: usize,
+    parts: &[u16],
+    out: &mut [u16],
+    seq: u64,
+    world_size: usize,
+) -> Result<(), CommError> {
+    for rank in [rank, root] {
+        if rank >= world_size {
+            return Err(CommError::RankOutOfRange { rank, world_size });
+        }
+    }
+    let segment = out.len();
+    let want = if rank == root {
+        world_size.checked_mul(segment).ok_or_else(|| {
+            CommError::InvalidLayout(format!(
+                "{world_size} segments of {segment} elements overflow the parts' length"
+            ))
+        })?
+    } else {
+        0
+    };
+    if parts.len() != want {
+        return Err(CommError::InvalidLayout(format!(
+            "scatter parts on rank {rank} have {} elements, not {want} (the root's {world_size} \
+             segments of {segment}; none elsewhere)",
+            parts.len()
+        )));
+    }
+    let tag = ExchangeTag {
+        seq,
+        kind: ExchangeKind::Gather,
+        phase: 0,
+    };
+    let expected: Vec<(usize, usize)> = if rank == root {
+        Vec::new()
+    } else {
+        vec![(root, segment)]
+    };
+    let outcome = (|| -> Result<(), CommError> {
+        exchange.prepare(tag, &expected)?;
+        if rank == root {
+            for peer in (0..world_size).filter(|peer| *peer != rank) {
+                exchange.send(
+                    peer,
+                    0..segment,
+                    &parts[peer * segment..(peer + 1) * segment],
+                )?;
+            }
+            out.copy_from_slice(&parts[rank * segment..(rank + 1) * segment]);
+        }
+        let received = exchange.collect(&expected)?;
+        validate_received(&expected, &received)?;
+        if let Some(frame) = received.first() {
+            out.copy_from_slice(&frame.payload);
+        }
+        Ok(())
+    })();
+    let finished = exchange.finish();
+    outcome.and(finished)
+}
+
 /// One-shot schedule: all-to-all raw payloads, then a local canonical reduction.
 fn reduce_one_shot(
     exchange: &mut dyn Exchange,

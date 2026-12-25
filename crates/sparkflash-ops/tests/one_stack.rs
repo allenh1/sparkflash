@@ -88,9 +88,6 @@ fn no_model_crate_owns_cuda_or_a_kernel_build_script() {
     }
 }
 
-/// The one model crate another may depend on: the shared dense host.
-const SHARED_HOST: &str = "sparkflash-model-dense";
-
 #[test]
 fn no_model_crate_depends_on_another_model_crate() {
     let root = workspace_root();
@@ -105,9 +102,7 @@ fn no_model_crate_depends_on_another_model_crate() {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            // The shared dense host is the base a family's own parts plug into
-            // (`sparkflash onboard --emit` writes a crate on it), not a peer arm.
-            if other_name == name || other_name == SHARED_HOST {
+            if other_name == name {
                 continue;
             }
             assert!(
@@ -176,9 +171,7 @@ fn the_vision_stack_parts_match_the_plan_and_the_declared_set() {
     for (name, config) in [
         (
             "deepseek",
-            include_str!(
-                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
-            ),
+            include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
         ),
         (
             "glm",
@@ -307,6 +300,12 @@ fn the_scan_agrees_with_the_plan_on_every_released_config() {
 
     for path in configs {
         let config = std::fs::read_to_string(&path).expect("a released config");
+        // A drafter's release is not a servable checkpoint (the plan refuses it by name and
+        // points at its target); the target's own config is the one checked here.
+        let document: serde_json::Value = serde_json::from_str(&config).expect("JSON");
+        if sparkflash_model::drafters::note(&document).is_some() {
+            continue;
+        }
         let plan = EnginePlan::from_json(&config, Target::Sm121, 1, 0)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let report = scan(ScanInputs {
@@ -540,6 +539,43 @@ fn the_ops_crate_is_a_workspace_member() {
     assert!(manifest.contains("\"crates/sparkflash-ops\""));
 }
 
+/// Doc 11 P6: no prompt codec spells a model's turn markers. A checkpoint's prompt is its own chat
+/// template or a built-in format its layout names; the only built-in ChatML format is the
+/// segment protocol (`chatml_segments.rs`, over `qwen_codec.rs`'s tokenizer). The reply formats
+/// (`reply/`) are named formats that read a reply's markers, DeepSeek's DSML lives in its own
+/// crate, and Dory renders its own template (D172: Dory stays as it is). Test modules may spell any marker.
+#[test]
+fn no_codec_spells_a_models_turn_markers() {
+    const MARKERS: [&str; 3] = ["<|im_start|>", "[gMASK]", "<|message_"];
+    const FORMATS: [&str; 2] = ["chatml_segments.rs", "qwen_codec.rs"];
+    let api = workspace_root().join("crates/sparkflash-api/src");
+    let mut found = Vec::new();
+    let mut stack = vec![api.clone()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(&directory)
+            .expect("api source tree")
+            .filter_map(Result::ok)
+        {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "reply" {
+                    stack.push(path);
+                }
+            } else if name.ends_with(".rs") && !FORMATS.contains(&name.as_str()) {
+                let source = std::fs::read_to_string(&path).expect("source");
+                let served = source.split("#[cfg(test)]").next().unwrap_or_default();
+                for marker in MARKERS {
+                    if served.contains(marker) {
+                        found.push(format!("{} spells {marker}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
 /// The CLI source-line ratchet.
 ///
 /// Phase 4 moved DeepSeek's device forward out of the CLI and set the gate at 30k. Phase 5's
@@ -581,15 +617,19 @@ fn the_ops_crate_is_a_workspace_member() {
 /// (`serve/inkling_group.rs`, 76) and the group options, the group branches of the dynamic route,
 /// and the plan-ordered converter's branches. The tree measured 34,464 after the crate was
 /// deleted, so the gate is one above that.
-/// The Qwen and Inkling dense and device arms then added 282 lines back: their group openers,
-/// the dense route's plan selection and the drafting switch live in the CLI. The tree measured
-/// 34,747, so the gate is one above that. The move owed is the group openers into
-/// `sparkflash-serve`, where the four-rank host driver already lives; the gate falls with it.
-/// The logprobs request from #87 that the collapsed tree had dropped took one more: the tree
-/// measured 34,748. The FP8 release's own profile took two more (the pack test now checks a pack
-/// against its weights' arm, which is what admits a two-release family): the tree measured
-/// 34,750, so the gate is one above that.
-const CLI_SOURCE_LINE_LIMIT: usize = 34_751;
+/// Milestone 6 (2026-12-06) took the arm and model tables out of the CLI with the rest of the
+/// serving dispatch (S2b to S6: `sparkflash arms` and `sparkflash onboard` read the layouts'
+/// releases): the tree measured 32,980 at S6, so the gate is one above that.
+/// The DeepSeek decode work up to D1-D4 (2026-12-09) measured 33,049: the served paths' arithmetic
+/// moved into the CLI's serve dispatch (`serve/sampling.rs`, `tp4_chain.rs`,
+/// `serve/dynamic_host.rs` and the DeepSeek arms' option plumbing), 71 lines over the S6 tree, so
+/// the gate is one above that measurement.
+/// The host-gate commit (e56d85ea) then added four lines the same measurement missed: the clippy
+/// lints it cleared in `onboard.rs` and `serve/derived_checkpoints.rs` are text, not logic, and
+/// they landed after 33,049 was counted. The tree measures 33,053, so the gate is one above that.
+/// The milestone 6/7 serving work then grew the CLI's serve dispatch (the deployment and KV-pool
+/// wiring) to 33,135 lines, so the gate is one above that measurement.
+const CLI_SOURCE_LINE_LIMIT: usize = 33_136;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
@@ -622,7 +662,7 @@ fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
         "DeepSeek's device forward is still in sparkflash-cli"
     );
     assert!(
-        root.join("crates/sparkflash-deepseek-forward/src/tp4_forward.rs")
+        root.join("crates/sparkflash-forward/src/tp4_forward.rs")
             .is_file(),
         "the DeepSeek device forward crate is missing"
     );
@@ -635,7 +675,7 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
     use sparkflash_ops::scan::{ScanInputs, scan};
 
     const DEEPSEEK: &str =
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
     const INKLING: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
@@ -823,4 +863,483 @@ fn kernel_files_symbols_and_images_name_no_more_model_families_than_before() {
             "{family} has no row in MODEL_NAMED_KERNELS"
         );
     }
+}
+
+/// The served part of a Rust source: everything before its first `#[cfg(test)]`.
+fn served_part(source: &str) -> &str {
+    source.split("#[cfg(test)]").next().unwrap_or_default()
+}
+
+/// Every `.rs` file under `directory`, recursively.
+fn rust_sources(directory: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_sources(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Doc 11 V3: the image path spells no model's geometry, normalisation or placeholder. They are
+/// the release's (its processor documents, or its layout's `[image]` section), and the kernels
+/// read the normalisation from the host's table (V1e). Test modules may spell any of them.
+#[test]
+fn no_image_geometry_or_normalisation_in_rust() {
+    const SPELLINGS: [&str; 12] = [
+        "0.48145466",
+        "0.481_454_66",
+        "0.26862954",
+        "0.268_629_54",
+        "127.5",
+        "127.0 / 255",
+        "295_936",
+        "295936",
+        "129_264",
+        "129264",
+        "Geometry::V41",
+        "0.003_921",
+    ];
+    let root = workspace_root();
+    let mut files = Vec::new();
+    rust_sources(&root.join("crates/sparkflash-vision/src"), &mut files);
+    for file in [
+        "crates/sparkflash-api/src/vision.rs",
+        "crates/sparkflash-forward/src/tp4_forward/vision.rs",
+        "crates/sparkflash-model/src/image_processor.rs",
+        "crates/sparkflash-kernels/src/vision_tower.rs",
+        "crates/sparkflash-kernels/src/glm_tower.rs",
+        "crates/sparkflash-kernels/src/qwen_tower.rs",
+        "crates/sparkflash-kernels/src/inkling_tower.rs",
+    ] {
+        files.push(root.join(file));
+    }
+    let mut found = Vec::new();
+    for path in &files {
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        for spelling in SPELLINGS {
+            if served_part(&source).contains(spelling) {
+                found.push(format!("{} spells {spelling}", path.display()));
+            }
+        }
+    }
+    assert!(files.len() > 10, "the scan reads the vision tree");
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Doc 11 V3: the per-family image front ends are gone; one front end
+/// (`sparkflash_vision::front_end`) serves every release.
+#[test]
+fn no_family_named_vision_modules() {
+    const NAMES: [&str; 3] = ["glm_vision", "qwen_vision", "inkling_vision"];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(workspace_root().join("crates"))
+        .expect("the workspace has a crates directory")
+        .filter_map(Result::ok)
+    {
+        rust_sources(&entry.path().join("src"), &mut files);
+    }
+    let mut found = Vec::new();
+    for path in &files {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        if NAMES.contains(&stem) {
+            found.push(format!("{} is a family's front end", path.display()));
+        }
+        let source = std::fs::read_to_string(path).expect("source");
+        for name in NAMES {
+            if source.contains(&format!("mod {name}")) {
+                found.push(format!("{} declares mod {name}", path.display()));
+            }
+        }
+        if source.contains("V41Vision") {
+            found.push(format!("{} names V41Vision", path.display()));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Doc 11 V3: every shipped layout with a vision stack states its image processor, so a release
+/// that ships no processor document still has one to serve from.
+#[test]
+fn every_vision_layout_has_an_image_section() {
+    let directory = workspace_root().join("models/layouts");
+    let mut vision = 0;
+    for entry in std::fs::read_dir(&directory)
+        .expect("models/layouts")
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "toml") {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(&path).expect("layout");
+        let layout = sparkflash_model::layout::Layout::parse(&name, &text)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        if layout.stacks.contains_key("vision") {
+            vision += 1;
+            assert!(
+                layout.image.is_some(),
+                "{name} has a vision stack and no [image]"
+            );
+        }
+    }
+    assert!(
+        vision >= 7,
+        "the shipped vision layouts are read ({vision})"
+    );
+}
+
+// Doc 11 S6: section 2's rules as tests. Each scans the served Rust of every crate (`src/` and
+// `build.rs`; not `tests/`, `benches/` or `examples/`, not a file's test module, not a `//` line)
+// and holds an allow-list that only shrinks: each entry is a file and how many it may hold, so a
+// new one anywhere fails, and so does an entry that has fallen (lower it in the same change).
+// The base's crates (`sparkflash-engine`, `sparkflash-forward`) are allowed
+// what they hold until N renames them; Dory's crate, and the one check that hands Dory's family
+// to it, are the exception Q2 keeps.
+
+/// A Rust source without its test module and its `//` lines: the code a build serves from.
+fn served_code(source: &str) -> String {
+    let mut end = source.len();
+    let mut from = 0;
+    while let Some(at) = source[from..].find("#[cfg(test)]") {
+        let start = from + at;
+        let rest = source[start + "#[cfg(test)]".len()..].trim_start();
+        let rest = rest.strip_prefix("pub(crate) ").unwrap_or(rest);
+        let rest = rest.strip_prefix("pub ").unwrap_or(rest);
+        let line = rest.lines().next().unwrap_or_default();
+        if line.starts_with("mod ") && line.trim_end().ends_with('{') {
+            end = start;
+            break;
+        }
+        from = start + 1;
+    }
+    source[..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The string literals of `code` (plain and raw), as written between their quotes.
+fn string_literals(code: &str) -> Vec<String> {
+    let characters: Vec<char> = code.chars().collect();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\'' {
+            // A character literal (`'"'`, `'\''`) is not a string's quote; a lifetime has no
+            // closing quote within three characters and is stepped over.
+            if characters.get(index + 2) == Some(&'\'') {
+                index += 3;
+                continue;
+            }
+            if characters.get(index + 1) == Some(&'\\') && characters.get(index + 3) == Some(&'\'')
+            {
+                index += 4;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        let raw = character == 'r'
+            && (index == 0
+                || !characters[index - 1].is_alphanumeric() && characters[index - 1] != '_');
+        if raw {
+            let mut hashes = 0;
+            let mut cursor = index + 1;
+            while characters.get(cursor) == Some(&'#') {
+                hashes += 1;
+                cursor += 1;
+            }
+            if characters.get(cursor) == Some(&'"') {
+                let close: String = std::iter::once('"')
+                    .chain(std::iter::repeat_n('#', hashes))
+                    .collect();
+                let body: String = characters[cursor + 1..].iter().collect();
+                let length = body.find(&close).unwrap_or(body.len());
+                out.push(body[..length].to_owned());
+                index = cursor + 1 + body[..length].chars().count() + close.chars().count();
+                continue;
+            }
+        }
+        if character == '"' {
+            let mut literal = String::new();
+            let mut cursor = index + 1;
+            while cursor < characters.len() && characters[cursor] != '"' {
+                if characters[cursor] == '\\' {
+                    literal.push(characters[cursor]);
+                    cursor += 1;
+                }
+                if let Some(next) = characters.get(cursor) {
+                    literal.push(*next);
+                }
+                cursor += 1;
+            }
+            out.push(literal);
+            index = cursor + 1;
+            continue;
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Every served Rust file of the workspace, by its path from the workspace root, with its
+/// served code.
+fn served_sources() -> Vec<(String, String)> {
+    fn walk(directory: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !matches!(name.as_str(), "tests" | "benches" | "examples" | "target") {
+                    walk(&path, out);
+                }
+            } else if name.ends_with(".rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = workspace_root();
+    let mut files = Vec::new();
+    walk(&root.join("crates"), &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let source = std::fs::read_to_string(&path).expect("a Rust source");
+            let relative = path
+                .strip_prefix(&root)
+                .expect("under the workspace")
+                .to_string_lossy()
+                .into_owned();
+            (relative, served_code(&source))
+        })
+        .collect()
+}
+
+/// Holds `found` (a file and what it holds, one entry an occurrence) to `allowed` (a file and how
+/// many it may hold): no file outside the list, and no file above or below its count.
+fn hold_to_allow_list(rule: &str, found: &[(String, String)], allowed: &[(&str, usize)]) {
+    let mut counts: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for (file, what) in found {
+        counts.entry(file.as_str()).or_default().push(what.as_str());
+    }
+    let mut failures = Vec::new();
+    for (file, whats) in &counts {
+        match allowed.iter().find(|(name, _)| name == file) {
+            None => failures.push(format!("{file} holds {whats:?}, and no entry allows it")),
+            Some((_, count)) if *count < whats.len() => {
+                failures.push(format!(
+                    "{file} holds {} ({whats:?}), above its {count}",
+                    whats.len()
+                ));
+            }
+            _ => {}
+        }
+    }
+    for (file, count) in allowed {
+        let held = counts.get(file).map_or(0, Vec::len);
+        if held < *count {
+            failures.push(format!(
+                "{file} holds {held}, below its entry's {count}: lower the entry (the list only \
+                 shrinks)"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{rule}:\n{}", failures.join("\n"));
+}
+
+/// Rule: no crate is named for a model. Dory's crate stays its own (Q2); the base's crates lost
+/// DeepSeek's name in N.
+#[test]
+fn no_crate_is_named_for_a_model() {
+    const ALLOWED: [&str; 1] = ["sparkflash-model-dory"];
+    let families = model_families();
+    let mut named: Vec<String> = std::fs::read_dir(workspace_root().join("crates"))
+        .expect("the workspace has a crates directory")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            families
+                .iter()
+                .any(|family| lower.contains(family.as_str()))
+        })
+        .collect();
+    named.sort();
+    assert_eq!(named, ALLOWED, "the crates named for a model");
+}
+
+/// Rule: no `model_type` is compared or spelled outside the layout reader. A family's serving
+/// facts are its layout's; the Rust that reads a checkpoint holds no family's name. The match is
+/// on the spelling, any case, so a label (`"Dory"`) counts as its family.
+#[test]
+fn no_model_type_is_spelled_outside_the_layout_reader() {
+    const ALLOWED: [(&str, usize); 5] = [
+        // DeepSeek's own reader, until N.
+        ("crates/sparkflash-engine/src/config.rs", 3),
+        // Dory's crate (Q2).
+        ("crates/sparkflash-model-dory/src/config.rs", 2),
+        ("crates/sparkflash-model-dory/src/device.rs", 1),
+        ("crates/sparkflash-model-dory/src/recurrence.rs", 1),
+        // S2's one check, which hands Dory's family to its crate (`dynamic_device_arm`).
+        ("crates/sparkflash-ops/src/parts.rs", 1),
+    ];
+    let mut types: Vec<String> = sparkflash_model::layout::Serving::releases()
+        .iter()
+        .map(|serving| serving.model_type.to_lowercase())
+        .collect();
+    assert!(types.len() >= 7, "the shipped layouts' families: {types:?}");
+    types.sort();
+    types.dedup();
+    let mut found = Vec::new();
+    for (file, code) in served_sources() {
+        for literal in string_literals(&code) {
+            let lower = literal.to_lowercase();
+            let family = lower
+                .strip_suffix("_text")
+                .or_else(|| lower.strip_suffix("_vision"))
+                .unwrap_or(&lower);
+            if types.iter().any(|known| known == family) {
+                found.push((file.clone(), literal));
+            }
+        }
+    }
+    hold_to_allow_list("model_type spellings", &found, &ALLOWED);
+}
+
+/// Rule: no serving table or route is left. `ARMS`, `MODELS`, `ARM_LEDGERS` and `TYPED_PACKS`
+/// were the per-model tables, and `Route::{Base, Pack, Dynamic, Crate}` the dispatch between the
+/// serve paths; one construction serves every release. (`Route` in the projection, tiled and
+/// drafter code names a kernel choice, not a serve path.)
+#[test]
+fn no_serving_table_or_route_symbol_is_left() {
+    const SYMBOLS: [&str; 4] = ["ARMS", "MODELS", "ARM_LEDGERS", "TYPED_PACKS"];
+    const ROUTES: [&str; 4] = [
+        "Route::Base",
+        "Route::Pack",
+        "Route::Dynamic",
+        "Route::Crate",
+    ];
+    let mut found = Vec::new();
+    for (file, code) in served_sources() {
+        let words: Vec<&str> = code
+            .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .collect();
+        for symbol in SYMBOLS {
+            if words.contains(&symbol) {
+                found.push(format!("{file} names {symbol}"));
+            }
+        }
+        for route in ROUTES {
+            let at = code.match_indices(route).any(|(index, _)| {
+                let word_start = !code[..index]
+                    .ends_with(|character: char| character.is_alphanumeric() || character == '_');
+                word_start
+                    && !code[index + route.len()..].starts_with(|character: char| {
+                        character.is_alphanumeric() || character == '_'
+                    })
+            });
+            if at {
+                found.push(format!("{file} names {route}"));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Rule: no per-model environment name outside `REFUSED_ENV`. A setting is the profile's, under
+/// one shared name; a family's old name is only ever refused, by name, with its replacement (and
+/// any other name under a deleted crate's prefix, `RETIRED_PREFIXES`, refused as unread).
+#[test]
+fn no_per_model_environment_name_outside_the_refusals() {
+    const FAMILIES: [&str; 8] = [
+        "DEEPSEEK", "DSV4", "V41", "GLM", "INKLING", "QWEN", "DORY", "LAGUNA",
+    ];
+    const ALLOWED: [(&str, usize); 2] = [
+        // Dory's cubin image, which its crate's device arm opens (Q2).
+        ("crates/sparkflash-kernels/build.rs", 1),
+        ("crates/sparkflash-kernels/src/images.rs", 1),
+    ];
+    let refused: Vec<&str> = sparkflash_model::profile::REFUSED_ENV
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    let mut found = Vec::new();
+    for (file, code) in served_sources() {
+        for literal in string_literals(&code) {
+            let Some(rest) = literal.strip_prefix("SPARKFLASH_") else {
+                continue;
+            };
+            if !literal.chars().all(|character| {
+                character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+            }) || !FAMILIES.iter().any(|family| rest.starts_with(family))
+            {
+                continue;
+            }
+            let refusal = file == "crates/sparkflash-model/src/profile.rs"
+                && (refused.contains(&literal.as_str())
+                    || sparkflash_model::profile::RETIRED_PREFIXES.contains(&literal.as_str()));
+            if !refusal {
+                found.push((file.clone(), literal));
+            }
+        }
+    }
+    hold_to_allow_list("per-model environment names", &found, &ALLOWED);
+}
+
+/// Rule: no hard-coded token spelling outside a dialect. A prompt's markers are its template's or
+/// a named built-in format's; a reply's are a named reply format's. The reasoning block's two
+/// spellings are stated once, in the model crate's prompt module.
+#[test]
+fn no_token_spelling_outside_a_dialect() {
+    const ALLOWED: [(&str, usize); 9] = [
+        // The ChatML segment protocol's tokenizer (P6).
+        ("crates/sparkflash-api/src/qwen_codec.rs", 10),
+        // The named reply formats: DeepSeek's DSML and the typed-message format.
+        ("crates/sparkflash-api/src/reply/dsml.rs", 4),
+        ("crates/sparkflash-api/src/reply/typed_messages.rs", 17),
+        // The structured-output vocabulary leaves a fullwidth-bar control token out by its form.
+        ("crates/sparkflash-api/src/vocab.rs", 1),
+        // The reasoning block's open and close, stated once.
+        ("crates/sparkflash-model/src/prompt.rs", 2),
+        // DeepSeek's encoder, until N.
+        ("crates/sparkflash-engine/src/encoding/case.rs", 1),
+        ("crates/sparkflash-engine/src/encoding/render.rs", 7),
+        // Dory renders its own template (D172: Dory stays as it is).
+        ("crates/sparkflash-model-dory/src/prompt.rs", 4),
+        ("crates/sparkflash-api/src/chatml_segments.rs", 0),
+    ];
+    let spells_a_token = |literal: &str| {
+        let bar = literal
+            .find("<|")
+            .is_some_and(|open| literal[open + 2..].contains("|>"));
+        bar || literal.contains("<\u{ff5c}")
+            || literal.contains("[gMASK]")
+            || literal.contains("<think>")
+            || literal.contains("</think>")
+    };
+    let mut found = Vec::new();
+    for (file, code) in served_sources() {
+        for literal in string_literals(&code) {
+            if spells_a_token(&literal) {
+                found.push((file.clone(), literal));
+            }
+        }
+    }
+    hold_to_allow_list("token spellings", &found, &ALLOWED);
 }

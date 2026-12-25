@@ -21,8 +21,9 @@
 //! position grid's resampling and the axial rope's tables (doc 09 I).
 //!
 //! The processor does not resize. It pads the right and bottom edges to a multiple of the cell
-//! (the patch times the merge) with the sample [PAD_SAMPLE] on the 0-255 scale, normalises every
-//! sample to `(x - 127.5) / 127.5` and cuts one cell per language-model token, in raster order.
+//! (the patch times the merge) and cuts one cell per language-model token, in raster order; the
+//! pad sample and the normalisation are the layout's (`models/layouts/inkling2.toml`), applied on
+//! the device through the host's sample table (doc 11 V1e).
 //! The embedding flattens a patch as (row, column, channel) and keeps the patches in merge-block
 //! order ([patch_position]); it adds the learned square position grid resampled bilinearly to the
 //! patch grid ([interpolate_positions]). The rope's interleaved pairs turn with the patch's column
@@ -31,9 +32,7 @@
 //!
 //! The patch and merge are the release's (`vision_config.native_patch_size` and
 //! `adapter_merge_size`, read by `sparkflash_model::VisionGeometry`), so every function takes
-//! them as [Cells]; what stays here is the processor's own arithmetic. The model's cast of
-//! `pixel_values` to bf16 is the tower's, not the processor's, so [patchify] answers the f32
-//! samples and the tower rounds them.
+//! them as [Cells]; what stays here is the processor's own geometry.
 
 /// The most image tokens one image may make.
 ///
@@ -42,9 +41,6 @@
 /// The tower's attention is quadratic in the image's patches, which is what the cap bounds; an
 /// image over it is refused with the way to send it, never shrunk behind the client's back.
 pub const MAX_MERGED_TOKENS: usize = 8_192;
-/// The sample the processor pads the right and bottom edges with, on the 0-255 scale.
-pub const PAD_SAMPLE: f32 = -1.0;
-
 /// The release's patch side and merge: one language-model token covers `patch * merge` pixels a
 /// side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,56 +107,6 @@ pub fn patch_position(index: usize, grid_w: usize, merge: usize) -> (usize, usiz
         (cell / cells_w) * merge + inner / merge,
         (cell % cells_w) * merge + inner % merge,
     )
-}
-
-/// The processor's normalisation of one sample, in f32: rescale by 1/255, then mean and standard
-/// deviation 0.5, which the processor fuses into `(x - 127.5) / 127.5`.
-#[must_use]
-pub fn normalize_sample(sample: f32) -> f32 {
-    (sample - 127.5) / 127.5
-}
-
-/// The patches of an RGB canvas (`height * width * 3` bytes, rows top to bottom), as the
-/// processor and the embedding cut them: `[patches][3 p^2]` in merge-block order, each patch's
-/// samples in (row, column, channel) order and normalised, the padding [PAD_SAMPLE]'s. Returns
-/// the patches and the grid.
-///
-/// # Errors
-/// A canvas of the wrong length, or one [Cells::grid] refuses.
-pub fn patchify(
-    rgb: &[u8],
-    height: usize,
-    width: usize,
-    cells: Cells,
-) -> Result<(Vec<f32>, usize, usize), String> {
-    if rgb.len() != height * width * 3 {
-        return Err(format!(
-            "a {width}x{height} canvas is {} bytes, not {}",
-            rgb.len(),
-            height * width * 3
-        ));
-    }
-    let (grid_h, grid_w) = cells.grid(height, width)?;
-    let Cells { patch, merge } = cells;
-    let features = cells.patch_values();
-    let pad = normalize_sample(PAD_SAMPLE);
-    let mut out = vec![0f32; grid_h * grid_w * features];
-    for (index, values) in out.chunks_exact_mut(features).enumerate() {
-        let (row, column) = patch_position(index, grid_w, merge);
-        for py in 0..patch {
-            for px in 0..patch {
-                let (y, x) = (row * patch + py, column * patch + px);
-                for channel in 0..3 {
-                    values[(py * patch + px) * 3 + channel] = if y < height && x < width {
-                        normalize_sample(f32::from(rgb[(y * width + x) * 3 + channel]))
-                    } else {
-                        pad
-                    };
-                }
-            }
-        }
-    }
-    Ok((out, grid_h, grid_w))
 }
 
 /// The two bilinear taps of position `index` on an axis of `size` patches, into a `side`-long
@@ -276,38 +222,6 @@ mod tests {
             ]
         );
         assert_eq!(patch_position(12, 6, 2), (2, 0));
-    }
-
-    /// Each patch is (row, column, channel) samples, and the padding is the -1 sample.
-    #[test]
-    fn patchify_lays_samples_out_as_the_processor_does() {
-        let cells = Cells {
-            patch: 2,
-            ..RELEASED
-        };
-        // A 3 x 5 image (cell 4): one cell row, two cell columns, padded to 4 x 8.
-        let (height, width) = (3, 5);
-        let rgb: Vec<u8> = (0..height * width * 3).map(|index| index as u8).collect();
-        let (pixels, grid_h, grid_w) = patchify(&rgb, height, width, cells).expect("patchify");
-        assert_eq!((grid_h, grid_w), (2, 4));
-        let features = 12;
-        let sample = |y: usize, x: usize, c: usize| {
-            normalize_sample(f32::from(rgb[(y * width + x) * 3 + c]))
-        };
-        let pad = normalize_sample(PAD_SAMPLE);
-        // Patch 0 is rows 0-1, columns 0-1; its sample 5 is (row 0, column 1, channel 2).
-        assert_eq!(pixels[5], sample(0, 1, 2));
-        // Patch 2 is rows 2-3, columns 0-1: row 3 is padding.
-        let patch2 = &pixels[2 * features..3 * features];
-        assert_eq!(patch2[0], sample(2, 0, 0));
-        assert_eq!(patch2[6], pad);
-        // Patch 5 is rows 0-1, columns 6-7 - wholly right of the image.
-        assert!(
-            pixels[5 * features..6 * features]
-                .iter()
-                .all(|value| *value == pad)
-        );
-        assert_eq!(pad, -128.5 / 127.5);
     }
 
     /// At the table's own size the resampling is the identity; off it, the taps are clamped.

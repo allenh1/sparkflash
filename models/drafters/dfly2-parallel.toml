@@ -1,0 +1,13 @@
+# A DFly2 drafter that drafts its block in one parallel pass with the target's own MLA, in the
+# place of the released stack's DSpark block. Its document copies the target's model_type and
+# text_config.
+schema = 1
+id = "dfly2-parallel"
+kind = "dfly2"
+stack = "released"
+doc = "docs/models/ds41-dfly2-b6.md"
+
+[match]
+architectures = ["DFlyDeepseekV41DraftModel"]
+model_types = ["deepseek_v41"]
+text_model_types = ["deepseek_v41_text"]

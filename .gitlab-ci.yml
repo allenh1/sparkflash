@@ -119,9 +119,9 @@ default:
       allow_failure: true
 
 # Style, in one job because both halves are seconds and a job costs more than that: rustfmt is a
-# 85 s download in this image and the D26 freeze check is 38 ms.
+# 85 s download in this image and the m4 ABI lint freeze check (D26) is 38 ms.
 #
-# D26 freezes the Milestone-4 ABI lint (crates/sparkflash-kernels/src/m4_abi.rs and the pinned
+# The Milestone-4 ABI lint is frozen (D26) (crates/sparkflash-kernels/src/m4_abi.rs and the pinned
 # submodules under src/m4_abi/: the quarantine split moved the scanners there verbatim, and the pin
 # is the aggregate over the family): it parses kernel source text, and its own contract says that
 # scan is explicitly not the proof - the committed cubin baseline is - while the recorded review
@@ -209,12 +209,11 @@ test-workspace:
   extends: .cached-build
   stage: test
   script:
-    - cargo test -p sparkflash-api -p sparkflash-comm -p sparkflash-engine -p sparkflash-model-deepseek-v41
+    - cargo test -p sparkflash-api -p sparkflash-comm -p sparkflash-engine
     - cargo test -p sparkflash-ops -p sparkflash-runtime
-    - cargo test -p sparkflash-model-qwen4-exp
-    - cargo test -p sparkflash-model-dense -p sparkflash-model-dory
-    - cargo test -p sparkflash-deepseek-forward
-    - cargo test -p sparkflash-kv -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
+    - cargo test -p sparkflash-model-dory
+    - cargo test -p sparkflash-forward
+    - cargo test -p sparkflash-kv -p sparkflash-kvpd -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
     - cargo test -p sparkflash-weights -p sparkflash-trace
     # The trace crate's no-default-features build is a different configuration of the same tests,
     # and it is cheap once the crate is compiled.

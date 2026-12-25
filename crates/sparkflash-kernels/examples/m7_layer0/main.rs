@@ -46,7 +46,7 @@
 //! non-vacuity half runs the same reference over the RETIRED fold (predictor rows averaged over the
 //! four copies, projection over the stream mean) and prints how far that lands from the same row-0
 //! tensors, which is the fold gap measured on the captured arithmetic instead of on a synthetic
-//! fixture. Since D8 it also re-derives the row's activation-quantised block inputs from their own
+//! fixture. Since the ceil rule (D23) it also re-derives the row's activation-quantised block inputs from their own
 //! captured f32 values with m4_quant::act_quant_fp8_row - the reference's activation ceil rule, the
 //! rule the engine wrote pre_attention_xhat/scales and pre_ffn_xhat/scales with - and reports how
 //! many E4M3 codes and ue8m0 scales it reproduces exactly; the retired floor-log2 weight-grid rule is

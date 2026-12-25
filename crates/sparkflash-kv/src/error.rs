@@ -97,4 +97,27 @@ pub enum KvError {
     /// [KvStoreTelemetry::replay_global_kv_writes](crate::telemetry::KvStoreTelemetry::replay_global_kv_writes).
     #[error("global KV page {0:?} was published from inside a bounded replay")]
     ReplayWroteGlobalKv(PageId),
+    /// The remote KV pool could not be reached, or the connection to it broke.
+    ///
+    /// The pool is a cache, so this only ever costs cache hits: the caller carries on with its
+    /// local tiers, and the pool tier is marked degraded until a request gets through again.
+    #[error("kv pool at {addr} is unavailable: {reason}")]
+    PoolUnavailable {
+        /// The pool's configured address.
+        addr: String,
+        /// What went wrong reaching it.
+        reason: String,
+    },
+    /// The remote KV pool was reached and refused this consumer, or its configuration is
+    /// unusable. A pool that holds the model's section under another page size or layout
+    /// version refuses, and so does a consumer that hears another geometry back.
+    #[error("kv pool refused: {0}")]
+    PoolRefused(String),
+    /// A read was asked of a page that lives only in the remote pool.
+    ///
+    /// Reads never touch the network: admission promotes a pooled page into a local tier
+    /// first, and a read that arrives before that is refused instead of blocking a step on a
+    /// socket.
+    #[error("page {0:?} lives in the remote pool and has not been promoted to a local tier")]
+    PageRemote(PageId),
 }

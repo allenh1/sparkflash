@@ -51,9 +51,12 @@ pub const CONTROL_CONNECT_RETRY: Duration = Duration::from_millis(100);
 /// is a protocol error, not an allocation request.
 pub const TP4_CONTROL_MAX_FRAME: usize = 8 << 20;
 
-/// The largest canvas a [`Tp4ControlFrame::DevicePixels`] frame carries: the largest span
-/// (`vision_max_n_token` tokens) is about 1024 cells of 42 x 42 RGB pixels, 5.4 MB.
-pub const TP4_CONTROL_MAX_PIXELS: usize = 16 << 20;
+/// The largest canvas a [`Tp4ControlFrame::DevicePixels`] frame carries. The widest canvases the
+/// served releases plan are a cell of RGB for every merged token their processors admit: DeepSeek
+/// V4.1 about 5.4 MB (1024 cells of 42 x 42), GLM-5.3 18.8 MB (8000 of 28 x 28), Inkling-2 39.3
+/// MB (8192 of 40 x 40). A release whose widest canvas passes this is refused images at boot, by
+/// name, rather than failing the tick that would send one.
+pub const TP4_CONTROL_MAX_PIXELS: usize = 64 << 20;
 
 /// The prompt ids one device tick's admissions carry at most (about 7 bytes each in JSON): a
 /// request past this joins at the next tick.
@@ -282,6 +285,12 @@ impl Tp4FrameSampler {
     }
 }
 
+/// Whether an f32's bits are +0.0's, for a field the wire leaves off at its default.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes the field by reference
+fn is_zero_bits(bits: &u32) -> bool {
+    *bits == 0
+}
+
 /// One request on the device path, with its sampler, as a device tick admits it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tp4DeviceAdmit {
@@ -297,6 +306,10 @@ pub struct Tp4DeviceAdmit {
     pub top_p_bits: u32,
     /// The candidate count (0 keeps every token).
     pub top_k: u32,
+    /// The min_p threshold's f32 bits (0 keeps every token, and leaves the field off the wire so
+    /// a frame without min_p is the bytes it was before the field).
+    #[serde(default, skip_serializing_if = "is_zero_bits")]
+    pub min_p_bits: u32,
     /// The sampler seed every rank draws its noise from.
     pub seed: u64,
     /// The ids that end the request once emitted.
@@ -317,6 +330,16 @@ pub struct Tp4DeviceAdmit {
     /// collective, so every rank must know.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scored: bool,
+    /// The position of the state of the prompt's first tokens rank 0 found in its state store:
+    /// every rank's scheduler decides alike whether the prompt's lane takes it up, and the
+    /// state's bytes reach the workers through the group's own gathers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_at: Option<u64>,
+    /// The position rank 0's state store named as the prompt's fork
+    /// (`sparkflash_model::state::Resumed::fork`): every rank's scheduler leaves the prompt's
+    /// state there alike.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<u64>,
 }
 
 /// One image span of an admission: where it sits in the prompt and the canvas it is made from.
@@ -775,6 +798,22 @@ impl Tp4ControlWorker {
 /// which waits for the kernels in flight, and a collective whose peer has gone never finishes:
 /// a rank whose group failed would stay up, holding its memory and its port. Rust runs no
 /// destructors on exit either, so only the standard streams need flushing.
+/// Prints the profiling run's device ledger before a rank leaves without draining, when the
+/// program running on this channel installed a printer. Nothing by default: the comm layer has no
+/// business knowing what the process above it profiles.
+static STAGE_LEDGER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Installs the printer [crate::stage_ledger] calls. The first call wins.
+pub fn install_stage_ledger(printer: fn()) {
+    let _ = STAGE_LEDGER.set(printer);
+}
+
+fn stage_ledger() {
+    if let Some(printer) = STAGE_LEDGER.get() {
+        printer();
+    }
+}
+
 pub fn exit_now(code: i32) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
@@ -809,6 +848,10 @@ pub fn watch_workers(hub: &Tp4ControlHub) -> Result<(), String> {
                             eprintln!(
                                 "sparkflash serve: rank {rank} closed its control channel; the group cannot serve, exiting"
                             );
+                            // The ledger a profiling run armed is about this rank's work, and a group
+                            // that lost a worker is exactly the run whose numbers someone is waiting
+                            // for: print it here, where the exit does not go through the drain.
+                            stage_ledger();
                             exit_now(1);
                         }
                         Ok(_) => {}

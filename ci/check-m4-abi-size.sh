@@ -13,12 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Size ratchet for the frozen Milestone-4 ABI module family (D26):
+# Size ratchet for the frozen Milestone-4 ABI module family (the lint freeze, D26):
 # crates/sparkflash-kernels/src/m4_abi.rs plus the pinned submodules under src/m4_abi/.
 #
 # Why: the module scans kernel source text for invariants, and its own contract says the scan is
 # "explicitly NOT the proof" - the committed cubin baseline is - while the recorded review history
-# reaches round 36 with a real false accept or false rejection in every round. D26 closes the class:
+# reaches round 36 with a real false accept or false rejection in every round. The freeze (D26) closes the class:
 # a new kernel invariant goes to compiled-artifact inspection
 # (crates/sparkflash-kernels/scripts/check-kernel-baseline.sh: cubin bytes, sha256 and PTX membar
 # lines for every Milestone 4 kernel) or to a runtime device assertion in a harness, not to a new
@@ -36,11 +36,11 @@
 # list before and after is byte-identical and the move is proven verbatim by
 # ci/verify-m4-abi-split.py; docs/archive/build/m4-abi-split.md records the composition and the split.
 #
-# Pin 13,924 -> 13,926 (2026-10-21): the split-K MoE tiling (D51 tolerance arm; the split-K launch
+# Pin 13,924 -> 13,926 (2026-10-21): the split-K MoE tiling (a reassociation tolerance arm, D51; the split-K launch
 # stays dormant behind SPARKFLASH_ENABLE_MOE_SPLITK=1) added the two static asserts the scanner
 # counts for b12x_mxfp4_moe_sm121.cu (10 -> 12) and the matching ASSERT_COUNTS/checked pin in
 # m4_abi.rs, so the family grew by exactly the two reviewable lines. This is a scanner update to an
-# existing scanner for a kernel change, cited to the Lead's D51 decision; no new scanner was added.
+# existing scanner for a kernel change, cited to the reassociation rule (D51); no new scanner was added.
 #
 # This is the cheap, always-on half of the freeze. The expensive half - that the frozen scanners
 # still agree with the kernels they read - is `cargo test -p sparkflash-kernels` in every pipeline.
@@ -64,18 +64,18 @@ EXPECTED_FILES="m4_abi.rs m4_abi/acquire_guard.rs m4_abi/scanner.rs"
 # panics on a hint that is not last. That assertion is a debug_assert!, so a release build does not
 # compile it and the test could only pass in a debug one; the test is now gated with
 # #[cfg(debug_assertions)], which added an attribute, a block and two comment lines. A test-only
-# gate around an existing scanner, cited to D76: no scanner was added and no kernel invariant moved
+# gate around an existing scanner, a debug-only gate: no scanner was added and no kernel invariant moved
 # here.
-# Pin 13,972 -> 13,989 (2026-11-06): the kernel merge (D90) moved the shared CSA2 attention body
+# Pin 13,972 -> 13,989 (2026-11-06): the kernel merge moved the shared CSA2 attention body
 # and the b12x dense/wo_a bodies out of the entry files into headers those entries include, so the
 # two guards that read those bodies now read entry + header. The seventeen lines are that wiring: a
-# fix to scanners that already existed, cited to D26 and the merge's D90. No scanner was added and no
+# fix to scanners that already existed, cited to the lint freeze (D26) and the kernel merge. No scanner was added and no
 # kernel invariant moved here - the cubin baseline still owns the artifact side.
 # Pin 13,989 -> 14,007 (2026-11-23): the instance-list conversion taught the existing scanners to
 # resolve their static asserts through the generated instance-define tables - the certified head's
 # two cubins and flash_mla_csa2's list defines - and raised the certified head's counted asserts
 # from 9 to 18. The eighteen lines are that wiring: no scanner was added and no kernel invariant
-# moved here; the cubin baseline still owns the artifact side (D26).
+# moved here; the cubin baseline still owns the artifact side (the lint freeze, D26).
 PINNED_LINES=14007
 
 if [ ! -f "$ROOT_FILE" ]; then
@@ -89,7 +89,7 @@ fi
 
 ACTUAL_FILES=$(cd "$SRC" && ls m4_abi.rs m4_abi/*.rs)
 if [ "$(printf '%s\n' $ACTUAL_FILES | sort)" != "$(printf '%s\n' $EXPECTED_FILES | sort)" ]; then
-    echo "error: the m4_abi family is [$ACTUAL_FILES], expected [$EXPECTED_FILES] (DECISIONS.md D26)." >&2
+    echo "error: the m4_abi family is [$ACTUAL_FILES], expected [$EXPECTED_FILES] (the lint freeze, D26)." >&2
     echo "  Adding or removing a file in the family changes what the aggregate pin covers; do it in a" >&2
     echo "  commit that changes PINNED_LINES and this list in the same diff, cited to a Lead decision." >&2
     exit 1
@@ -99,7 +99,7 @@ TOTAL=0
 for rel in $EXPECTED_FILES; do
     file="$SRC/$rel"
     if [ ! -f "$file" ]; then
-        echo "error: $file is missing (DECISIONS.md D26)" >&2
+        echo "error: $file is missing (the lint freeze, D26)" >&2
         exit 1
     fi
     lines=$(wc -l < "$file" | tr -d ' ')
@@ -108,15 +108,15 @@ done
 
 # Any change, not just growth, is a failure: a shrink is still an edit to the frozen family, and
 # silently accepting it would let a scanner be deleted or "simplified" without the PINNED_LINES diff
-# that D26 makes the review gate.
+# that the lint freeze (D26) makes the review gate.
 if [ "$TOTAL" -ne "$PINNED_LINES" ]; then
     if [ "$TOTAL" -gt "$PINNED_LINES" ]; then
-        echo "error: the m4_abi family grew to $TOTAL lines, above the frozen pin of $PINNED_LINES (DECISIONS.md D26)." >&2
+        echo "error: the m4_abi family grew to $TOTAL lines, above the frozen pin of $PINNED_LINES (the lint freeze, D26)." >&2
         echo "  New kernel invariants do NOT go into a source-text scanner: use" >&2
         echo "  crates/sparkflash-kernels/scripts/check-kernel-baseline.sh (cubin bytes, sha256 and PTX membar lines)" >&2
         echo "  or a runtime device assertion in a harness." >&2
     else
-        echo "error: the m4_abi family shrank to $TOTAL lines, below the frozen pin of $PINNED_LINES (DECISIONS.md D26)." >&2
+        echo "error: the m4_abi family shrank to $TOTAL lines, below the frozen pin of $PINNED_LINES (the lint freeze, D26)." >&2
         echo "  A shrink is also an edit to the frozen family: lower PINNED_LINES here in the same commit so the diff is reviewed." >&2
     fi
     echo "  If this change is a fix to a scanner that already existed, set PINNED_LINES in this script" >&2
@@ -124,4 +124,4 @@ if [ "$TOTAL" -ne "$PINNED_LINES" ]; then
     exit 1
 fi
 
-echo "m4_abi freeze: the family is $TOTAL lines (root $(wc -l < "$ROOT_FILE" | tr -d ' '), scanner $(wc -l < "$SUB_DIR/scanner.rs" | tr -d ' '), acquire_guard $(wc -l < "$SUB_DIR/acquire_guard.rs" | tr -d ' ')), pin $PINNED_LINES (D26)"
+echo "m4_abi freeze: the family is $TOTAL lines (root $(wc -l < "$ROOT_FILE" | tr -d ' '), scanner $(wc -l < "$SUB_DIR/scanner.rs" | tr -d ' '), acquire_guard $(wc -l < "$SUB_DIR/acquire_guard.rs" | tr -d ' ')), pin $PINNED_LINES (the lint freeze, D26)"

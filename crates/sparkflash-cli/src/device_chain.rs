@@ -435,7 +435,7 @@ struct StageArgs {
     sequence: bool,
     reference_check: bool,
     dump_logits: Option<std::path::PathBuf>,
-    // When set, the run records the D42 per-source staging lines (window rows, absolute main-KV
+    // When set, the run records the per-source staging lines the KV-seam decision asks for (D42) (window rows, absolute main-KV
     // rows, indexer key pool, host staging, H2D copies, launches, sync-gated device time) and the
     // per-step chain time, then writes the JSON document here. None means no counter is touched.
     timing_json: Option<std::path::PathBuf>,
@@ -666,7 +666,7 @@ fn stage_args(args: &[&str]) -> Result<(String, StageArgs), String> {
     }
     if timing_json.is_some() && !sequence {
         return Err(
-            "--timing-json is only wired into hybrid_sequence, whose attention body records the D42 per-source staging lines"
+            "--timing-json is only wired into hybrid_sequence, whose attention body records the KV-seam per-source staging lines"
                 .to_string(),
         );
     }
@@ -869,14 +869,14 @@ fn run_hybrid_lines(args: &StageArgs) -> Result<Vec<String>, String> {
         "ffn_epilogue split: layers 0..38 move the FFN epilogue add into the next device MhcEntry step-1; layer 39 keeps the host FFN epilogue add because there is no next entry. Count: 39 deferred, 1 host.".to_string(),
         "Engram seam: the released config puts Engram at layers 1 and 14. Engram adds to H_l after the deferred step-1 and before the attention entry, which one fused entry call cannot host-insert; those two layers run the real B/C/Y mixer device, apply Engram on the host readback, then run a second identity device entry. That is 2 extra MhcEntry launches and a declared host Engram seam, not a device Engram.".to_string(),
         "residual staging seam: each layer stages the f32 residual to BF16 and the host continues from the device-readback X; the chain is therefore not bit-identical to the reference even with exact host arithmetic".to_string(),
-        "attention projection seam: wq_a, wq_b, wkv, wo_a and wo_b are device B12x MXFP8 GEMMs replacing the host f32 projections; q_norm, kv_norm, RoPE, the window/compressor/indexer-scoring host seams, the inverse RoPE and the D8 quantisers remain declared HOST stand-ins.".to_string(),
+        "attention projection seam: wq_a, wq_b, wkv, wo_a and wo_b are device B12x MXFP8 GEMMs replacing the host f32 projections; q_norm, kv_norm, RoPE, the window/compressor/indexer-scoring host seams, the inverse RoPE and the ceil-rule quantiser (D23)s remain declared HOST stand-ins.".to_string(),
         "attention body seam (c4a-2): m14 is the real device format-2 flash_mla_csa2_sm121 launch, 64 head blocks of 256 threads, one launch per layer at position 0. Window codes/scales are built by the engine window row helper from the host kv row; the selected compressed list is empty at position 0, and the kernel's indexer stage-1 buffers are uploaded as zeros plus sentinels and their writes are ignored. The 512-candidate / 640-slot regime is NOT exercised at position 0.".to_string(),
         "attention seam ledger: 3 launches/layer for wq_a+wq_b+wkv (120), 1 format-2 attention launch/layer (40) and 2 launches/layer for wo_a+wo_b (80) = 240 attention launches; 42 MhcEntry + 40 MhcPost + 240 attention = 322 chain launches.".to_string(),
         "routed MoE seam (c4c): 17 device launches/layer - 1 moe_router, 8 routed_gate_up (4 ranks x w1/w3), 4 weighted swiglu_mxfp8_quant_weighted, 4 serial b12x_mxfp4_moe combine - 680 launches over 40 layers. The shared expert runs four real device launches/layer (160), and the final RMSNorm is one device launch. The router selected-expert ids are read back once per layer; only the distinct selected experts are staged; the weighted epilogue reads the router's weights buffer in place, so no host weight multiply exists.".to_string(),
         "chain launch ledger: 322 attention/mHC + 680 routed MoE + 160 shared expert + 4 head screen launches + 1 head reduce + 1 final norm = 1168 device launches; the chain token comparison remains the CHAIN-WIRING gate.".to_string(),
         "claim: CHAIN-WIRING parity over c4c device MoE/norm/head, with the token produced by the device lm_head_reduce_sm121 launch; the only declared token-path seam is the 4-byte token plus status readback. Criterion 1 remains OPEN until a full 130 + 8 run meets design 4.3 items 1-6.".to_string(),
         "caching seam: the checkpoint source is a lazy read-through host cache (no 40-layer preload), the five attention weight sets are read and packed once per layer and kept in the attention backend, and the per-layer mHC staging objects are built once and reused across positions. Reused device allocations: the 16-buffer mHC set (2,064,352 B) plus the attention projection buffers.".to_string(),
-        "per-layer host stand-ins after c4c: none in the routed or shared expert, and the final RMSNorm is device. The five attention projections and the format-2 attention body are device at position 0. Attention host seams: q_norm, kv_norm, RoPE, window row construction, compressor/cache, selected-list assembly, indexer scoring, inverse RoPE, D8 quantisers. MoE host seams: router selected-id readback/local mapping and selected-expert staging. Tail host seams: the head-weight read/upload and the 4-byte token plus status readback; the four-shard block-max/argmax assembly remains only as the WINNER_CERTIFIED fallback.".to_string(),
+        "per-layer host stand-ins after c4c: none in the routed or shared expert, and the final RMSNorm is device. The five attention projections and the format-2 attention body are device at position 0. Attention host seams: q_norm, kv_norm, RoPE, window row construction, compressor/cache, selected-list assembly, indexer scoring, inverse RoPE, ceil-rule quantisers. MoE host seams: router selected-id readback/local mapping and selected-expert staging. Tail host seams: the head-weight read/upload and the 4-byte token plus status readback; the four-shard block-max/argmax assembly remains only as the WINNER_CERTIFIED fallback.".to_string(),
         format!(
             "checkpoint {}; cubin dir {}; token {}; position 0; element limit {}",
             args.checkpoint.display(),
@@ -2508,7 +2508,7 @@ fn run_hybrid_lines(args: &StageArgs) -> Result<Vec<String>, String> {
                     "ffn_epilogue" => "[host FFN add; layer 39 only]".to_string(),
                     "attn_norm" => "[device capture]".to_string(),
                     "attention_projections" => {
-                        "[device: wq_a+wq_b+wkv, 3 launches; host q_norm + D8 quant seams]"
+                        "[device: wq_a+wq_b+wkv, 3 launches; host q_norm + ceil-rule quant seams]"
                             .to_string()
                     }
                     "attention" if body_ok => format!(
@@ -2520,7 +2520,7 @@ fn run_hybrid_lines(args: &StageArgs) -> Result<Vec<String>, String> {
                         timing.body_launches
                     ),
                     "attention_output_projection" => {
-                        "[device: wo_a+wo_b, 2 launches; host inverse-RoPE + D8 quant seams]"
+                        "[device: wo_a+wo_b, 2 launches; host inverse-RoPE + ceil-rule quant seams]"
                             .to_string()
                     }
                     "moe_router" if moe_ok => {

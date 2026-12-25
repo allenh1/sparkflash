@@ -310,7 +310,7 @@ pub fn fast_pow2(exponent: i32) -> f32 {
 /// which [ue8m0_code_of_power_of_two] then rejects, and a subnormal product is mis-ceiled by
 /// fast_log2_ceil. Every path that can see a non-finite or sub-normal activation uses
 /// [act_quant_scale_code] instead, which is the same rule with the engine's total handling of
-/// both; the D8 review's blocker was the host oracle still routing through this pair.
+/// both; the quantiser review's blocker was the host oracle still routing through this pair.
 ///
 /// Two consequences are worth stating, because they are exactly where this differs from the
 /// floor-of-log2 rule that ue8m0_from_amax uses for the checkpoint's weight grids:
@@ -333,7 +333,7 @@ pub fn act_quant_scale(amax: f32) -> f32 {
 /// # Panics
 /// Panics if the scale is not a positive power of two, which would mean the caller did not build it
 /// with act_quant_scale. A caller that can see an infinite block maximum must not route it through
-/// [act_quant_scale] and then here - that is the panic the D8 review found in the host oracle - but
+/// [act_quant_scale] and then here - that is the panic the quantiser review found in the host oracle - but
 /// through [act_quant_scale_code], which returns the total code 254 for infinity.
 #[must_use]
 pub fn ue8m0_code_of_power_of_two(scale: f32) -> u8 {
@@ -423,7 +423,7 @@ pub fn act_quant_fp8_row(row: &[f32]) -> (Vec<u8>, Vec<u8>) {
         // One rule, one code path: the scale code is act_quant_scale_code's total output and the
         // dividing scale is that code's value, exactly as the engine divides by the decoded code
         // (quant::quantize_activation_fp8). An E8M0 code is exact, so this is the same f32
-        // fast_pow2 built before D8, and the row stays total when amax is infinite.
+        // fast_pow2 built before the ceil rule (D23), and the row stays total when amax is infinite.
         let code = act_quant_scale_code(amax);
         scales.push(code);
         let scale = ue8m0_decode(code);
@@ -512,7 +512,7 @@ pub fn assert_matches_kernel_header() {
 mod tests {
     use super::*;
 
-    /// The activation rule is the engine's total ceil rule, and the three awkward classes the D8
+    /// The activation rule is the engine's total ceil rule, and the three awkward classes the quantiser
     /// review named are all total: an infinite block maximum takes the largest scale, NaN is
     /// replaced by the 1e-4 floor (a max-reduction ignores it), and a non-positive amax takes the
     /// floor too. Before this test the same values went through act_quant_scale ->

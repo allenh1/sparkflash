@@ -211,7 +211,7 @@ class WindowAcceptanceTest(unittest.TestCase):
         self.assertEqual(doc["rows"]["twin_match"]["verdict"], "PASS")
         self.assertEqual(doc["rows"]["oracle_comparison"]["verdict"], "UNBARED")
         self.assertEqual(doc["overall"]["verdict"], "PASS")
-        self.assertNotIn("D41-gated", doc["overall"]["label"])
+        self.assertNotIn("parity-bar-gated", doc["overall"]["label"])
 
     def test_explicit_dump_and_bars_are_passed_through(self):
         device = self.make_tree(token=True)

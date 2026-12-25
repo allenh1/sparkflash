@@ -115,7 +115,7 @@ by name. That distinction matters: an explicit `rdma` **never** falls back, whil
 stand down to the group with one printed line when the run has no peer table to configure the
 exchange with, because a default must not refuse to start a run that was never told where its peers
 are. It opens **once per process** on the first collective
-(`crates/sparkflash-deepseek-forward/src/rdma_exchange.rs`, a `OnceLock` and a mutex): `DeviceLayer`
+(`crates/sparkflash-forward/src/rdma_exchange.rs`, a `OnceLock` and a mutex): `DeviceLayer`
 is rebuilt every step, so a pinned registration and a QP mesh per step would cost more than the
 collective they replace, and the rank is only known from the run's reduce handle.
 

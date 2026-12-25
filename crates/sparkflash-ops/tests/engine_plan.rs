@@ -20,13 +20,13 @@ use sparkflash_ops::OpPlan;
 use sparkflash_ops::engine_plan::{EnginePlan, PartRequirement, PrecisionPolicy};
 use sparkflash_ops::gemm::GroupedMoeGemmPlan;
 use sparkflash_ops::plan::{
-    GroupedFp8Body, KernelId, KernelPhase, ModelFamily, PartGeometry, Precision, StreamId,
+    GroupedFp8Body, KernelId, KernelPhase, PartGeometry, Precision, StreamId,
 };
 use sparkflash_ops::resolver::{Availability, KernelResolver, PlanContext, ResolvedKernel};
 use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
 
 const DEEPSEEK: &str =
-    include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
+    include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json");
 const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
 const QWEN_NVFP4: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 const QWEN_FP8: &str = include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
@@ -58,8 +58,7 @@ fn qwen_bf16() -> String {
 struct Released {
     name: &'static str,
     text: String,
-    /// Worlds whose kernels this document resolves. Empty means the document is an explicit
-    /// boot-check refusal: GLM BF16 has no BF16 routed-expert body in either pass.
+    /// Worlds whose kernels this document resolves.
     worlds: &'static [usize],
     /// The arm's architecture correction. A no-op for every document but the Qwen FP8 ones:
     /// Qwen3.8's global `fp8` flag quantises only the routed experts, and the Qwen arm computes
@@ -86,13 +85,15 @@ fn released() -> Vec<Released> {
         Released {
             name: "GLM BF16",
             text: glm_bf16(),
-            worlds: &[],
+            // The token route's BF16 passes.
+            worlds: &[1, 2, 4],
             correct: unchanged,
         },
         Released {
             name: "Qwen BF16",
             text: qwen_bf16(),
-            worlds: &[],
+            // The token route's BF16 passes.
+            worlds: &[1, 2, 4],
             correct: unchanged,
         },
         Released {
@@ -321,14 +322,13 @@ fn the_qwen_moe_prefill_and_decode_bodies_differ() {
 }
 
 /// The image a released arm's part must resolve to, or None when the arm has no such part.
-fn expected_image(name: &str, part: Part, phase: KernelPhase) -> Option<Image> {
+fn expected_image(name: &str, part: Part) -> Option<Image> {
     match (name, part) {
         ("DeepSeek", Part::LmHead | Part::DenseMlp) => Some(Image::Deepseek),
         (_, Part::LmHead) => Some(Image::Token),
-        ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(match phase {
-            KernelPhase::Decode => Image::Decode,
-            KernelPhase::Prefill | KernelPhase::Both => Image::BlockPrefill,
-        }),
+        // GLM's dense layers sit at the second shape's compiled widths, so the body compiled at
+        // them answers ahead of the run-time GLM bodies: the plan names no release.
+        ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(Image::Deepseek),
         _ => None,
     }
 }
@@ -356,7 +356,7 @@ fn the_shared_head_and_dense_mlp_resolve_their_arm_specific_images() {
                     resolved.symbol_name(),
                     resolved.phase().name()
                 );
-                let expected = expected_image(document.name, part, phase)
+                let expected = expected_image(document.name, part)
                     .unwrap_or_else(|| panic!("{} {part}: no pinned image", document.name));
                 assert_eq!(
                     resolved.image,
@@ -388,9 +388,6 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
                 positions: plan.architecture().max_position_embeddings,
                 world: 1,
                 rank: 0,
-                // The arm's requirement names its family: a GLM body that fits the widths is
-                // not Qwen's.
-                model: Some(ModelFamily::Qwen),
                 ..PartGeometry::new()
             },
             format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
@@ -480,7 +477,6 @@ fn the_qwen_fp8_arm_boot_checks_both_passes_at_tp4() {
                 positions: plan.architecture().max_position_embeddings,
                 world,
                 rank: 0,
-                model: Some(ModelFamily::Qwen),
                 ..PartGeometry::new()
             },
             format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
@@ -650,74 +646,43 @@ fn the_glm_fp8_grouped_requirement_accepts_a_prefill_activation_override() {
 }
 
 /// Every released document is boot-checked here, so a document whose experts have no body in
-/// one pass cannot hide behind a "Both"-pass resolution. GLM BF16 and Qwen BF16 are the
-/// explicit refusals: their routed experts are only catalogued as quantized weight bodies
-/// (the GLM block MMA and q8 prefill bodies, and the Qwen E2M1/E4M3 bodies), and
-/// `block_experts_fp8b128_mma_bf16a` is one of those - its `_bf16a` suffix names BF16 activations,
-/// not a BF16 weight class - so both passes refuse the MoE. The Qwen document's 16-patch tower
-/// is still refused by the catalogue on the plan itself.
+/// one pass cannot hide behind a "Both"-pass resolution. The BF16 documents (GLM BF16, Qwen BF16)
+/// resolve their routed experts to the token route's BF16 passes in both passes.
 #[test]
-fn every_released_document_boot_checks_or_is_an_explicit_refusal() {
+fn every_released_document_boot_checks_in_both_passes() {
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
     for document in released() {
         let world = document.worlds.first().copied().unwrap_or(4);
         let plan = plan_for(&document, world);
-        let result = resolver.boot_check_serving(
-            &plan,
-            &sparkflash_ops::parts::serving_language(Target::Sm121),
-        );
-        if document.worlds.is_empty() {
-            let errors = result.expect_err("a BF16 document has no routed-expert body");
+        let resolved = resolver
+            .boot_check_serving(
+                &plan,
+                &sparkflash_ops::parts::serving_language(Target::Sm121),
+            )
+            .unwrap_or_else(|errors| panic!("{}: {errors:?}", document.name));
+        if document.name.ends_with("BF16") {
+            let experts: Vec<_> = resolved
+                .iter()
+                .filter(|kernel| kernel.part == Part::Moe)
+                .map(|kernel| kernel.symbol.name)
+                .collect();
             assert!(
-                !errors.is_empty(),
-                "{}: the refusal names no part",
+                !experts.is_empty()
+                    && experts
+                        .iter()
+                        .all(|name| name.starts_with("token_expert_") && name.contains("_bf16")),
+                "{}: {experts:?}",
                 document.name
             );
-            // The vision tower is a separate refusal: the Qwen document still names a 16-patch
-            // tower that the catalogue refuses on the plan itself, and the weight-format
-            // refusal below is the language model's.
-            let mut phases = Vec::new();
-            for error in errors.iter().filter(|error| error.part != Part::Vision) {
-                assert_eq!(error.part, Part::Moe, "{}: {error}", document.name);
-                assert_eq!(
-                    sparkflash_ops::engine_plan::precision_of_stored(error.format),
-                    Precision::Bf16,
-                    "{}: {error}",
-                    document.name
-                );
-                // The refusal is keyed on the stored format, so it names the format the
-                // catalogue cannot decode as well as the precision no body accepts; the wording
-                // is either "no symbol accepting bf16 in the <pass> pass" or "<image> exports no
-                // symbol decoding BF16 (...)".
-                let message = error.to_string();
-                assert!(
-                    message.contains(&format!(
-                        "no symbol accepting bf16 in the {} pass",
-                        error.phase.name()
-                    )) || (message.contains("exports no symbol decoding BF16")
-                        && message.contains(&format!("in the {} pass", error.phase.name()))),
-                    "{}: {error}",
-                    document.name
-                );
-                phases.push(error.phase);
-            }
-            for phase in [KernelPhase::Prefill, KernelPhase::Decode] {
-                assert!(
-                    phases.contains(&phase),
-                    "{}: no {phase:?} refusal; an FP8 weight body must not serve BF16 ({} refusals)",
-                    document.name,
-                    errors.len()
-                );
-            }
-        } else {
-            result.unwrap_or_else(|errors| panic!("{}: {errors:?}", document.name));
         }
     }
 }
 
 /// The serving gate and the catalogue answer different questions. The catalogue judges the
-/// whole checkpoint plan, so it still refuses Qwen's 16-patch tower; a serve executes the
-/// language parts only (D84), so the serving check must resolve them at every released width.
+/// whole checkpoint plan: Qwen's tower resolves to its own image (`centred_vision_sm121`), whose
+/// merger is checked against the producer at Qwen4's 2,048-wide language model only, so these
+/// released documents' wider mergers are still refused; a serve without the tower executes the
+/// language parts only, so the serving check must resolve them at every released width.
 #[test]
 fn the_serving_boot_check_skips_the_unloaded_vision_tower() {
     let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
@@ -726,22 +691,42 @@ fn the_serving_boot_check_skips_the_unloaded_vision_tower() {
         for &world in document.worlds {
             let plan = plan_for(&document, world);
             if skip_vision(document.name) {
-                let errors = resolver
-                    .boot_check(&plan)
-                    .expect_err("the catalogue still refuses the 16-patch tower");
-                assert!(
-                    errors.iter().all(|error| is_vision(error.part)),
-                    "{} TP{world}: the language parts resolve: {errors:?}",
-                    document.name
-                );
-                assert!(
-                    errors
+                let merger = plan
+                    .requirements()
+                    .find(|requirement| requirement.part == Part::VisionMerger)
+                    .map(|requirement| requirement.geometry.out_hidden);
+                if merger == Some(2048) {
+                    // Qwen4's merger width: the tower resolves on its own image.
+                    resolver.boot_check(&plan).unwrap_or_else(|errors| {
+                        panic!(
+                            "{} TP{world}: the whole plan resolves: {errors:?}",
+                            document.name
+                        )
+                    });
+                } else {
+                    let errors = resolver.boot_check(&plan).expect_err(
+                        "the catalogue refuses a merger width the tower was not checked at",
+                    );
+                    // Only the tower is refused: a tower whose norm is not the centred image's
+                    // (Qwen3.5's BF16 release, a LayerNorm tower) is refused on its norm too.
+                    assert!(
+                        errors.iter().all(|error| is_vision(error.part)),
+                        "{} TP{world}: every other part resolves: {errors:?}",
+                        document.name
+                    );
+                    let mergers: Vec<_> = errors
                         .iter()
-                        .any(|error| error.part == Part::VisionPatchEmbed
-                            && error.to_string().contains("1152")),
-                    "{} TP{world}: the refusal names the tower width: {errors:?}",
-                    document.name
-                );
+                        .filter(|error| error.part == Part::VisionMerger)
+                        .collect();
+                    assert!(
+                        !mergers.is_empty()
+                            && mergers.iter().all(|error| error
+                                .to_string()
+                                .contains("does not equal the kernel's 2048")),
+                        "{} TP{world}: the refusal names the merger width: {errors:?}",
+                        document.name
+                    );
+                }
             }
             let language = plan
                 .requirements()
@@ -825,7 +810,7 @@ fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
     );
 }
 
-/// Inkling's layout states the served intermediate expert split (doc 09 D131): every rank holds
+/// Inkling's layout states the served intermediate expert split: every rank holds
 /// every expert's even run of the 2,304 intermediate columns, w13 on its interleaved rows, w2 and
 /// its block scales on their last axis, the amax vectors whole.
 #[test]
@@ -981,15 +966,21 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         KernelId::new(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "a Qwen3.6 chunk is the grouped FP8 tile"
     );
-    // A routed shape neither release has is refused by the Qwen images, not claimed.
+    // A routed shape neither Qwen release publishes is not claimed by the Qwen images; by shape
+    // alone it falls to the block-scaled E4M3 body that states no routed shape.
     let mut novel = *moe;
     novel.geometry.top_k = 6;
-    let error = resolver
+    let fallback = resolver
         .resolve_for(&novel, KernelPhase::Decode)
-        .expect_err("an unpublished routed shape");
-    assert!(
-        error.to_string().contains("routed shape"),
-        "the refusal names the published shapes: {error}"
+        .expect("a shape-free body serves an unpublished routed shape");
+    assert_ne!(
+        fallback.image,
+        Image::TokenExperts,
+        "the Qwen images publish their shapes"
+    );
+    assert_eq!(
+        (fallback.image, fallback.symbol.name),
+        (Image::Decode, "token_expert_gemv_e4m3_block")
     );
 
     let deepseek = EnginePlan::from_json(DEEPSEEK, Target::Sm121, 4, 0).expect("DeepSeek");
@@ -1556,10 +1547,10 @@ fn the_qwen_nvfp4_scale_planes_take_the_base_names() {
 /// PLE layer with the release's geometry. Qwen3.6 has none.
 #[test]
 fn the_qwen_ple_tensors_are_planned_under_their_slots() {
+    use sparkflash_engine::described;
+    use sparkflash_engine::dtype::DType;
+    use sparkflash_engine::tensor::TensorPlan;
     use sparkflash_model::layout::LayoutDtype;
-    use sparkflash_model_deepseek_v41::described;
-    use sparkflash_model_deepseek_v41::dtype::DType;
-    use sparkflash_model_deepseek_v41::tensor::TensorPlan;
     for (name, text) in [("Qwen NVFP4", QWEN_NVFP4), ("Qwen FP8", QWEN_FP8)] {
         let config = described::from_config(text).expect(name);
         let ple = config.ple.clone().expect("the PLE stack");
@@ -1576,7 +1567,7 @@ fn the_qwen_ple_tensors_are_planned_under_their_slots() {
         assert_eq!(ple.shards, 128, "{name}: the table's shards");
         // The MTP stage is a grouped-query block the base plans at D; the language stack is
         // what P reads.
-        let language = sparkflash_model_deepseek_v41::config::ModelConfig {
+        let language = sparkflash_engine::config::ModelConfig {
             n_mtp_layers: 0,
             ..config.clone()
         };
@@ -1630,13 +1621,13 @@ fn the_qwen_ple_tensors_are_planned_under_their_slots() {
 }
 
 /// The host reference and the device forward fill one value table from one description: the
-/// host from the config text (sparkflash_model_deepseek_v41::described::from_config), the device
+/// host from the config text (sparkflash_engine::described::from_config), the device
 /// from its plan's facts and resolved dense format. Both routes agree, and for the released
 /// DeepSeek both are the table the DeepSeek config parser reads.
 #[test]
 fn the_host_and_the_plan_fill_one_value_table() {
-    use sparkflash_model_deepseek_v41::config::ModelConfig;
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::config::ModelConfig;
+    use sparkflash_engine::described;
     let route = |text: &str| {
         let plan = EnginePlan::from_json(text, Target::Sm121, 4, 0).expect("plan");
         described::from_facts(
@@ -1662,7 +1653,7 @@ fn the_host_and_the_plan_fill_one_value_table() {
 /// the released DeepSeek opens on both, and the KDA facts the shared body runs are not named.
 #[test]
 fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     described::host_config(DEEPSEEK).expect("the released DeepSeek opens on the host");
     described::host_config(GLM).expect("GLM's described wiring opens on the host");
     let facts = |text: &str| {
@@ -1692,12 +1683,12 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
 
 /// Qwen's layouts state the producer's wiring (milestone 5 V1) and the plan carries it: the
 /// zero-centred norm, the low-rank hyper form, the gated GQA, the QSA pool, the GDN types, the
-/// softmax router with its shared gate, and each release's activation recipe (D127). The base
+/// softmax router with its shared gate, and each release's activation recipe (D127: activations follow the release's recipe). The base
 /// walk runs none of it yet, so it refuses each by name, and the family's zero-centred norm
 /// agrees with the stated one.
 #[test]
 fn the_qwen_layouts_state_the_producers_wiring() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     for (name, activations, hyper) in [
         ("Qwen NVFP4", "nvfp4_static", true),
         ("Qwen FP8", "dynamic", true),
@@ -1784,7 +1775,7 @@ fn the_qwen_layouts_state_the_producers_wiring() {
 /// stated null SwiGLU limit is the reference's unclamped zero.
 #[test]
 fn the_qwen_layouts_open_on_the_base_value_table() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     for (name, streams) in [
         ("Qwen BF16", 4),
         ("Qwen NVFP4", 4),
@@ -1941,7 +1932,7 @@ fn the_inkling_relative_layers_take_the_base_slots() {
             .find(|tensor| tensor.slot.as_deref() == Some(name))
             .map(|tensor| tensor.shape.clone())
     };
-    let names = sparkflash_model_deepseek_v41::tensor::RELATIVE_TENSORS;
+    let names = sparkflash_engine::tensor::RELATIVE_TENSORS;
     let (hidden, heads, kv, kernel, d_rel, extent) = (4608, 48 * 128, 8 * 128, 4, 16, 1024);
     let common = [
         (names.q, vec![heads, hidden]),
@@ -2044,10 +2035,10 @@ fn the_inkling_block_residual_takes_the_base_slots() {
 /// base plans for it is a slot or an expert view the layout gives.
 #[test]
 fn the_inkling_target_opens_on_the_base_value_table() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     let text = include_str!("../../../models/configs/inkling2_small.hf.json");
     // A config-only parse is refused: the release states its experts' activation rules in its
-    // parameter groups (D127), which such a parse does not read.
+    // parameter groups (D127: activations follow the release's recipe), which such a parse does not read.
     let refusal = described::from_config(text).expect_err("the release's unread groups");
     assert!(refusal.contains("hf_quant_config.json"), "{refusal}");
     let mut architecture = Architecture::from_json(text).expect("Inkling");
@@ -2092,7 +2083,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     assert_eq!(config.swiglu_limit, 0.0);
     assert_eq!(
         config.softcaps,
-        Some(sparkflash_model_deepseek_v41::config::ActivationSoftcaps {
+        Some(sparkflash_engine::config::ActivationSoftcaps {
             gate: 4.0,
             up: 25.0
         })
@@ -2104,7 +2095,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     );
     let wiring = config.stated();
     assert!(wiring.interleaved_gate_up && wiring.embedding_norm);
-    // D128: the stream is BF16 and the norm rounds once (modeling_inkling2.py 105-110, 792).
+    // BF16 where the producer is BF16 (D128): the stream is BF16 and the norm rounds once (modeling_inkling2.py 105-110, 792).
     assert!(wiring.bf16_stream && wiring.wide_norm_product);
     assert_eq!(config.hc_mult, 1);
     assert!(config.block_residual.is_some() && config.relative.is_some());
@@ -2116,7 +2107,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         .map(String::as_str)
         .chain(views.keys().map(String::as_str))
         .collect();
-    let plan = sparkflash_model_deepseek_v41::tensor::TensorPlan::language_model(&config);
+    let plan = sparkflash_engine::tensor::TensorPlan::language_model(&config);
     let missing: Vec<&str> = plan.names().filter(|name| !slots.contains(name)).collect();
     let pattern = |name: &str| {
         name.split('.')
@@ -2216,7 +2207,7 @@ fn the_walk_takes_the_patch_frames_from_the_stored_projection() {
 
 #[test]
 fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
-    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_engine::described;
     let directory = tempfile::tempdir().expect("a scratch directory");
     let inkling = directory.path().join("inkling.json");
     std::fs::write(
@@ -2228,7 +2219,7 @@ fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
         Architecture::from_json(&std::fs::read_to_string(&inkling).unwrap()).expect("Inkling");
     assert!(architecture.mtp.is_some(), "the release states its drafter");
     assert!(sparkflash_model::layout::drafter_in_own_file(&architecture).expect("the layout"));
-    // The release's parameter groups state the experts' activation rules (D127); the plan reads
+    // The release's parameter groups state the experts' activation rules (D127: activations follow the release's recipe); the plan reads
     // them as a serving path does.
     let mut grouped = architecture.clone();
     let quant: serde_json::Value = serde_json::from_str(include_str!(
@@ -2251,7 +2242,7 @@ fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
     let deepseek = directory.path().join("deepseek.json");
     std::fs::write(
         &deepseek,
-        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+        include_str!("../../sparkflash-engine/config/deepseek_v41_flash.released.json"),
     )
     .expect("write the DeepSeek config");
     let walk = EnginePlan::walk_from_path(&deepseek, Target::Sm121, 4, 0).expect("DeepSeek");
@@ -2292,7 +2283,7 @@ fn an_unstated_scale_plane_carries_no_split() {
 #[test]
 fn the_base_plans_a_non_replicated_stage_on_every_rank() {
     // Qwen clears mtp.replicated (the crate drafts with DFlash at TP>1 and leaves the stage
-    // out), but the base runs the stage on every rank (doc 09 D129): its tensor list carries the
+    // out), but the base runs the stage on every rank (D129): its tensor list carries the
     // stage at TP4, each tensor split as the language layer it mirrors, while the boot globals
     // keep the crate's gate until S1.
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 1).expect("Qwen TP4");

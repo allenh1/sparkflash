@@ -17,16 +17,14 @@ members = [
     "crates/sparkflash-trace",
     "crates/sparkflash-model",
     "crates/sparkflash-runtime",
-    "crates/sparkflash-model-deepseek-v41",
-    "crates/sparkflash-deepseek-forward",
-    "crates/sparkflash-model-qwen4-exp",
+    "crates/sparkflash-forward",
     "crates/sparkflash-model-dory",
-    "crates/sparkflash-model-dense",
     "crates/sparkflash-weights",
     "crates/sparkflash-api",
     "crates/sparkflash-serve",
     "crates/sparkflash-scheduler",
     "crates/sparkflash-kv",
+    "crates/sparkflash-kvpd",
     "crates/sparkflash-engram",
     "crates/sparkflash-comm",
     "crates/sparkflash-kernels",
@@ -36,6 +34,8 @@ members = [
     "crates/sparkflash-device",
     "crates/sparkflash-vision",
     "crates/sparkflash-web",
+    "crates/sparkflash-settings",
+    "crates/sparkflash-console",
 ]
 resolver = "2"
 
@@ -50,16 +50,14 @@ rust-version = "1.88"
 sparkflash-trace = { path = "crates/sparkflash-trace" }
 sparkflash-model = { path = "crates/sparkflash-model" }
 sparkflash-runtime = { path = "crates/sparkflash-runtime" }
-sparkflash-model-deepseek-v41 = { path = "crates/sparkflash-model-deepseek-v41" }
-sparkflash-deepseek-forward = { path = "crates/sparkflash-deepseek-forward" }
-sparkflash-model-qwen4-exp = { path = "crates/sparkflash-model-qwen4-exp" }
+sparkflash-forward = { path = "crates/sparkflash-forward" }
 sparkflash-model-dory = { path = "crates/sparkflash-model-dory" }
-sparkflash-model-dense = { path = "crates/sparkflash-model-dense" }
 sparkflash-weights = { path = "crates/sparkflash-weights" }
 sparkflash-api = { path = "crates/sparkflash-api" }
 sparkflash-serve = { path = "crates/sparkflash-serve" }
 sparkflash-scheduler = { path = "crates/sparkflash-scheduler" }
 sparkflash-kv = { path = "crates/sparkflash-kv" }
+sparkflash-kvpd = { path = "crates/sparkflash-kvpd" }
 sparkflash-engram = { path = "crates/sparkflash-engram" }
 sparkflash-comm = { path = "crates/sparkflash-comm" }
 sparkflash-kernels = { path = "crates/sparkflash-kernels" }
@@ -68,6 +66,7 @@ sparkflash-engine = { path = "crates/sparkflash-engine" }
 sparkflash-device = { path = "crates/sparkflash-device" }
 sparkflash-vision = { path = "crates/sparkflash-vision" }
 sparkflash-web = { path = "crates/sparkflash-web" }
+sparkflash-settings = { path = "crates/sparkflash-settings" }
 
 tokio = { version = "1.43", features = ["full", "rt-multi-thread", "parking_lot"] }
 axum = { version = "0.8", features = ["http2", "json", "macros"] }
@@ -88,6 +87,11 @@ deepseek-recipe-core = "0.1"
 deepseek-recipe-encoding = "0.1"
 deepseek-recipe-image = { version = "0.1", default-features = false }
 tokenizers = "0.23"
+# A checkpoint's own chat template builds its prompt (D173, D178): MiniJinja renders it with the
+# producer's Jinja options; contrib's pycompat supplies the Python string and dict methods
+# templates call. Both Apache-2.0.
+minijinja = { version = "3.1", default-features = false, features = ["builtins", "macros", "multi_template", "adjacent_loop_items", "std_collections", "debug", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 
 # Hardware, CUDA, RDMA, and async NVMe I/O
 #
@@ -114,6 +118,8 @@ half = { version = "2.4", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 flate2 = "1.0"
 sha2 = "0.10"
+# The KV pool's model fingerprints, chained page uids and payload digests (issue 24).
+blake3 = "1.5"
 rand = "0.8"
 num_cpus = "1.16"
 tempfile = "3"

@@ -19,6 +19,25 @@
 
 schema = 1
 id = "glm5-next-fp8"
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
+profile = "glm53_flash"
+# The strategy ledger the serve prints and holds itself to (doc 11 S2b).
+ledger = "glm"
+
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+# The vision tower is in the checkpoint and not loaded. The output ceiling is the 32,768 the other
+# packed releases cap a request at; the window and the KV allocation refuse a longer request.
+[release]
+id = "zai-org/GLM-5.3-Flash"
+weights = "glm5.3-flash-fp8"
+family = "glm5-next"
+label = "GLM"
+context_tokens = 1_048_576
+max_output_tokens = 32_768
+world = 4
+vision = false
 
 [match]
 architectures = ["Glm5NextForConditionalGeneration"]
@@ -318,6 +337,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "lm_head.weight"
@@ -597,6 +617,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["q_lora", "hidden"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -619,6 +640,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["q_lora"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -641,6 +663,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["heads * nope", "q_lora"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -663,6 +686,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["kv_lora", "hidden"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -685,6 +709,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["kv_lora"]
 split = "whole"
+resident = "attention-replicated"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -707,6 +732,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["heads * (nope + v_head)", "kv_lora"]
 split = "rows"
+resident = "attention-column"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -730,6 +756,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["hidden", "heads * v_head"]
 split = "columns"
+resident = "attention-row"
 repeat = "mtp"
 when = { attention = "mla" }
 
@@ -753,6 +780,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_heads * index_dim", "q_lora"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -775,6 +803,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -797,6 +826,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -819,6 +849,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -841,6 +872,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_heads", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -863,6 +895,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_dim", "hidden"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -886,6 +919,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["index_pool", "index_dim"]
 split = "whole"
+resident = "attention-aux"
 repeat = "mtp"
 when = { attention = "mla", indexer = true }
 
@@ -942,6 +976,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["routed", "hidden"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -964,6 +999,7 @@ role = "mtp"
 dtype = "f32"
 shape = ["routed"]
 split = "whole"
+resident = "router"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -986,6 +1022,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1008,6 +1045,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["shared_width", "hidden"]
 split = "rows"
+resident = "shared-column"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1030,6 +1068,7 @@ role = "mtp"
 dtype = "dense"
 shape = ["hidden", "shared_width"]
 split = "columns"
+resident = "shared-row"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1077,6 +1116,7 @@ role = "mtp"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
 split = "expert_rows"
+resident = "experts-column"
 repeat = "mtp_experts"
 when = { ffn = "moe" }
 
@@ -1088,6 +1128,7 @@ role = "mtp"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
 split = "expert_rows"
+resident = "experts-column"
 repeat = "mtp_experts"
 when = { ffn = "moe" }
 
@@ -1099,6 +1140,7 @@ role = "mtp"
 dtype = "expert"
 shape = ["hidden", "moe_intermediate"]
 split = "expert_columns"
+resident = "experts-row"
 repeat = "mtp_experts"
 when = { ffn = "moe" }
 
@@ -1151,6 +1193,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 [[tensor]]
@@ -1161,6 +1204,7 @@ role = "mtp"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "norms"
 repeat = "mtp"
 
 # The vision tower (modeling_glm5_next.py:1525-1890).
@@ -1408,3 +1452,34 @@ role = "vision"
 dtype = "bf16"
 shape = ["vision_out", "vision_projection"]
 split = "whole"
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template
+# (revision 690b705278a3a58e538fcb37c2ca8b5f9511213c, line 2) reads reasoning_effort, takes
+# 'low' and 'high' and renders every other value as 'max'; it has no thinking switch (thinking
+# closes by appending </think> after the generation prompt's <think>).
+[prompt]
+
+[prompt.effort]
+variable = "reasoning_effort"
+names = ["low", "high", "max"]
+
+# The image processor (doc 11 V1a), from Glm5NextImageProcessor: smart_resize into a
+# budget counted in merged tokens (the constructor's min_image_tokens 16 and max_image_tokens
+# 8000, which the released processor_config.json restates and replaces when present), the
+# content box resized into the top-left of a zero-filled canvas (tvF.pad(..., fill=0) on the
+# right and bottom), transparency onto white (convert_to_rgb), and the rescale multiplied
+# (v * rescale_factor - mean) / std with the CLIP mean and std. The template writes the span's
+# begin and end of image around the placeholder.
+[image]
+plan = "token_budget"
+min_tokens = 16
+max_tokens = 8000
+form = "multiply"
+mean = [0.48145466, 0.4578275, 0.40821073]
+std = [0.26862954, 0.26130258, 0.27577711]
+fill = 0
+placement = "top_left"
+alpha = "blend"
+alpha_background = [255, 255, 255]
+span = "enclosed"
+open = { token = "vision_start_token_id" }
+close = { token = "vision_end_token_id" }

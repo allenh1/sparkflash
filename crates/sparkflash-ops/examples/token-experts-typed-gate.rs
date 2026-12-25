@@ -16,7 +16,7 @@
 //! W4A4 NVFP4 release in its producer's BF16 types): [TokenExperts]' held form under the static
 //! activation rule ([StaticInputs]) and `token_combine_held` with the gated shared expert, held
 //! stage by stage against a host walk of the same stored values in the producer's order
-//! (sparkflash-model-deepseek-v41 forward/moe.rs `stated_expert_body` and `stated_ffn_forward`).
+//! (sparkflash-engine forward/moe.rs `stated_expert_body` and `stated_ffn_forward`).
 //!
 //! Each case routes a few rows to experts chosen with repeats across the rows (so a run groups
 //! slots), at a small shape and a rank's share of a wide one. Both device walks run each case:

@@ -440,7 +440,7 @@ pub(crate) fn pack_wo_a(weight: &[u8], scales: &[u8]) -> Result<(Vec<u8>, Vec<u8
     Ok((packed, scales.to_vec()))
 }
 
-/// Predicts the attention tail (attention_out) from one f32 window-KV latent, for the D4
+/// Predicts the attention tail (attention_out) from one f32 window-KV latent, for the window-KV
 /// attribution check: the same arithmetic and the same bf16 storage points as the device chain, with
 /// the window KV supplied in a chosen format. Used twice: once with the device's FP4 dequant, which
 /// must reproduce this run's attention_out, and once with the host's FP8 dequant, which says what the
@@ -1405,14 +1405,14 @@ pub(crate) fn stage7(args: &Args) -> Result<(), String> {
     )?;
     captures.insert("attention_out", RowValue::F32(attention_out.clone()));
     println!(
-        "  attention_out: {} f32 (the wo_b bf16 output widened); attention_out carries the D4 \
+        "  attention_out: {} f32 (the wo_b bf16 output widened); attention_out carries the \
          FP4-window-KV difference",
         attention_out.len()
     );
 
-    // --- D4 attribution: the window-KV format is the only known device/host format difference in
+    // --- KV attribution: the window-KV format is the only known device/host format difference in
     // this chain. Both formats are decoded from the SAME f32 latent and run through the same tail.
-    println!("--- D4 attribution check: the attention tail with the host's window-KV format ---");
+    println!("--- KV attribution check: the attention tail with the host's window-KV format ---");
     let device_kv: Vec<f32> = (0..MLA_LATENT)
         .map(|index| mla_ref::kv_latent(&kv_packed, &kv_scales_row, 0, index))
         .collect();
@@ -1829,7 +1829,7 @@ pub(crate) fn stage7(args: &Args) -> Result<(), String> {
         RowValue::F32(widen_bits(&residual_out_bits)),
     );
     println!(
-        "  K16 captured: residual_out {} bf16 values (the last hc_post applied by a dedicated launch, decision D5)",
+        "  K16 captured: residual_out {} bf16 values (the last hc_post applied by a dedicated launch)",
         residual_out_bits.len()
     );
     mhc.release(&cuda);

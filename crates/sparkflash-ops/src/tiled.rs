@@ -21,7 +21,11 @@
 //!
 //! * up to [GEMV_GROUP_ROWS] rows, the tiled row GEMV (`token_gemv_tiled_e4m3_block`, which
 //!   quantises a row as it reads it, and `token_gemv_tiled_bf16_parts`): the decode path, whose
-//!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block;
+//!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block. A BF16
+//!   matrix's takes the tensor cores (`token_gemv_tiled_bf16_mma_n{1,2,4}`, [MMA_GROUP_ROWS]
+//!   rows a z-block, each weight read once for the group) unless `decode.tensor_cores = false`,
+//!   and so does an E4M3 matrix's whose input the release does not quantise
+//!   (`token_gemv_tiled_e4m3_block_mma_n{1,2,4}`, the codes staged as the BF16 of their values);
 //! * more rows, the bulk tiles: the rows quantised once (`block_quantise_rows`) into an E4M3 x
 //!   E4M3 MMA that folds each block's sum by its two scales (`block_prefill_q8_mma`), and a BF16
 //!   weight on the wide tile ([WideTile]) or the skinny kernels, else the row GEMV.
@@ -33,6 +37,9 @@
 //!
 //! A `held` projection rounds its outputs to BF16 in place afterwards: the producer's module
 //! returns them in BF16, and a reader that does not round on its own read takes them so.
+//!
+//! [TiledProjection::quantise_weight] makes the block-scaled E4M3 form of a BF16 matrix on the
+//! device, for a reader that may trade its weights' precision for half their bytes (a drafter).
 //!
 //! These are GLM-5.3-Flash's bodies, moved here from its arm with their arguments unchanged.
 
@@ -57,6 +64,11 @@ pub const GEMV_GROUP_ROWS: usize = 512;
 pub const GEMV_GROUPS: usize = GEMV_GROUP_ROWS / GEMV_MAX_BATCH;
 /// The rows of a tiled GEMV's tile.
 const TILE_ROWS: usize = 32;
+/// The tokens one z-block of the tensor-core row GEMV takes (`TGM_GROUP`).
+pub const MMA_GROUP_ROWS: usize = 32;
+/// The most rows a launch takes over a matrix's packed copy ([TiledProjection::packed_rows]):
+/// one z-block, whose tokens share one read of the weight.
+pub const PACKED_MMA_ROWS: usize = MMA_GROUP_ROWS;
 /// The side of a block-scaled FP8 tile, and of an activation's quantised block.
 pub const FP8_BLOCK: usize = 128;
 /// BLOCK_Q8_SHARED: the q8 GEMM's cp.async stages and a column tile's weight scales.
@@ -96,7 +108,9 @@ pub struct TiledMatrix {
     pub columns: usize,
     /// The first rows of the second, third and fourth parts (`rows` for a part that is absent).
     pub parts: [usize; 3],
-    /// A packed copy of a BF16 matrix's rows ([crate::packed]): its four tiled planes.
+    /// A packed copy of a BF16 matrix's rows ([crate::packed]) beside them: its four tiled
+    /// planes. The row GEMV reads it where it has a packed reader, and the BF16 rows stay for
+    /// every other body; the bits are the BF16 rows' either way.
     pub packed: Option<[u64; 4]>,
 }
 
@@ -182,15 +196,30 @@ impl TiledScratch {
 pub struct TiledProjection {
     /// `token_gemv_tiled_bf16_parts`, `token_gemv_tiled_e4m3_block`, `token_gemv_tiled_packed_parts`.
     gemv: [Bound; 3],
+    /// `token_gemv_tiled_bf16_mma_n{1,2,4}`: a BF16 matrix's row GEMV on the tensor cores, absent
+    /// under `decode.tensor_cores = false`.
+    mma: Option<[Bound; 3]>,
+    /// `token_gemv_tiled_e4m3_block_mma_n{1,2,4}`: an E4M3 matrix's, for an input the release
+    /// does not quantise; absent with [Self::mma].
+    mma_fp8: Option<[Bound; 3]>,
+    /// `token_gemv_tiled_packed_mma_n{1,2,4}`: [Self::mma] over a matrix's packed copy, the same
+    /// bits from three quarters of the bytes; absent with [Self::mma].
+    mma_packed: Option<[Bound; 3]>,
+    /// `token_quantise_e4m3_blocks`: a BF16 matrix to that form.
+    blocks: Bound,
     /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
     prefill: [Bound; 4],
     /// `block_prefill_fp8b128_mma(_bf16a)_held`: the two FP8 bodies rounding on their store.
     fp8_held: [Bound; 2],
     /// `block_prefill_skinny_bf16_1..4`: eight output columns a step.
     skinny: [Bound; 4],
+    /// `block_prefill_skinny_bf16_a16_{1,2,3,4}`: the skinny bodies over BF16-word rows.
+    skinny16: [Bound; 4],
     /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`, then the same three rounding
-    /// on their store (`_held`).
-    shared: [Bound; 6],
+    /// on their store (`_held`), then the two wide bodies storing the low-rank mix (`_mix`), then
+    /// the BF16-activation one storing it over BF16-word normed rows (`_bf16a_mix16`) and the
+    /// BF16-activation tile over BF16-word rows (`_a16`).
+    shared: [Bound; 10],
     /// `draft_round`: values rounded to BF16 in place.
     hold: Bound,
     /// Whether the release quantises its FP8 linears' input.
@@ -210,6 +239,42 @@ impl TiledProjection {
         ],
     };
 
+    /// The BF16 row GEMV's tensor-core forms, by n8 tiles of tokens: one, two and four.
+    pub const MMA: KernelTable<3> = KernelTable {
+        image: Image::Decode,
+        symbols: [
+            ("token_gemv_tiled_bf16_mma_n1", Precision::Bf16),
+            ("token_gemv_tiled_bf16_mma_n2", Precision::Bf16),
+            ("token_gemv_tiled_bf16_mma_n4", Precision::Bf16),
+        ],
+    };
+
+    /// The E4M3 row GEMV's tensor-core forms, as [Self::MMA].
+    pub const MMA_FP8: KernelTable<3> = KernelTable {
+        image: Image::Decode,
+        symbols: [
+            ("token_gemv_tiled_e4m3_block_mma_n1", Precision::Fp8E4M3),
+            ("token_gemv_tiled_e4m3_block_mma_n2", Precision::Fp8E4M3),
+            ("token_gemv_tiled_e4m3_block_mma_n4", Precision::Fp8E4M3),
+        ],
+    };
+
+    /// The BF16 row GEMV's tensor-core forms over the packed form, as [Self::MMA].
+    pub const MMA_PACKED: KernelTable<3> = KernelTable {
+        image: Image::Decode,
+        symbols: [
+            ("token_gemv_tiled_packed_mma_n1", Precision::Bf16),
+            ("token_gemv_tiled_packed_mma_n2", Precision::Bf16),
+            ("token_gemv_tiled_packed_mma_n4", Precision::Bf16),
+        ],
+    };
+
+    /// The weight quantiser ([Self::quantise_weight]).
+    pub const BLOCKS: KernelTable<1> = KernelTable {
+        image: Image::Decode,
+        symbols: [("token_quantise_e4m3_blocks", Precision::Bf16)],
+    };
+
     /// The bulk bodies without a shared-memory reservation.
     pub const PREFILL: KernelTable<10> = KernelTable {
         image: Image::BlockPrefill,
@@ -227,6 +292,17 @@ impl TiledProjection {
         ],
     };
 
+    /// The skinny bodies over BF16-word rows ([Self::project_bf16_rows]).
+    pub const SKINNY_A16: KernelTable<4> = KernelTable {
+        image: Image::BlockPrefill,
+        symbols: [
+            ("block_prefill_skinny_bf16_a16_1", Precision::Bf16),
+            ("block_prefill_skinny_bf16_a16_2", Precision::Bf16),
+            ("block_prefill_skinny_bf16_a16_3", Precision::Bf16),
+            ("block_prefill_skinny_bf16_a16_4", Precision::Bf16),
+        ],
+    };
+
     /// The rounding a held projection takes.
     pub const HOLD: KernelTable<1> = KernelTable {
         image: Image::RelativeStack,
@@ -234,7 +310,7 @@ impl TiledProjection {
     };
 
     /// The bodies loaded with a shared-memory reservation: symbol, arithmetic, bytes.
-    const SHARED: [(&'static str, Precision, u32); 6] = [
+    const SHARED: [(&'static str, Precision, u32); 10] = [
         ("block_prefill_q8_mma", Precision::Fp8E4M3, Q8_SHARED),
         ("block_prefill_bf16_wide", Precision::Bf16, WIDE_SHARED),
         (
@@ -249,6 +325,18 @@ impl TiledProjection {
             Precision::Bf16,
             WIDE_SHARED,
         ),
+        ("block_prefill_bf16_wide_mix", Precision::Bf16, WIDE_SHARED),
+        (
+            "block_prefill_bf16_wide_bf16a_mix",
+            Precision::Bf16,
+            WIDE_SHARED,
+        ),
+        (
+            "block_prefill_bf16_wide_bf16a_mix16",
+            Precision::Bf16,
+            WIDE_SHARED,
+        ),
+        ("block_prefill_bf16_wide_a16", Precision::Bf16, WIDE_SHARED),
     ];
 
     /// Loads the kernels. `quantise` is the release's dynamic activation scheme; an
@@ -265,6 +353,18 @@ impl TiledProjection {
             );
         }
         let gemv = Self::GEMV.load(cuda)?;
+        // The decode rows take the tensor cores unless the profile turns them off.
+        let (mma, mma_fp8, mma_packed) =
+            if sparkflash_model::active_profile().decode.tensor_cores == Some(false) {
+                (None, None, None)
+            } else {
+                (
+                    Some(Self::MMA.load(cuda)?),
+                    Some(Self::MMA_FP8.load(cuda)?),
+                    Some(Self::MMA_PACKED.load(cuda)?),
+                )
+            };
+        let [blocks] = Self::BLOCKS.load(cuda)?;
         let [
             quantiser,
             fp8,
@@ -290,13 +390,20 @@ impl TiledProjection {
             )?);
         }
         let [hold] = Self::HOLD.load(cuda)?;
+        let skinny16 = Self::SKINNY_A16.load(cuda)?;
         Ok(Self {
             gemv,
+            mma,
+            mma_fp8,
+            mma_packed,
+            blocks,
             prefill: [quantiser, fp8, fp8_bf16a, exact],
             fp8_held: [fp8_held, fp8_bf16a_held],
             skinny: [s1, s2, s3, s4],
+            skinny16,
             shared: [
-                shared[0], shared[1], shared[2], shared[3], shared[4], shared[5],
+                shared[0], shared[1], shared[2], shared[3], shared[4], shared[5], shared[6],
+                shared[7], shared[8], shared[9],
             ],
             hold,
             quantise,
@@ -318,7 +425,8 @@ impl TiledProjection {
     /// `output[rows][matrix.rows] = input[rows][matrix.columns] x matrixᵀ`, both f32, through
     /// `scratch`: the row GEMV up to [GEMV_MAX_BATCH] rows, the bulk tiles past that (the row
     /// GEMV's bits when `exact`), then rounded to BF16 in place when `held`: by the bulk kernel
-    /// on its store, or by the rounding pass after a row GEMV (the same bits).
+    /// or the tensor-core row GEMV on its store, or by the rounding pass after the other row
+    /// GEMVs (the same bits).
     ///
     /// # Errors
     /// An input that is not 16-byte aligned, a bulk input the scratch cannot quantise, or the
@@ -339,16 +447,192 @@ impl TiledProjection {
             ));
         }
         if rows <= GEMV_MAX_BATCH {
-            self.gemv(cx, scratch, matrix, (input, output), rows)?;
-            if held {
-                self.hold(cx, output, rows * matrix.rows)?;
-            }
-            Ok(())
+            self.gemv_held(cx, scratch, matrix, (input, output), rows, held)
         } else if exact {
             self.exact(cx, scratch, matrix, (input, output), rows, held)
         } else {
             self.bulk(cx, scratch, matrix, (input, output), rows, held)
         }
+    }
+
+    /// The low-rank mix's up projection and its typed mix in one launch, where [Self::project]
+    /// would run it on the wide tile: `matrix` is the up weight with each column's four streams'
+    /// rows interleaved (row `4 * column + stream`), `input` the bottleneck rows, `normed` the
+    /// streams' normed rows (`[rows][4][matrix.rows / 4]`), and `mixed` takes the mix
+    /// (`[rows][matrix.rows / 4]`), `token_hyper_mix`'s typed bits over the sums
+    /// [Self::project] would have written. Returns false, launching nothing, where the
+    /// projection would take another body (few rows, an exact or held projection, a scaled
+    /// matrix or another tile), so the caller projects and mixes apart.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn project_mix<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        matrix: &TiledMatrix,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> Result<bool, BackendError> {
+        if exact
+            || held
+            || rows <= GEMV_MAX_BATCH
+            || matrix.scales.is_some()
+            || matrix.parts != [matrix.rows; 3]
+            || !matrix.rows.is_multiple_of(4)
+            || !input.0.is_multiple_of(16)
+            || WidePolicy::GLM.bulk(matrix.rows, matrix.columns, rows) != Route::Wide
+        {
+            return Ok(false);
+        }
+        let kernel = if self.activation == TiledActivation::Bf16 {
+            self.shared[7]
+        } else {
+            self.shared[6]
+        };
+        let tile = WideTile::call(
+            matrix.weight.0,
+            input.0,
+            mixed.0,
+            matrix.rows,
+            matrix.columns,
+            rows,
+        )
+        .map_err(refusal)?;
+        let mut args = tile.args.to_vec();
+        args.push(normed.0);
+        cx.launch(kernel, (tile.grid, (tile.block.0, 1, 1)), &args)?;
+        Ok(true)
+    }
+
+    /// Whether [Self::project_mix16] takes `matrix` over `rows` rows: where [Self::project_mix]
+    /// would, on a BF16-activation reading.
+    #[must_use]
+    pub fn takes_mix16(
+        &self,
+        matrix: &TiledMatrix,
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> bool {
+        self.activation == TiledActivation::Bf16
+            && !exact
+            && !held
+            && rows > GEMV_MAX_BATCH
+            && matrix.scales.is_none()
+            && matrix.parts == [matrix.rows; 3]
+            && matrix.rows.is_multiple_of(4)
+            && WidePolicy::GLM.bulk(matrix.rows, matrix.columns, rows) == Route::Wide
+    }
+
+    /// [Self::project_mix] over normed rows stored as BF16 words (`[rows][4][matrix.rows / 4]`),
+    /// the f32 rows' bits.
+    ///
+    /// # Errors
+    /// A projection [Self::takes_mix16] refuses, an input that is not 16-byte aligned, or the
+    /// driver's refusal.
+    pub fn project_mix16<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        matrix: &TiledMatrix,
+        (input, normed, mixed): (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> Result<(), BackendError> {
+        if !self.takes_mix16(matrix, rows, (exact, held)) || !input.0.is_multiple_of(16) {
+            return Err(refusal(format!(
+                "the mix over BF16 normed rows takes a whole, unscaled, unheld BF16-activation wide \
+                 projection, not {} x {} over {rows} rows",
+                matrix.rows, matrix.columns
+            )));
+        }
+        let tile = WideTile::call(
+            matrix.weight.0,
+            input.0,
+            mixed.0,
+            matrix.rows,
+            matrix.columns,
+            rows,
+        )
+        .map_err(refusal)?;
+        let mut args = tile.args.to_vec();
+        args.push(normed.0);
+        cx.launch(self.shared[8], (tile.grid, (tile.block.0, 1, 1)), &args)
+    }
+
+    /// Whether [Self::project_bf16_rows] takes `matrix` over `rows` rows: a whole, unscaled
+    /// matrix on the bulk wide tile (unheld) or the skinny body, on a BF16-activation reading.
+    #[must_use]
+    pub fn takes_bf16_rows(
+        &self,
+        matrix: &TiledMatrix,
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> bool {
+        self.activation == TiledActivation::Bf16
+            && !exact
+            && rows > GEMV_MAX_BATCH
+            && matrix.scales.is_none()
+            && matrix.parts == [matrix.rows; 3]
+            && matrix.columns.is_multiple_of(8)
+            && match WidePolicy::GLM.bulk(matrix.rows, matrix.columns, rows) {
+                Route::Wide => !held,
+                Route::Skinny => true,
+                _ => false,
+            }
+    }
+
+    /// [Self::project] over input rows stored as BF16 words (`[rows][matrix.columns]`), the
+    /// bits of the f32 rows that hold the same values: the wide tile reads them as its
+    /// fragments' heads, the skinny body widens them.
+    ///
+    /// # Errors
+    /// A projection [Self::takes_bf16_rows] refuses, an input that is not 16-byte aligned, or
+    /// the driver's refusal.
+    pub fn project_bf16_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        matrix: &TiledMatrix,
+        (input, output): (Deviceptr, Deviceptr),
+        rows: usize,
+        (exact, held): (bool, bool),
+    ) -> Result<(), BackendError> {
+        if !self.takes_bf16_rows(matrix, rows, (exact, held)) || !input.0.is_multiple_of(16) {
+            return Err(refusal(format!(
+                "a projection over BF16 rows takes a whole, unscaled BF16-activation bulk \
+                 projection, not {} x {} over {rows} rows",
+                matrix.rows, matrix.columns
+            )));
+        }
+        let columns = matrix.columns;
+        if WidePolicy::GLM.bulk(matrix.rows, columns, rows) == Route::Wide {
+            let tile = WideTile::call(
+                matrix.weight.0,
+                input.0,
+                output.0,
+                matrix.rows,
+                columns,
+                rows,
+            )
+            .map_err(refusal)?;
+            return cx.launch(
+                self.shared[9],
+                (tile.grid, (tile.block.0, 1, 1)),
+                &tile.args,
+            );
+        }
+        cx.launch(
+            self.skinny16[matrix.rows.div_ceil(8) - 1],
+            ((rows.div_ceil(16) as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                matrix.weight.0,
+                input.0,
+                output.0,
+                matrix.rows as u64,
+                columns as u64,
+                rows as u64,
+                u64::from(held),
+            ],
+        )
     }
 
     /// Rounds `count` f32 values at `values` to BF16 in place.
@@ -364,8 +648,8 @@ impl TiledProjection {
         crate::roles::round_bf16(cx, self.hold, values, count)
     }
 
-    /// [Self::gemv] over one part's `rows` rows, its outputs then rounded by the pass when
-    /// `held`: the part a bulk route leaves on the row GEMV.
+    /// [Self::gemv] over one part's `rows` rows, its outputs rounded when `held`: on the
+    /// tensor-core kernel's store, or by the pass after the other row GEMVs (the same bits).
     fn gemv_held<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -375,8 +659,8 @@ impl TiledProjection {
         rows: usize,
         held: bool,
     ) -> Result<(), BackendError> {
-        self.gemv(cx, scratch, part, (input, out), rows)?;
-        if held {
+        let rounded = self.gemv(cx, scratch, part, (input, out), rows, held)?;
+        if held && !rounded {
             self.hold(cx, out, rows * part.rows)?;
         }
         Ok(())
@@ -389,7 +673,8 @@ impl TiledProjection {
     }
 
     /// The tiled GEMV over up to [GEMV_GROUP_ROWS] rows a launch, a group of [GEMV_MAX_BATCH]
-    /// rows a z-block, each the small launch's arithmetic.
+    /// rows a z-block, each the small launch's arithmetic. Returns whether the launches rounded
+    /// their outputs to BF16 ([Self::gemv_launch]).
     fn gemv<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -397,11 +682,13 @@ impl TiledProjection {
         matrix: &TiledMatrix,
         (input, output): (Deviceptr, Deviceptr),
         rows: usize,
-    ) -> Result<(), BackendError> {
+        held: bool,
+    ) -> Result<bool, BackendError> {
         let mut done = 0;
+        let mut rounded = held;
         while done < rows {
             let count = GEMV_GROUP_ROWS.min(rows - done);
-            self.gemv_launch(
+            rounded &= self.gemv_launch(
                 cx,
                 scratch,
                 matrix,
@@ -410,12 +697,16 @@ impl TiledProjection {
                     output.offset(done * matrix.rows * 4),
                 ),
                 count,
+                held,
             )?;
             done += count;
         }
-        Ok(())
+        Ok(rounded)
     }
 
+    /// One launch of the row GEMV. Returns whether it rounded its outputs to BF16: the
+    /// tensor-core kernel does on its store when `held`; the others leave a held output to the
+    /// rounding pass ([Self::hold]).
     fn gemv_launch<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -423,8 +714,42 @@ impl TiledProjection {
         matrix: &TiledMatrix,
         (input, output): (Deviceptr, Deviceptr),
         rows: usize,
-    ) -> Result<(), BackendError> {
+        held: bool,
+    ) -> Result<bool, BackendError> {
         let tiles = matrix.rows.div_ceil(TILE_ROWS);
+        if let Some(kernel) = self.mma_kernel(matrix, rows) {
+            let packed = self.packed_rows(matrix, rows);
+            let mut args = match packed {
+                Some(planes) => planes[..3].to_vec(),
+                None => vec![matrix.weight.0],
+            };
+            args.extend(matrix.scales.map(|scales| scales.0));
+            args.extend([
+                input.0,
+                output.0,
+                matrix.rows as u64,
+                matrix.columns as u64,
+                rows as u64,
+                scratch.partials.0,
+                scratch.counters.0,
+            ]);
+            args.extend(matrix.parts.map(|start| start as u64));
+            args.push(u64::from(held));
+            args.extend(packed.map(|planes| planes[3]));
+            cx.launch(
+                kernel,
+                (
+                    (
+                        tiles as u32,
+                        tiled_gemv_splits(tiles, matrix.columns) as u32,
+                        rows.div_ceil(MMA_GROUP_ROWS) as u32,
+                    ),
+                    (BLOCK, 1, 1),
+                ),
+                &args,
+            )?;
+            return Ok(held);
+        }
         let (kernel, splits, mut args) = match (matrix.scales, matrix.packed) {
             (None, Some(planes)) => (
                 self.gemv[2],
@@ -463,6 +788,113 @@ impl TiledProjection {
             kernel,
             ((tiles as u32, splits as u32, groups), (BLOCK, 1, 1)),
             &args,
+        )?;
+        Ok(false)
+    }
+
+    /// The packed copy the tensor-core row GEMV reads for `rows` rows of `matrix`: a BF16
+    /// matrix's, up to [PACKED_MMA_ROWS] rows. The row GEMV is bound by the weight's bytes there,
+    /// and the packed kernel gives the BF16 one's bits from three quarters of them; past that the
+    /// tiles are bound by their products and read the BF16 rows.
+    fn packed_rows(&self, matrix: &TiledMatrix, rows: usize) -> Option<[u64; 4]> {
+        self.mma_packed?;
+        matrix
+            .packed
+            .filter(|_| matrix.scales.is_none() && rows <= PACKED_MMA_ROWS)
+    }
+
+    /// The tensor-core row GEMV for `rows` rows of `matrix`, when it takes them, under a profile
+    /// that keeps `decode.tensor_cores` on: a BF16 matrix of whole 16-byte steps (over its packed
+    /// copy where [Self::packed_rows] has it), or an E4M3 matrix of whole 128-column blocks whose
+    /// parts start on a band of blocks, when the release does not quantise its input (the
+    /// quantising row GEMV is the FMA one). The n8 tiles cover the launch's tokens, up to a
+    /// group's 32.
+    fn mma_kernel(&self, matrix: &TiledMatrix, rows: usize) -> Option<Bound> {
+        if !matrix.weight.0.is_multiple_of(16) {
+            return None;
+        }
+        let [n1, n2, n4] = if self.packed_rows(matrix, rows).is_some() {
+            self.mma_packed?
+        } else if matrix.scales.is_some() {
+            let banded = |start: &usize| start.is_multiple_of(FP8_BLOCK) || *start == matrix.rows;
+            if self.quantise
+                || !matrix.columns.is_multiple_of(FP8_BLOCK)
+                || !matrix.parts.iter().all(banded)
+            {
+                return None;
+            }
+            self.mma_fp8?
+        } else {
+            if !matrix.columns.is_multiple_of(8) {
+                return None;
+            }
+            self.mma?
+        };
+        Some(match rows {
+            0..=8 => n1,
+            9..=16 => n2,
+            _ => n4,
+        })
+    }
+
+    /// This projection for a reader's own E4M3 copy of a BF16 matrix ([Self::quantise_weight]):
+    /// the input is read as it is, whatever the release does before its own FP8 linears, so the
+    /// copy's rows take the tensor cores ([Self::mma_kernel]). The copy is the reader's
+    /// approximation (a drafter's head), never a matrix the release states as FP8.
+    #[must_use]
+    pub const fn unquantised(mut self) -> Self {
+        self.quantise = false;
+        self
+    }
+
+    /// Whether a row projection of an E4M3 matrix takes the tensor cores here
+    /// ([Self::mma_kernel]): what makes an FP8 copy of a BF16 matrix worth its reader's while.
+    #[must_use]
+    pub const fn fp8_rows_on_tensor_cores(&self) -> bool {
+        self.mma_fp8.is_some() && !self.quantise
+    }
+
+    /// The bytes of the codes and of the scales [Self::quantise_weight] writes for a
+    /// `rows x columns` matrix.
+    #[must_use]
+    pub const fn weight_bytes(rows: usize, columns: usize) -> (usize, usize) {
+        (
+            rows * columns,
+            rows.div_ceil(FP8_BLOCK) * (columns / FP8_BLOCK) * 4,
+        )
+    }
+
+    /// The BF16 `rows x columns` matrix at `weight` as a block-scaled E4M3 one: a code a value at
+    /// `codes` and one f32 scale a 128 x 128 block at `scales` ([Self::weight_bytes]), a block's
+    /// scale its largest magnitude over 448 and a code the value over it, rounded to nearest.
+    /// The launch is queued; the caller waits for it before it frees `weight`.
+    ///
+    /// # Errors
+    /// A matrix that is not whole 128-column blocks, or the driver's refusal.
+    pub fn quantise_weight<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        weight: Deviceptr,
+        (codes, scales): (Deviceptr, Deviceptr),
+        rows: usize,
+        columns: usize,
+    ) -> Result<(), BackendError> {
+        if !columns.is_multiple_of(FP8_BLOCK) || rows == 0 {
+            return Err(refusal(format!(
+                "a weight is quantised in whole 128-column blocks, not {rows} x {columns}"
+            )));
+        }
+        cx.launch(
+            self.blocks,
+            (
+                (
+                    (columns / FP8_BLOCK) as u32,
+                    rows.div_ceil(FP8_BLOCK) as u32,
+                    1,
+                ),
+                (BLOCK, 1, 1),
+            ),
+            &[weight.0, codes.0, scales.0, rows as u64, columns as u64],
         )
     }
 
@@ -635,9 +1067,19 @@ impl TiledProjection {
         held: bool,
     ) -> Result<(), BackendError> {
         if rows <= GEMV_GROUP_ROWS {
-            self.gemv_launch(cx, scratch, matrix, (input, output), rows)?;
-            if held {
+            let rounded = self.gemv_launch(cx, scratch, matrix, (input, output), rows, held)?;
+            if held && !rounded {
                 self.hold(cx, output, rows * matrix.rows)?;
+            }
+            return Ok(());
+        }
+        // Past a launch's rows the tensor-core row GEMV keeps its own bits: each part on its own
+        // (its outputs are a run of `rows` of them), in launches of GEMV_GROUP_ROWS rows.
+        if self.mma_kernel(matrix, rows).is_some() {
+            for (first, end) in matrix.spans() {
+                let part = matrix.part(first, end);
+                let out = output.offset(rows * first * 4);
+                self.gemv_held(cx, scratch, &part, (input, out), rows, held)?;
             }
             return Ok(());
         }
@@ -703,7 +1145,17 @@ pub const fn grouped_items(slots: usize, experts: usize) -> usize {
 pub struct GroupedExperts {
     plan: Bound,
     mma: Bound,
+    /// `block_experts_q8_mma_bf16o`: the down projection's slot rows as BF16 words,
+    /// [Self::project_bf16_rows].
+    mma_bf16o: Bound,
+    /// `block_experts_q8_swiglu_mma`: gate, up, the held SwiGLU and the activation's E4M3
+    /// codes in one launch, [Self::project_swiglu].
+    swiglu: Bound,
 }
+
+/// BLOCK_Q8_STAGES stages of `block_experts_q8_swiglu_mma`'s 64 rows over 256 weight rows, its
+/// row map, both tables' weight scales and the rows' largest magnitudes.
+const SWIGLU_Q8_SHARED: u32 = 4 * (64 * 64 + 256 * 64 + 64 * 4) + 64 * 4 + 2 * 128 * 4 + 4 * 64 * 4;
 
 impl GroupedExperts {
     /// Loads the plan and the q8 expert tile.
@@ -725,7 +1177,28 @@ impl GroupedExperts {
             Precision::Fp8E4M3,
             Q8_SHARED,
         )?;
-        Ok(Self { plan, mma })
+        let mma_bf16o = Bound::shared(
+            cuda,
+            image,
+            image.bytes(),
+            "block_experts_q8_mma_bf16o",
+            Precision::Fp8E4M3,
+            Q8_SHARED,
+        )?;
+        let swiglu = Bound::shared(
+            cuda,
+            image,
+            image.bytes(),
+            "block_experts_q8_swiglu_mma",
+            Precision::Fp8E4M3,
+            SWIGLU_Q8_SHARED,
+        )?;
+        Ok(Self {
+            plan,
+            mma,
+            mma_bf16o,
+            swiglu,
+        })
     }
 
     /// Orders and cuts the slots `call` names.
@@ -761,6 +1234,65 @@ impl GroupedExperts {
         (cols, inner, top_k): (usize, usize, usize),
         route: Option<Deviceptr>,
     ) -> Result<(), BackendError> {
+        self.launch_q8(
+            cx,
+            self.mma,
+            table,
+            (items, sorted, max_items),
+            (codes, scales),
+            out,
+            (cols, inner, top_k),
+            route,
+        )
+    }
+
+    /// [Self::project] with `route`, each slot's row stored as `cols` BF16 words at `out`
+    /// (`token_combine_held_bf16y` reads them): the f32 row's value rounded once, which
+    /// `token_combine_held` would round on its read.
+    ///
+    /// # Errors
+    /// As [Self::project].
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_bf16_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        items: (Deviceptr, Deviceptr, usize),
+        activation: (Deviceptr, Deviceptr),
+        out: Deviceptr,
+        shape: (usize, usize, usize),
+        route: Deviceptr,
+    ) -> Result<(), BackendError> {
+        if !shape.0.is_multiple_of(2) {
+            return Err(refusal(format!(
+                "BF16 slot rows of an odd {} columns",
+                shape.0
+            )));
+        }
+        self.launch_q8(
+            cx,
+            self.mma_bf16o,
+            table,
+            items,
+            activation,
+            out,
+            shape,
+            Some(route),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q8<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        kernel: Bound,
+        table: Deviceptr,
+        (items, sorted, max_items): (Deviceptr, Deviceptr, usize),
+        (codes, scales): (Deviceptr, Deviceptr),
+        out: Deviceptr,
+        (cols, inner, top_k): (usize, usize, usize),
+        route: Option<Deviceptr>,
+    ) -> Result<(), BackendError> {
         if !cols.is_multiple_of(32) || !inner.is_multiple_of(FP8_BLOCK) || inner > Q8_MAX_INNER {
             return Err(refusal(format!(
                 "a grouped expert tile of {cols} outputs over {inner} columns: the q8 tile takes \
@@ -768,7 +1300,7 @@ impl GroupedExperts {
             )));
         }
         cx.launch(
-            self.mma,
+            kernel,
             (
                 (cols.div_ceil(FP8_BLOCK) as u32, 1, max_items as u32),
                 (BLOCK, 1, 1),
@@ -784,6 +1316,58 @@ impl GroupedExperts {
                 sorted.0,
                 top_k as u64,
                 route.map_or(0, |route| route.0),
+            ],
+        )
+    }
+
+    /// [Self::project] over the gate table and again over the up table, `token_swiglu_held`
+    /// (clamped at `limit` when it is positive) over both outputs and `block_quantise_rows` over
+    /// the result, in one launch with the same bits: the activation's E4M3 codes and 128-column
+    /// scales land in `activation` for the item rows alone, the down projection's input, and the
+    /// gate, up and activation rows are never written. `codes` must not overlap `activation`.
+    ///
+    /// # Errors
+    /// Outputs that are not whole 128-column blocks, an inner the tile does not hold, or the
+    /// driver's refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_swiglu<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        (gate, up): (Deviceptr, Deviceptr),
+        (items, sorted, max_items): (Deviceptr, Deviceptr, usize),
+        (codes, scales): (Deviceptr, Deviceptr),
+        activation: (Deviceptr, Deviceptr),
+        (cols, inner, top_k): (usize, usize, usize),
+        limit: f32,
+    ) -> Result<(), BackendError> {
+        if !cols.is_multiple_of(FP8_BLOCK)
+            || !inner.is_multiple_of(FP8_BLOCK)
+            || inner > Q8_MAX_INNER
+        {
+            return Err(refusal(format!(
+                "a fused gate and up of {cols} outputs over {inner} columns: the tile takes whole \
+                 128-column outputs over whole 128-column blocks up to {Q8_MAX_INNER}"
+            )));
+        }
+        cx.launch(
+            self.swiglu,
+            (
+                ((cols / FP8_BLOCK * 2) as u32, 1, max_items as u32),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                gate.0,
+                up.0,
+                items.0,
+                codes.0,
+                scales.0,
+                activation.0.0,
+                activation.1.0,
+                cols as u64,
+                inner as u64,
+                sorted.0,
+                top_k as u64,
+                u64::from(limit.to_bits()),
             ],
         )
     }

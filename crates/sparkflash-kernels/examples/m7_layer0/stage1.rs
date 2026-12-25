@@ -311,7 +311,7 @@ pub(crate) fn stage1(args: &Args) -> Result<(), String> {
         let rms_ok = s_rms.max_delta <= 3e-4;
         let fp8_ok = s_fp8.exact_pct() >= 99.5 && s_fp8.max_delta <= 1.0;
         if s_fp8.exact != s_fp8.len {
-            // The diagnosis is conditional on what the bytes show (D8 review M3): a quantiser-rule
+            // The diagnosis is conditional on what the bytes show (quantiser review M3): a quantiser-rule
             // difference moves codes by more than one AND moves block scales, while the fixed-order
             // vs sequential 1/rms residual is one code with bit-exact scales.
             if s_scales.all_exact() && s_fp8.max_delta <= 1.0 {

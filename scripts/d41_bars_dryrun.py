@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""D41 bars dry-run proof for the task-12 proposal.
+"""parity bars dry-run proof for the task-12 proposal.
 
 Proves, against the canonical oracle and the existing m1w refused tree, that a bars file only
 changes the oracle leg's BARED/UNBARED/FAIL state and can never turn a refusal (no token) into a
@@ -205,7 +205,7 @@ def log_text(path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="D41 bars dry-run proof (proposal status; never a gate)")
+    parser = argparse.ArgumentParser(description="parity bars dry-run proof (proposal status; never a gate)")
     parser.add_argument("--proposal-dir", required=True, help="directory written by scripts/d41_bars_proposal.py")
     parser.add_argument("--out-dir", required=True, help="dry-run output directory (synthetic tree + logs)")
     parser.add_argument("--m1w-device", default=M1W_DEVICE, help="existing m1w refused device tree")
@@ -289,7 +289,7 @@ def main(argv=None):
         "all_pass": all(check["pass"] for check in checks),
     }
     write_json(os.path.join(work, "dryrun-summary.json"), summary)
-    lines = ["# D41 bars dry-run proof", "", "- proposal dir: " + os.path.abspath(args.proposal_dir), "- proposal status: " + str(summary["proposal_status"]), "- synthetic device token ids: " + str(synthetic["tokens"]), "", "## Scenarios", "", "| scenario | exit | overall | token | oracle |", "| :-- | ---: | :-- | :-- | :-- |"]
+    lines = ["# parity bars dry-run proof", "", "- proposal dir: " + os.path.abspath(args.proposal_dir), "- proposal status: " + str(summary["proposal_status"]), "- synthetic device token ids: " + str(synthetic["tokens"]), "", "## Scenarios", "", "| scenario | exit | overall | token | oracle |", "| :-- | ---: | :-- | :-- | :-- |"]
     for name, item in scenarios.items():
         lines.append("| %s | %s | %s | %s | %s |" % (name, item["exit"], overall_verdict(item["doc"]), token_verdict(item["doc"]), oracle_verdict(item["doc"])))
     lines += ["", "## Checks", ""]

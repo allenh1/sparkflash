@@ -17,7 +17,7 @@ meet (section 4's I note, ruled 2026-11-28). GLM's device FP8 activation scale i
 * **S4.**
   * *The identity.* A base serve's numerics line and ledger name GLM: `zai-org/GLM-5.3-Flash ...
     status=registered`, `ledger GLM`, and "Kimi Delta Attention block 22" for the KDA stack.
-  * *Registration.* Numerics version 5 is registered (D132,
+  * *Registration.* Numerics version 5 is registered with its drift miss (D132,
     [v5-bulk-prefill.md](../numerics/glm53/v5-bulk-prefill.md)), and version 4 is retired.
   * *The monitor pair.* It is decided, not ported. The fused body has no per-slot expert row for
     the monitor format to compare. The committed version 1 against version 2 pair stays. A reorder
@@ -443,7 +443,7 @@ Deleted on 2026-11-26; this section is its inventory as it stood. The size below
   | greedy lanes | 44.5-45.2 tok/s | 55.5-56.5 tok/s each |
   | sampled lanes | 38.6-38.8 tok/s | 46.2-47.4 tok/s each |
 
-  Two earlier records: bulk prefill at 979-993 tok/s on a 6.6k-token prompt (D101), and DFlash 2
+  Two earlier records: bulk prefill at 979-993 tok/s on a 6.6k-token prompt, and DFlash 2
   at 80.7 tok/s on one stream at the 1M window, with 90.3 % of drafts accepted (2026-11-05).
 * **Served gates.** Lanes and interleave pass. Turns fail, as on the reference build (`cached 0`,
   section 3.2 of doc 07).
@@ -574,7 +574,7 @@ capture has not yet been run with it, so A.3 remains owed.
      wire is f32 and the sum is rounded once.
    * **The order of f32 sums may change:** a different split-K, a tile, a fused launch, the rank
      fold.
-   * **A linear map may be reassociated** (D125, 2026-11-26). The absorbed MLA evaluates the
+   * **A linear map may be reassociated** (D125: absorbing a low-rank projection is an allowed reorder, 2026-11-26). The absorbed MLA evaluates the
      producer's `kv_b` expansion in another order and never rounds the per-head keys and values
      to BF16. Nothing is narrowed and no part is substituted, so it is a reorder. It is held by
      the host reference's expanded mode: expanded agrees with the producer at zero or one ulp on
@@ -752,7 +752,7 @@ capture has not yet been run with it, so A.3 remains owed.
       `activation_scheme: dynamic` that gives 18/20 top-1, mean `|NLL delta| = 3.93e-02`, max
       `4.34e-01`. Native FP8 producer comparison requires a CUDA/XPU host.
     **What the capture leaves owed.**
-    * The absorbed block's 3.6e-3 to 3.9e-3 is declared a reorder (D125), on the condition that
+    * The absorbed block's 3.6e-3 to 3.9e-3 is declared a reorder (D125: absorbing a low-rank projection is an allowed reorder), on the condition that
       the host reference's expanded mode meets the producer at zero or one ulp. **Done
       (2026-11-26).** The host reference runs the producer's own order through
       `mla_attention.form = expanded` (a layout value; a rank serves `absorbed`), and
@@ -767,7 +767,7 @@ capture has not yet been run with it, so A.3 remains owed.
       Expanded reproduces the producer's `kv_b` expansion, its BF16 keys and values and its
       BF16 logits (`modeling_glm5_next.py` 1165, 1089) to the last ulp, so the wiring is
       proved and the 3.9e-3 is the two intermediate BF16 roundings the absorbed form never
-      makes. Absorbed sits at 3.897e-3 median against the 1e-2 bar D125 set before this run.
+      makes. Absorbed sits at 3.897e-3 median against the 1e-2 bar the absorb reorder (D125) set before this run.
       The layers after 3 diverge in their *inputs* (the absorbed form's own rounding
       propagates), so only layer 3 is a same-input comparison.
     * The end-to-end bar is not met and is not widened. Both misses are fixture ties, so the

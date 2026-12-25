@@ -217,6 +217,42 @@ pub fn share_rows(
     depths
 }
 
+/// Trims the rows of the sequences marked `capped` so that the step they share costs at most
+/// `growth` (a fraction) more than it would if each of them took at most `free` rows: the deepest
+/// capped sequence gives up a row at a time, never going under `free`. A sequence's extra rows
+/// lengthen every sequence's step, so one sequence's long, likely chain (a copied continuation)
+/// may not slow the others by more than that. `depths` are rows past each sequence's anchor.
+pub fn cap_rows(
+    depths: &mut [usize],
+    capped: &[bool],
+    free: usize,
+    growth: f64,
+    wall: &dyn StepWall,
+) {
+    let seqs = depths.len();
+    let rows = |depths: &[usize]| seqs + depths.iter().sum::<usize>();
+    let base: usize = seqs
+        + depths
+            .iter()
+            .zip(capped)
+            .map(|(&depth, &cap)| if cap { depth.min(free) } else { depth })
+            .sum::<usize>();
+    let limit = wall.ms(seqs, base) * (1.0 + growth);
+    while wall.ms(seqs, rows(depths)) > limit {
+        let deepest = depths
+            .iter()
+            .zip(capped)
+            .enumerate()
+            .filter(|(_, (depth, cap))| **cap && **depth > free)
+            .max_by_key(|(index, (depth, _))| (**depth, std::cmp::Reverse(*index)))
+            .map(|(index, _)| index);
+        match deepest {
+            Some(index) => depths[index] -= 1,
+            None => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +267,25 @@ mod tests {
         seq_ms: 2.3,
         band_rows: 16,
     };
+
+    #[test]
+    fn a_capped_sequence_slows_the_shared_step_by_at_most_the_growth() {
+        // Five sequences, one copying 15 rows: 5 anchors + 4 x 3 drafts + 15 = 32 rows, 160.2 ms
+        // against 116.2 ms with the copy at 4 rows (21 rows); 5% more is 122.01 ms, so the copy
+        // keeps 5 rows (22 rows, 120.2 ms).
+        let mut depths = [3, 3, 15, 3, 3];
+        let capped = [false, false, true, false, false];
+        cap_rows(&mut depths, &capped, 4, 0.05, &FLAT);
+        assert_eq!(depths, [3, 3, 5, 3, 3]);
+        // Under the cap nothing moves, and an uncapped sequence is never trimmed.
+        let mut depths = [9, 4];
+        cap_rows(&mut depths, &[false, true], 4, 0.05, &FLAT);
+        assert_eq!(depths, [9, 4]);
+        // Two deep copies give up rows deepest first, never under the free rows.
+        let mut depths = [12, 8, 2];
+        cap_rows(&mut depths, &[true, true, false], 4, 0.0, &FLAT);
+        assert_eq!(depths, [4, 4, 2]);
+    }
 
     #[test]
     fn rows_go_to_the_likeliest_drafts_while_they_pay() {

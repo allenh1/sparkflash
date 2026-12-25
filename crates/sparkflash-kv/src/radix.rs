@@ -488,6 +488,43 @@ impl RadixTree {
         true
     }
 
+    /// Removes a page and everything cached beneath it, when no live sequence holds any of it.
+    ///
+    /// This is for a page whose payload is gone (a page that lived only in the remote pool and
+    /// was lost there). A prefix is only usable up to its first missing page, so the pages
+    /// beneath it are unreachable too, and leaving the node in place would make every later
+    /// insert of the same prompt reuse a page that cannot be read.
+    ///
+    /// Returns the pages that are now free, the given one first. Returns nothing, and removes
+    /// nothing, when the page is unknown or any node in the subtree is pinned.
+    pub fn remove_subtree(&mut self, page: PageId) -> Vec<PageId> {
+        let Some(&top) = self.page_index.get(&page) else {
+            return Vec::new();
+        };
+        let mut order = vec![top];
+        let mut next = 0;
+        while next < order.len() {
+            let Some(node) = self.nodes.get(&order[next]) else {
+                return Vec::new();
+            };
+            if node.refs != 0 {
+                return Vec::new();
+            }
+            order.extend(node.children.values().copied());
+            next += 1;
+        }
+        let mut freed = Vec::with_capacity(order.len());
+        // Leaves first, so every detach sees a node whose children are already gone.
+        for node in order.iter().rev() {
+            if let Some(page) = self.nodes.get(node).and_then(|entry| entry.page) {
+                freed.push(page);
+            }
+            self.detach_node(*node);
+        }
+        freed.reverse();
+        freed
+    }
+
     /// Evicts up to the requested number of least-recently-used unpinned leaf pages.
     ///
     /// Returns the pages that are now free. It may return fewer than requested when nothing
@@ -580,6 +617,36 @@ mod tests {
 
     fn tokens(len: usize, seed: u32) -> Vec<u32> {
         (0..len).map(|i| seed + i as u32).collect()
+    }
+
+    #[test]
+    fn a_subtree_goes_whole_or_not_at_all() {
+        let mut tree = RadixTree::new();
+        let long = tokens(KV_PAGE_TOKENS * 4, 1000);
+        let outcome = tree.insert(&long);
+        let pages: Vec<PageId> = outcome.pages_added.iter().map(|(_, page)| *page).collect();
+        // A branch off the second page: it shares pages 0 and 1 and adds one of its own.
+        let mut branch = long[..KV_PAGE_TOKENS * 2].to_vec();
+        branch.extend(tokens(KV_PAGE_TOKENS, 9000));
+        let branch_page = tree.insert(&branch).pages_added[0].1;
+
+        // Pinned anywhere beneath: nothing moves.
+        tree.attach(&outcome.path).unwrap();
+        assert!(tree.remove_subtree(pages[1]).is_empty());
+        assert_eq!(tree.page_count(), 5);
+        tree.release(&outcome.path).unwrap();
+
+        // Unpinned: the page and everything under it go, the page above stays.
+        let mut freed = tree.remove_subtree(pages[1]);
+        assert_eq!(freed[0], pages[1]);
+        freed.sort_unstable();
+        let mut expected = vec![pages[1], pages[2], pages[3], branch_page];
+        expected.sort_unstable();
+        assert_eq!(freed, expected);
+        assert_eq!(tree.page_count(), 1);
+        assert_eq!(tree.match_prefix(&long).matched_tokens, KV_PAGE_TOKENS);
+        tree.check_invariants().unwrap();
+        assert!(tree.remove_subtree(pages[1]).is_empty(), "already gone");
     }
 
     #[test]

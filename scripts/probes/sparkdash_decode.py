@@ -37,7 +37,7 @@ at its natural end). Per-stream rate is the engine's own post-first-token decode
 completion tokens over the wave's wall span, which includes every stream's cold prefill.
 
 Measure on a fresh epoch. A two-hour-old instance read 1.7x to 3.2x slower on prefill than a fresh
-boot of the same binary (docs/serving.md, D107).
+boot of the same binary (docs/serving.md).
 """
 
 import argparse

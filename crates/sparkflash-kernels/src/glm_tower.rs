@@ -25,8 +25,9 @@
 //! the merger is a projection, a LayerNorm with its GELU, and a bias-free gated SwiGLU.
 
 use crate::cuda_driver::{Cuda, Deviceptr, Kernel};
-use crate::vision_tower::PlacedTensor;
+use crate::vision_tower::{PlacedTensor, SAMPLES_BYTES};
 use sparkflash_engine::{DType, WeightSource};
+use sparkflash_vision::front_end::SampleTable;
 
 pub use crate::vision_tower::{BASE_PREFIX, RELEASED_PREFIX};
 /// The tower's width.
@@ -187,6 +188,8 @@ pub struct GlmTower {
     offsets: std::collections::BTreeMap<String, u64>,
     /// The arena's byte length, for the release.
     pub arena_bytes: usize,
+    /// The patch kernel's [SampleTable], in the arena.
+    samples: Deviceptr,
     kernels: Kernels,
 }
 
@@ -206,6 +209,7 @@ impl GlmTower {
         cubin: &[u8],
         span_rows_cubin: &[u8],
         source: &dyn WeightSource,
+        samples: &SampleTable,
     ) -> Result<Self, String> {
         let tensors = tower_tensors();
         // The patch weight's rows are a token's features, and the GEMM that reads it walks K in
@@ -223,6 +227,8 @@ impl GlmTower {
             });
             at += (rows * stride * 2).next_multiple_of(ALIGN);
         }
+        let samples_at = at;
+        at += SAMPLES_BYTES;
         let mut total = 0usize;
         let arena = cuda.alloc(at, &mut total)?;
         let mut offsets = std::collections::BTreeMap::new();
@@ -263,7 +269,7 @@ impl GlmTower {
                 }
                 offsets.insert(item.name.clone(), dst.0);
             }
-            Ok(())
+            cuda.copy_htod(&arena.offset(samples_at), &samples.bytes())
         };
         if let Err(error) = upload() {
             cuda.free_buffers(&[&arena]);
@@ -299,6 +305,7 @@ impl GlmTower {
             arena,
             offsets,
             arena_bytes: total,
+            samples: arena.offset(samples_at),
             kernels,
         })
     }
@@ -480,6 +487,7 @@ impl GlmTower {
                     (256, 1, 1),
                     &[
                         canvas_dev.0,
+                        self.samples.0,
                         patched.0,
                         height as u64,
                         width as u64,

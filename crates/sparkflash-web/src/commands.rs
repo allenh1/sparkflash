@@ -42,6 +42,17 @@ pub struct CommandSpec {
     pub kind: String,
 }
 
+/// Whether a variable's value is a secret by its name: a key, token, secret or password, but
+/// not the path of a file that holds one.
+#[must_use]
+pub fn names_a_secret(variable: &str) -> bool {
+    let name = variable.to_ascii_uppercase();
+    !name.ends_with("_FILE")
+        && ["KEY", "TOKEN", "SECRET", "PASSWORD"]
+            .iter()
+            .any(|word| name.contains(word))
+}
+
 impl CommandSpec {
     /// A single line for the UI and the logs.
     #[must_use]
@@ -50,7 +61,12 @@ impl CommandSpec {
         for (key, value) in &self.env {
             line.push_str(key);
             line.push('=');
-            line.push_str(&shell_quote(value));
+            // The line is shown in the job list and kept in its log; a secret is not.
+            if names_a_secret(key) {
+                line.push_str("***");
+            } else {
+                line.push_str(&shell_quote(value));
+            }
             line.push(' ');
         }
         line.push_str(&shell_quote(&self.program));
@@ -84,11 +100,6 @@ pub fn convert_command(config: &SparkConfig, rank: usize) -> CommandSpec {
         "--tp-rank".to_owned(),
         rank_text,
     ];
-    // 640-wide routed-expert padding is DeepSeek's layout; the GLM and Qwen converters refuse
-    // nothing of it but have no padded layout to write.
-    if !(config.is_glm() || config.is_qwen()) {
-        convert_args.push("--no-pad-moe-640".to_owned());
-    }
     convert_args.push("--no-verify".to_owned());
     let label = format!("Convert rank {rank} ({})", node.ssh);
     if node.local {
@@ -597,7 +608,6 @@ mod tests {
             "4",
             "--tp-rank",
             "0",
-            "--no-pad-moe-640",
             "--no-verify",
         ] {
             assert!(
@@ -609,23 +619,16 @@ mod tests {
     }
 
     #[test]
-    fn a_glm_convert_omits_the_deepseek_padding_flag_and_launch_reads_the_cubins() {
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::GLM_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::GLM_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        config.engine.kind = crate::config::GLM_ENGINE_ID.to_owned();
+    fn a_glm_convert_is_planned_at_its_world_and_launch_reads_the_cubins() {
+        let config = crate::config::tests::plan("glm5-next-fp8");
         let convert = convert_command(&config, 0);
         assert_eq!(convert.program, config.binary_path().display().to_string());
-        assert!(!convert.args.iter().any(|arg| arg == "--no-pad-moe-640"));
         assert!(convert.args.iter().any(|arg| arg == "--tp-world-size"));
         assert!(convert.args.iter().any(|arg| arg == "4"));
 
         let launch = serve_action_command(&config, ServeAction::Launch);
-        assert_eq!(
-            launch.env["SPARKFLASH_MODEL"],
-            crate::config::GLM_WEIGHTS_ID
-        );
+        assert_eq!(launch.env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!launch.env.contains_key("SPARKFLASH_MODEL"));
         assert_eq!(
             launch.env["SPARKFLASH_CONTEXT"],
             config.runtime.max_context_tokens.to_string()
@@ -653,7 +656,11 @@ mod tests {
         config.model.checkpoint = "/data/DeepSeek-V4.1-Flash".to_owned();
         let prepare = prepare_command(&config, 1);
         assert_eq!(prepare.kind, "prepare-r1");
-        assert!(prepare.label.contains(crate::config::DEFAULT_MODEL_ID));
+        assert!(
+            prepare
+                .label
+                .contains(&crate::config::default_release().release.id)
+        );
         assert_eq!(prepare.program, "ssh");
         assert!(
             prepare
@@ -707,7 +714,6 @@ mod tests {
                 "4",
                 "--tp-rank",
                 "1",
-                "--no-pad-moe-640",
                 "--no-verify",
             ] {
                 expected.push(' ');
@@ -738,56 +744,36 @@ mod tests {
     }
 
     #[test]
-    fn a_solo_qwen_launch_uses_the_local_script_and_no_ssh() {
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
+    fn a_one_spark_qwen36_launch_is_the_group_launcher_at_world_one() {
+        // Doc 11 C2b: Qwen3.6 serves on the base, so one Spark is a group of one that the group
+        // launcher starts on this Spark (rank 0 is local, so no ssh).
+        let config = crate::config::tests::plan("qwen36-35b-a3b-fp8");
+        assert_eq!(config.cluster.nodes.len(), 1);
+        let command = serve_action_command(&config, ServeAction::Launch);
+        assert_eq!(command.program, "bash");
+        assert!(command.args[0].ends_with("scripts/serve-four-node.sh"));
+        assert_eq!(command.env["SPARK_WORLD"], "1");
+        assert_eq!(command.env["SPARK_LOCAL_RANKS"], "0");
+        assert_eq!(command.env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!command.env.contains_key("SPARKFLASH_MODEL"));
+        assert!(!command.env.contains_key("SPARKFLASH_QWEN_CONVERTED_DIR"));
+    }
+
+    #[test]
+    fn a_recurrence_launch_uses_the_local_script_and_no_ssh() {
+        let mut config = crate::config::tests::plan("dory1-4b-bf16");
         config.model.cubins.clear();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
-        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
+        config.runtime.max_context_tokens = 4_096;
+        assert_eq!(config.cluster.nodes.len(), 1);
         let command = serve_action_command(&config, ServeAction::Launch);
         assert_eq!(command.program, "bash");
         assert!(command.args[0].ends_with("scripts/serve-single-node.sh"));
         assert_eq!(command.args[1], "launch");
-        assert_eq!(
-            command.env["SPARKFLASH_MODEL"],
-            crate::config::QWEN_WEIGHTS_ID
-        );
-        assert_eq!(
-            command.env["SPARKFLASH_CONTEXT"],
-            crate::config::QWEN_CONTEXT_TOKENS.to_string()
-        );
-        // The one rank file the pack boots from, in the directory its conversion writes.
-        assert_eq!(
-            command.env["SPARKFLASH_QWEN_CONVERTED_DIR"],
-            config.converted_path().display().to_string()
-        );
+        assert_eq!(command.env["SPARKFLASH_SERVED_MODEL_NAME"], config.model.id);
+        assert!(!command.env.contains_key("SPARKFLASH_MODEL"));
+        assert_eq!(command.env["SPARKFLASH_CONTEXT"], "4096");
         assert!(!command.args.iter().any(|arg| arg == "ssh"));
         assert_eq!(command.label, "Start server");
-    }
-
-    #[test]
-    fn a_solo_qwen_conversion_writes_one_rank_file() {
-        let mut config = SparkConfig::default();
-        config.model.weights = crate::config::QWEN_WEIGHTS_ID.to_owned();
-        config.model.id = crate::config::QWEN_MODEL_ID.to_owned();
-        config.model.checkpoint = "/data/Qwen3.8-Flash-Next-NVFP4".to_owned();
-        config.model.cubins.clear();
-        config.engine.kind = crate::config::QWEN_ENGINE_ID.to_owned();
-        config.runtime.max_context_tokens = crate::config::QWEN_CONTEXT_TOKENS;
-        config.cluster.nodes = vec![crate::config::NodeConfig::new("this-spark.local", "", true)];
-        let command = convert_command(&config, 0);
-        assert_eq!(command.kind, "convert-r0");
-        let world = command
-            .args
-            .windows(2)
-            .find(|pair| pair[0] == "--tp-world-size")
-            .map(|pair| pair[1].as_str());
-        assert_eq!(world, Some("1"));
-        // 640-wide routed-expert padding is DeepSeek's layout; the Qwen converter writes none.
-        assert!(!command.args.iter().any(|arg| arg == "--no-pad-moe-640"));
     }
 
     #[test]

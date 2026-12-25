@@ -18,7 +18,7 @@
 //! This is the Phase-3 stage harness for the last kernel between a full layer stack and a token.
 //! The subject is one cert_lm_head_sm121 call per tensor-parallel rank over that rank's 32,320 rows
 //! of the released head.weight (BF16 [129,280 x 5,120]), hidden width 5,120, grid 32 x 128 threads,
-//! the pinned cubin 14,888 B / 7394b129... (D31: the count reduction is fixed and re-pinned;
+//! the pinned cubin 14,888 B / 7394b129... (the count reduction is fixed and re-pinned;
 //! windows b21/b23 measured the pre-fix a833a336... artifact and keep that sha in their record),
 //! verified by size and sha256 before any device allocation. The four rank shards are all launched in this run and the 129,280-way argmax is
 //! assembled from all four - a single rank is never presented as "the argmax".

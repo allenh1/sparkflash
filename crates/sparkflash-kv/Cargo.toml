@@ -26,6 +26,7 @@ description = "3-tier radix KV cache, CSA2 page tables and SWA Bounded Replay pl
 cuda = ["dep:libloading"]
 
 [dependencies]
+blake3 = { workspace = true }
 libc = { workspace = true }
 libloading = { version = "0.8", optional = true }
 parking_lot = { workspace = true }

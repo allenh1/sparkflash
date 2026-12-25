@@ -77,7 +77,7 @@ fn the_released_document_parses_its_hybrid_schedule_and_geometry() {
         inkling.layer_expert_formats[40],
         WeightFormat::MxFp8Row { block: 32 }
     );
-    // The groups' activation rules are read as values (doc 09 D127), one a layer the groups name.
+    // The groups' activation rules are read as values (D127: activations follow the release's recipe), one a layer the groups name.
     use sparkflash_model::format::ActivationRule;
     assert_eq!(
         inkling.layer_expert_activations[0],

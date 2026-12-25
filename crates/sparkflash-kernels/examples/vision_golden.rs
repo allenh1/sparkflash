@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The device vision tower against the reference's goldens (DECISIONS.md D59).
+//! The device vision tower against the reference's goldens (D59: the vision path).
 //!
 //! The goldens come from the checkpoint's own vision.py and image_processor.py run under torch
 //! (bf16, CUDA). Per image, `<name>.json` holds the grids and the image's file name,
@@ -21,9 +21,9 @@
 //! the aligner rows (bf16 [rows, 5120]); `delims.bin` holds image_start, image_newline and
 //! image_end (bf16 [3, 5120]).
 //!
-//! The canvas comes from sparkflash-vision's `prepare`, so the patch check covers the front end and
+//! The canvas comes from the release's served front end, so the patch check covers the front end and
 //! the patchify kernel together. It must be exact for a lossless file; a JPEG decodes within 4
-//! levels of libjpeg-turbo (D59), so its patches are reported, not judged. The delimiter rows must
+//! levels of libjpeg-turbo (D59: the vision path), so its patches are reported, not judged. The delimiter rows must
 //! be exact too. The later
 //! stages sum in the device's own order, so for them the harness reports the share of equal values,
 //! the largest and mean absolute difference, the relative L2 error and the cosine similarity.
@@ -42,9 +42,14 @@ use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use sparkflash_kernels::vision_tower::{
     DIM, Delimiter, PATCH, PATCH_FEATURES, PATCH_STRIDE, Probe, ROW, VisionShape, VisionTower,
 };
-use sparkflash_vision::{ImageFormat, PrepOptions, prepare};
-use std::path::{Path, PathBuf};
+use sparkflash_model::vision::{VisionCodec as _, VisionOptions};
+use sparkflash_vision::{DecodeLimits, ImageFormat};
+use std::path::PathBuf;
 use std::time::Instant;
+
+#[path = "support/golden.rs"]
+mod golden;
+use golden::{bf16s, download, front, read, report};
 
 struct Args {
     checkpoint: PathBuf,
@@ -94,7 +99,8 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("checkpoint source: {error}"))?;
     let cubin = read(&args.cubin)?;
     let started = Instant::now();
-    let mut tower = VisionTower::load(&cuda, &cubin, &source)?;
+    let front = front(&args.checkpoint)?;
+    let mut tower = VisionTower::load(&cuda, &cubin, &source, front.tower().samples())?;
     println!(
         "loaded {:.0} MB of weights in {:.1} s",
         tower.device_bytes() as f64 / 1e6,
@@ -128,7 +134,14 @@ fn run() -> Result<(), String> {
         let image = meta["image"]
             .as_str()
             .ok_or_else(|| format!("{name}.json: no image"))?;
-        let prepared = prepare(&read(&args.images.join(image))?, &PrepOptions::default())
+        let bytes = read(&args.images.join(image))?;
+        let options = VisionOptions {
+            max_bytes: DecodeLimits::RECIPE.max_bytes,
+            max_dimension: DecodeLimits::RECIPE.max_dimension,
+            max_long_side: None,
+        };
+        let prepared = front
+            .prepare(&bytes, &options)
             .map_err(|error| format!("{image}: {error}"))?;
         let (height, width) = (prepared.grid.best_height, prepared.grid.best_width);
         let shape = VisionShape::of_with_patch(height, width, PATCH)?;
@@ -161,7 +174,7 @@ fn run() -> Result<(), String> {
                 .count();
             mismatched += got[PATCH_FEATURES..].iter().filter(|v| **v != 0).count();
         }
-        let lossy = prepared.format == ImageFormat::Jpeg;
+        let lossy = ImageFormat::sniff(&bytes) == Some(ImageFormat::Jpeg);
         println!(
             "  patches: {mismatched} values differ{}",
             if lossy {
@@ -223,56 +236,4 @@ fn probe(tower: &VisionTower, which: Probe) -> Result<Deviceptr, String> {
     tower
         .probe(which)
         .ok_or_else(|| format!("no {which:?} after the run"))
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-fn bf16s(bytes: &[u8]) -> Vec<u16> {
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .collect()
-}
-
-fn download(cuda: &Cuda, src: Deviceptr, values: usize) -> Result<Vec<u16>, String> {
-    let mut bytes = vec![0u8; values * 2];
-    cuda.copy_dtoh(&mut bytes, &src)?;
-    Ok(bf16s(&bytes))
-}
-
-fn widen(v: u16) -> f64 {
-    f64::from(f32::from_bits(u32::from(v) << 16))
-}
-
-/// One line comparing a device tensor with the reference's.
-fn report(stage: &str, got: &[u16], want: &[u16]) {
-    if got.len() != want.len() {
-        println!("  {stage}: {} values, reference {}", got.len(), want.len());
-        return;
-    }
-    let (mut equal, mut max_abs, mut sum_abs) = (0usize, 0f64, 0f64);
-    let (mut dot, mut got_sq, mut want_sq, mut diff_sq) = (0f64, 0f64, 0f64, 0f64);
-    for (&a, &b) in got.iter().zip(want) {
-        equal += usize::from(a == b);
-        let (x, y) = (widen(a), widen(b));
-        let d = (x - y).abs();
-        max_abs = max_abs.max(d);
-        sum_abs += d;
-        dot += x * y;
-        got_sq += x * x;
-        want_sq += y * y;
-        diff_sq += d * d;
-    }
-    let count = got.len() as f64;
-    println!(
-        "  {stage}: equal {:.4}  max abs {max_abs:.4}  mean abs {:.6}  rel L2 {:.6}  cos {:.8}",
-        equal as f64 / count,
-        sum_abs / count,
-        (diff_sq / want_sq).sqrt(),
-        dot / (got_sq.sqrt() * want_sq.sqrt())
-    );
 }

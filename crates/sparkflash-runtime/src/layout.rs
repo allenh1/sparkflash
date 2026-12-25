@@ -23,6 +23,7 @@
 //! [accounting]: https://en.wikipedia.org/wiki/Attention_(machine_learning)
 
 use sparkflash_model::backend::BackendError;
+use sparkflash_model::state::StateShape;
 
 /// One region of sequence state, as the arm accounts for it.
 ///
@@ -292,6 +293,73 @@ pub trait LaneState {
     /// chunks a lane of that many positions needs. It answers the physical memory question; the
     /// runtime asks it before a job runs, so an idle sequence can be given up for a long one.
     fn room(&self, positions: usize, reset: bool) -> bool;
+
+    /// What one position of the state takes outside the sequence, when the arm can hand its
+    /// state out and take it back ([sparkflash_model::state]): the bytes a position of its
+    /// positional regions takes, and what lays them out. `None`, the default, is an arm whose
+    /// state stays where it is, and a state store is refused for it.
+    fn state_shape(&self) -> Option<StateShape> {
+        None
+    }
+
+    /// Copies positions `[first, first + count)` of the positional regions into `out`: each
+    /// region's `count` rows whole, the regions one after another in the arm's own order.
+    /// `out` is `count` times [StateShape::row_bytes] long, and the positions are below
+    /// [Self::position]. The sequence is left as it was.
+    ///
+    /// # Errors
+    /// An arm with no [Self::state_shape], positions it does not hold, or a device failure.
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        let _ = (first, count, out);
+        Err(no_state_image())
+    }
+
+    /// Writes positions `[first, first + count)` of the positional regions from `rows`, laid
+    /// out as [Self::export_rows] left them. The sequence's position does not move: the
+    /// runtime writes the rows of an emptied sequence, then names its position with
+    /// [Self::import_point].
+    ///
+    /// # Errors
+    /// An arm with no [Self::state_shape], memory the lane cannot back, or a device failure.
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        let _ = (first, count, rows);
+        Err(no_state_image())
+    }
+
+    /// The recurrent state the sequence holds for its rewind point `at`, as bytes
+    /// [Self::import_point] takes back. An arm with no recurrent region answers no bytes.
+    ///
+    /// # Errors
+    /// An arm with no [Self::state_shape], a point the sequence does not hold, or a device
+    /// failure.
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        let _ = at;
+        Err(no_state_image())
+    }
+
+    /// Makes the sequence the one that forwarded `tokens` and kept its rewind point at their
+    /// end: its position is `tokens.len()`, its recurrent regions are `point`'s
+    /// ([Self::export_point]) and its positional rows are the ones [Self::import_rows] wrote.
+    ///
+    /// # Errors
+    /// An arm with no [Self::state_shape], bytes that are not this arm's, or a device failure.
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        let _ = (tokens, point);
+        Err(no_state_image())
+    }
+}
+
+/// The refusal of an arm whose state stays in its sequence.
+fn no_state_image() -> BackendError {
+    BackendError::new(
+        "state",
+        "this arm does not hand its sequence state out or take one back",
+    )
 }
 
 /// Refuses a checkpoint asked for anywhere but the sequence's position: the recurrent regions

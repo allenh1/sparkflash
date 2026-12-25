@@ -34,7 +34,7 @@
 //! ~/.cache/sparkflash/layouts/*.toml files are read as well; a cache file replaces a shipped
 //! layout only by naming it in replaces. Two files that match one checkpoint are a refusal
 //! that names both, never a silent precedence rule. A layout this process derived from a
-//! checkpoint no file describes ([register_derived], doc 09 D137) is read after both, under the
+//! checkpoint no file describes ([register_derived], D137) is read after both, under the
 //! same rule.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +44,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::architecture::{
-    Architecture, AttentionKind, Ffn, Layer, Residual, Side, Vision, WeightFormat,
+    Architecture, AttentionKind, Ffn, Layer, Residual, Score, Side, Vision, WeightFormat,
 };
 use crate::coverage::{ConfigCoverage, read_key};
 use crate::parts::Part;
@@ -56,9 +56,28 @@ include!(concat!(env!("OUT_DIR"), "/layouts.rs"));
 /// The directory this node's own layouts are read from.
 pub const CACHE_DIR: &str = "~/.cache/sparkflash/layouts";
 
-/// The name prefixes a tower tensor is planned under (its slot, else its name): the language
-/// model's resident plan holds none of them, so it skips every name that starts with one.
-pub const TOWER_PREFIXES: [&str; 2] = ["vision.", "aligner."];
+/// The resident groups a layout row's `resident` and `one_rank` keys name: the rank-file plan's
+/// groups, in the plan's own spelling (sparkflash-device's `ResidentGroup::as_str`, which a test
+/// there holds equal to this list).
+pub const RESIDENT_GROUPS: [&str; 17] = [
+    "attention-replicated",
+    "attention-column",
+    "attention-row",
+    "attention-sink",
+    "attention-aux",
+    "norms",
+    "mhc",
+    "router",
+    "experts-column",
+    "experts-row",
+    "shared-column",
+    "shared-row",
+    "embedding",
+    "engram-table",
+    "engram-other",
+    "mtp-heads",
+    "special-tokens",
+];
 
 /// A layout file, parsed and checked.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +86,10 @@ pub struct Layout {
     pub id: String,
     /// The shipped layout this cache file replaces, if any.
     pub replaces: Option<String>,
+    /// `[release]`: the release this layout describes (doc 11 S4, D231: the served id is the checkpoint's hub id): its hub id, window,
+    /// output ceiling and what it can do. A family with more than one release (Qwen3.8's NVFP4
+    /// and FP8) is told apart by the checkpoint's matched layout. None on a derived layout.
+    pub release: Option<Release>,
     /// The architectures values this layout describes.
     pub architectures: Vec<String>,
     /// The root model_type values this layout describes.
@@ -83,6 +106,147 @@ pub struct Layout {
     pub tensors: Vec<TensorDecl>,
     /// Where this layout was read from, for a refusal that names both files.
     pub origin: String,
+    /// How the model's prompt is built (milestone 6, D173: the checkpoint's own chat template builds the prompt), when the file says.
+    pub prompt: Option<LayoutPrompt>,
+    /// `[reply] format`: the reply format to take when the load-time probe finds the model's
+    /// reply parses under more than one (doc 11 T1). Nothing else picks a format.
+    pub reply_format: Option<String>,
+    /// `[image]`: the image processor facts only the producer's code states (doc 11 V1a).
+    pub image: Option<crate::image_processor::LayoutImage>,
+    /// `schedule`: how the release's forward is scheduled across ranks (doc 11 S1b).
+    pub schedule: Schedule,
+    /// `profile`: the carried profile the serve installs whole, by file stem (doc 11 S3b,
+    /// [crate::profiles]). None serves the default profile.
+    pub profile: Option<String>,
+    /// `ledger`: the strategy ledger the serve prints and holds itself to, by file stem (doc 11
+    /// S2b, [crate::ledger]). None serves under [crate::ledger::DEFAULT].
+    pub ledger: Option<String>,
+    /// `host_reference`: whether the base's host reference (one process, or a group's host twin)
+    /// opens this description (doc 11 S2b, defect 5). Only the reference release's layout says
+    /// so; any other description the base serves is refused there by name rather than served
+    /// as another release's arithmetic.
+    pub host_reference: bool,
+}
+
+/// How a release's forward is scheduled, as its layout states it (doc 11 S1b).
+///
+/// This is the one fact a serve reads to hand a release to its own crate: Dory's latent recurrence
+/// runs its loops rank to rank and stays in its crate (D172). Every other release runs as the
+/// base's lanes. Nothing compares a family name to choose between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Schedule {
+    /// The base's lanes: one sequence a lane, every layer sharded across the group. The default.
+    #[default]
+    Lanes,
+    /// A shared recurrent block run as loops, one rank a loop stage (`schedule = "recurrence"`).
+    Recurrence,
+}
+
+impl Schedule {
+    /// The spelling a layout file uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lanes => "lanes",
+            Self::Recurrence => "recurrence",
+        }
+    }
+
+    fn read(origin: &str, raw: Option<&str>) -> Result<Self, LayoutError> {
+        match raw {
+            None | Some("lanes") => Ok(Self::Lanes),
+            Some("recurrence") => Ok(Self::Recurrence),
+            Some(other) => Err(LayoutError::invalid(
+                origin,
+                format!("schedule {other:?} is neither \"lanes\" nor \"recurrence\""),
+            )),
+        }
+    }
+}
+
+/// A layout's `[prompt]` section: where the prompt comes from and the request controls the
+/// template reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutPrompt {
+    /// The built-in prompt format used when the checkpoint ships no template.
+    pub dialect: Option<String>,
+    /// Why a shipped template is not used (only beside a dialect).
+    pub ignore_template: Option<String>,
+    /// The template variable that switches thinking off when false.
+    pub thinking: Option<String>,
+    /// The template's reasoning-effort control.
+    pub effort: Option<LayoutEffort>,
+}
+
+/// The template's reasoning-effort variable and the values it accepts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutEffort {
+    /// The template variable.
+    pub variable: String,
+    /// The names it accepts.
+    pub names: Vec<String>,
+    /// The numbers it accepts, inclusive.
+    pub range: Option<[f64; 2]>,
+    /// The names that turn thinking off.
+    pub off: Vec<String>,
+}
+
+impl LayoutPrompt {
+    fn read(origin: &str, raw: RawPrompt) -> Result<Self, LayoutError> {
+        if raw.source.is_some() {
+            return Err(LayoutError::invalid(
+                origin,
+                "[prompt] source was milestone 6's switch to the hand-written codecs, which are \
+                 gone (doc 11 P6); remove it",
+            ));
+        }
+        if raw.ignore_template.is_some() && raw.dialect.is_none() {
+            return Err(LayoutError::invalid(
+                origin,
+                "[prompt] ignore_template needs a dialect to build the prompt instead",
+            ));
+        }
+        let effort = match raw.effort {
+            None => None,
+            Some(effort) => {
+                if effort.names.is_empty() && effort.range.is_none() {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        "[prompt.effort] states neither names nor a range",
+                    ));
+                }
+                if let Some(off) = effort.off.iter().find(|off| !effort.names.contains(off)) {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!("[prompt.effort] off value {off:?} is not one of its names"),
+                    ));
+                }
+                if let Some([low, high]) = effort.range
+                    && matches!(
+                        low.partial_cmp(&high),
+                        None | Some(std::cmp::Ordering::Greater)
+                    )
+                {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!("[prompt.effort] range [{low}, {high}] is empty"),
+                    ));
+                }
+                Some(LayoutEffort {
+                    variable: effort.variable,
+                    names: effort.names,
+                    range: effort.range,
+                    off: effort.off,
+                })
+            }
+        };
+        Ok(Self {
+            dialect: raw.dialect,
+            ignore_template: raw.ignore_template,
+            thinking: raw.thinking,
+            effort,
+        })
+    }
 }
 
 /// One config key a layout reads or ignores.
@@ -196,6 +360,15 @@ pub struct TensorDecl {
     /// stacks several (a fused projection's query, key and value rows): each run splits evenly
     /// over the ranks, and a rank holds its share of each, in order.
     pub sections: Option<Vec<String>>,
+    /// Whether the tensor stays on disk and is paged in at serve time (an n-gram table).
+    pub paged: bool,
+    /// The resident group the tensor is filed under at every rank count, by a name of
+    /// [RESIDENT_GROUPS], when its role and split do not place it.
+    pub resident: Option<String>,
+    /// The resident group one rank files the tensor under, whole, by a name of
+    /// [RESIDENT_GROUPS], when ranks past one file it as attention by its split instead (a
+    /// recurrent or relative block's own tensors).
+    pub one_rank: Option<String>,
 }
 
 /// Where one expanded tensor sits in the description.
@@ -302,8 +475,14 @@ pub struct LayoutTensor {
     pub kv_heads: Option<usize>,
     /// The rows one key/value head holds, on a `kv_rows` block-scale plane that states a `tile`
     /// (the projection rows one of its rows covers): the heads' rows may share a block, so a
-    /// rank's share is the blocks its heads' rows fall in (doc 09 D142). `None` otherwise.
+    /// rank's share is the blocks its heads' rows fall in. `None` otherwise.
     pub kv_head_rows: Option<usize>,
+    /// Whether the tensor stays on disk and is paged in at serve time ([TensorDecl::paged]).
+    pub paged: bool,
+    /// The resident group the tensor is filed under at every rank count ([TensorDecl::resident]).
+    pub resident: Option<String>,
+    /// The resident group one rank files the tensor under, whole ([TensorDecl::one_rank]).
+    pub one_rank: Option<String>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -378,6 +557,49 @@ pub enum TensorSplit {
     Tiles,
     /// Rows split into whole `tile`-wide blocks.
     TileRows,
+}
+
+impl TensorSplit {
+    /// Every split, in declaration order.
+    pub const ALL: [Self; 13] = [
+        Self::Whole,
+        Self::Rows,
+        Self::Columns,
+        Self::KvRows,
+        Self::Vector,
+        Self::Conv,
+        Self::ExpertRows,
+        Self::ExpertColumns,
+        Self::ExpertAxis,
+        Self::StackedRows,
+        Self::StackedColumns,
+        Self::Tiles,
+        Self::TileRows,
+    ];
+
+    /// The split a layout's `split` key spells, or `None` for a word no split has.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|split| split.name() == name)
+    }
+
+    /// The word a layout's `split` key spells this split with.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Whole => "whole",
+            Self::Rows => "rows",
+            Self::Columns => "columns",
+            Self::KvRows => "kv_rows",
+            Self::Vector => "vector",
+            Self::Conv => "conv",
+            Self::ExpertRows => "expert_rows",
+            Self::ExpertColumns => "expert_columns",
+            Self::ExpertAxis => "expert_axis",
+            Self::StackedRows => "stacked_rows",
+            Self::StackedColumns => "stacked_columns",
+            Self::Tiles => "tiles",
+            Self::TileRows => "tile_rows",
+        }
+    }
 }
 
 /// A layout selected and applied to one checkpoint.
@@ -490,6 +712,8 @@ struct RawLayout {
     id: String,
     #[serde(default)]
     replaces: Option<String>,
+    #[serde(default)]
+    release: Option<RawRelease>,
     #[serde(rename = "match")]
     matcher: RawMatch,
     #[serde(default)]
@@ -500,6 +724,286 @@ struct RawLayout {
     vars: BTreeMap<String, toml::Value>,
     #[serde(default, rename = "tensor")]
     tensors: Vec<RawTensor>,
+    #[serde(default)]
+    prompt: Option<RawPrompt>,
+    #[serde(default)]
+    reply: Option<RawReply>,
+    #[serde(default)]
+    image: Option<RawImage>,
+    #[serde(default)]
+    schedule: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    ledger: Option<String>,
+    #[serde(default)]
+    host_reference: bool,
+}
+
+/// `[image]`, as the file spells it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawImage {
+    plan: String,
+    #[serde(default)]
+    min_tokens: Option<RawNumber>,
+    #[serde(default)]
+    max_tokens: Option<RawNumber>,
+    #[serde(default)]
+    min_pixels: Option<RawNumber>,
+    #[serde(default)]
+    max_pixels: Option<RawNumber>,
+    form: String,
+    mean: [f64; 3],
+    std: [f64; 3],
+    fill: toml::Value,
+    placement: String,
+    alpha: String,
+    #[serde(default)]
+    alpha_background: Option<[u8; 3]>,
+    #[serde(default)]
+    checker: Option<RawChecker>,
+    span: String,
+    #[serde(default)]
+    open: Option<RawDelimiter>,
+    #[serde(default)]
+    close: Option<RawDelimiter>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawNumber {
+    Literal(u64),
+    Key { key: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawDelimiter {
+    Spelling(String),
+    Token { token: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChecker {
+    light: u8,
+    dark: u8,
+    square: usize,
+}
+
+/// Check a raw `[image]` section into its typed form; every refusal names the key.
+fn read_image(
+    origin: &str,
+    raw: RawImage,
+) -> Result<crate::image_processor::LayoutImage, LayoutError> {
+    use crate::image_processor::{
+        Alpha, BUDGET_NAMES, LayoutDelimiter, LayoutImage, LayoutNumber, PLAN_NAMES, Pad, PadFill,
+        Placement,
+    };
+    let invalid = |detail: String| LayoutError::invalid(origin, format!("[image] {detail}"));
+    if !PLAN_NAMES.contains(&raw.plan.as_str()) {
+        return Err(invalid(format!(
+            "plan {:?} is not one of {PLAN_NAMES:?}",
+            raw.plan
+        )));
+    }
+    let mut budget = BTreeMap::new();
+    for (name, number) in BUDGET_NAMES.iter().zip([
+        raw.min_tokens,
+        raw.max_tokens,
+        raw.min_pixels,
+        raw.max_pixels,
+    ]) {
+        if let Some(number) = number {
+            budget.insert(
+                (*name).to_owned(),
+                match number {
+                    RawNumber::Literal(value) => LayoutNumber::Literal(value),
+                    RawNumber::Key { key } => LayoutNumber::Key(key),
+                },
+            );
+        }
+    }
+    let form = crate::image_processor::parse_form(&raw.form).map_err(invalid)?;
+    let fill = match &raw.fill {
+        toml::Value::Integer(byte) => PadFill::Byte(
+            u8::try_from(*byte).map_err(|_| invalid(format!("fill {byte} is not a byte")))?,
+        ),
+        toml::Value::Float(sample) => PadFill::Sample(*sample as f32),
+        other => return Err(invalid(format!("fill {other} is not a byte or a sample"))),
+    };
+    let placement = match raw.placement.as_str() {
+        "centre" => Placement::Centre,
+        "top_left" => Placement::TopLeft,
+        "none" => Placement::None,
+        other => {
+            return Err(invalid(format!(
+                "placement {other:?} is not centre, top_left or none"
+            )));
+        }
+    };
+    let alpha = match (raw.alpha.as_str(), raw.alpha_background, raw.checker) {
+        ("blend", Some(background), None) => Alpha::Blend(background),
+        ("drop", None, None) => Alpha::Drop,
+        ("checkerboard", None, Some(checker)) => Alpha::Checkerboard {
+            light: checker.light,
+            dark: checker.dark,
+            square: checker.square,
+        },
+        (alpha, background, checker) => {
+            return Err(invalid(format!(
+                "alpha {alpha:?} with alpha_background {} and checker {}: blend takes a                  background, checkerboard a checker, drop neither",
+                if background.is_some() { "set" } else { "unset" },
+                if checker.is_some() { "set" } else { "unset" }
+            )));
+        }
+    };
+    let delimiter = |raw: RawDelimiter| match raw {
+        RawDelimiter::Spelling(spelling) => LayoutDelimiter::Spelling(spelling),
+        RawDelimiter::Token { token } => LayoutDelimiter::Token(token),
+    };
+    let enclosed = match (raw.span.as_str(), raw.open, raw.close) {
+        ("rows", None, None) => None,
+        ("enclosed", Some(open), Some(close)) => Some((delimiter(open), delimiter(close))),
+        (span, _, _) => {
+            return Err(invalid(format!(
+                "span {span:?}: rows takes no delimiters, enclosed takes open and close"
+            )));
+        }
+    };
+    Ok(LayoutImage {
+        plan: raw.plan,
+        budget,
+        form,
+        mean: raw.mean,
+        std: raw.std,
+        pad: Pad { fill, placement },
+        alpha,
+        enclosed,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReply {
+    format: String,
+}
+
+/// `[release]`, as the file spells it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRelease {
+    id: String,
+    weights: String,
+    family: String,
+    label: String,
+    context_tokens: usize,
+    max_output_tokens: usize,
+    world: usize,
+    vision: bool,
+    #[serde(default = "stated_true")]
+    reasoning_effort: bool,
+}
+
+const fn stated_true() -> bool {
+    true
+}
+
+/// What a shipped layout states about the release it describes (doc 11 S4, D231: the served id is the checkpoint's hub id).
+///
+/// These are the facts a checkpoint's `config.json` does not carry: the id the release is
+/// published under, the window and output ceiling it ships with, and what its prompt and tower
+/// can do. Everything else a served card says (the `model_type`, the vocabulary) is read from
+/// the checkpoint, and the id it serves under is the operator's or the checkpoint's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// The hub id the release is published under, e.g. `deepseek-ai/DeepSeek-V4.1-Flash`.
+    pub id: String,
+    /// The control plane's weight selector, e.g. `deepseek-v4.1-flash`.
+    pub weights: String,
+    /// The control plane's family spelling, e.g. `deepseek-v4.1`.
+    pub family: String,
+    /// The short label a control surface shows beside the model.
+    pub label: String,
+    /// The largest context the release serves.
+    pub context_tokens: usize,
+    /// The protocol upper bound on one request's generated tokens.
+    pub max_output_tokens: usize,
+    /// The group world the release converts at and the console launches it on when the operator
+    /// names none (doc 11 S2b): the fewest Sparks its weights and window fit.
+    pub world: usize,
+    /// Whether the release serves images.
+    pub vision: bool,
+    /// Whether the release's prompt takes a reasoning effort.
+    pub reasoning_effort: bool,
+}
+
+impl Release {
+    fn read(origin: &str, raw: RawRelease) -> Result<Self, LayoutError> {
+        if raw.id.split('/').count() != 2 || raw.id.split('/').any(str::is_empty) {
+            return Err(LayoutError::invalid(
+                origin,
+                format!(
+                    "[release] id {:?} is not a hub id (ORGANIZATION/NAME)",
+                    raw.id
+                ),
+            ));
+        }
+        if raw.context_tokens == 0 || raw.max_output_tokens == 0 || raw.world == 0 {
+            return Err(LayoutError::invalid(
+                origin,
+                "[release] context_tokens, max_output_tokens and world are positive",
+            ));
+        }
+        if raw.max_output_tokens > raw.context_tokens {
+            return Err(LayoutError::invalid(
+                origin,
+                format!(
+                    "[release] max_output_tokens {} exceeds context_tokens {}",
+                    raw.max_output_tokens, raw.context_tokens
+                ),
+            ));
+        }
+        Ok(Self {
+            id: raw.id,
+            weights: raw.weights,
+            family: raw.family,
+            label: raw.label,
+            context_tokens: raw.context_tokens,
+            max_output_tokens: raw.max_output_tokens,
+            world: raw.world,
+            vision: raw.vision,
+            reasoning_effort: raw.reasoning_effort,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrompt {
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    ignore_template: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    effort: Option<RawEffort>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEffort {
+    variable: String,
+    #[serde(default)]
+    names: Vec<String>,
+    #[serde(default)]
+    range: Option<[f64; 2]>,
+    #[serde(default)]
+    off: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -547,6 +1051,13 @@ struct RawFact {
     value: toml::Value,
 }
 
+/// The part a tensor row names. A row stored but never loaded may name the tower as a whole
+/// (`vision`, [Part::Vision], no part instance): a derived layout states a tower it does not read
+/// that way rather than guess which component each tensor is.
+fn row_part(name: &str, unloaded: bool) -> Option<Part> {
+    Part::parse(name).or_else(|| (unloaded && name == Part::Vision.name()).then_some(Part::Vision))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTensor {
@@ -576,6 +1087,12 @@ struct RawTensor {
     reads_as: Option<String>,
     #[serde(default)]
     sections: Option<Vec<RawDim>>,
+    #[serde(default)]
+    paged: bool,
+    #[serde(default)]
+    resident: Option<String>,
+    #[serde(default)]
+    one_rank: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -701,7 +1218,7 @@ impl Layout {
         }
         let mut tensors = Vec::new();
         for tensor in raw.tensors {
-            if Part::parse(&tensor.part).is_none() {
+            if row_part(&tensor.part, tensor.unloaded.is_some()).is_none() {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
@@ -728,26 +1245,11 @@ impl Layout {
                     ));
                 }
             };
-            let split = match tensor.split.as_str() {
-                "whole" => TensorSplit::Whole,
-                "rows" => TensorSplit::Rows,
-                "columns" => TensorSplit::Columns,
-                "kv_rows" => TensorSplit::KvRows,
-                "vector" => TensorSplit::Vector,
-                "conv" => TensorSplit::Conv,
-                "expert_rows" => TensorSplit::ExpertRows,
-                "expert_columns" => TensorSplit::ExpertColumns,
-                "expert_axis" => TensorSplit::ExpertAxis,
-                "stacked_rows" => TensorSplit::StackedRows,
-                "stacked_columns" => TensorSplit::StackedColumns,
-                "tiles" => TensorSplit::Tiles,
-                "tile_rows" => TensorSplit::TileRows,
-                other => {
-                    return Err(LayoutError::invalid(
-                        origin,
-                        format!("tensor {:?}: unknown split {other:?}", tensor.name),
-                    ));
-                }
+            let Some(split) = TensorSplit::parse(&tensor.split) else {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: unknown split {:?}", tensor.name, tensor.split),
+                ));
             };
             if matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
                 && tensor.tile.is_none_or(|tile| tile == 0)
@@ -782,7 +1284,7 @@ impl Layout {
                 ));
             }
             // On a key/value split the tile marks a block-scale plane: the projection rows one of
-            // its rows covers (doc 09 D142).
+            // its rows covers.
             let kv_split = split == TensorSplit::KvRows;
             if kv_split && tensor.tile == Some(0) {
                 return Err(LayoutError::invalid(
@@ -991,6 +1493,44 @@ impl Layout {
                     ),
                 ));
             }
+            for (key, group) in [
+                ("resident", &tensor.resident),
+                ("one_rank", &tensor.one_rank),
+            ] {
+                if let Some(group) = group
+                    && !RESIDENT_GROUPS.contains(&group.as_str())
+                {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!(
+                            "tensor {:?}: {key} {group:?} is not a resident group (one of {})",
+                            tensor.name,
+                            RESIDENT_GROUPS.join(", ")
+                        ),
+                    ));
+                }
+            }
+            let placed = [
+                tensor.paged.then_some("paged"),
+                tensor.resident.as_ref().map(|_| "resident"),
+                tensor.one_rank.as_ref().map(|_| "one_rank"),
+            ];
+            if placed.iter().flatten().count() > 1 {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: states {}, and a tensor takes one of paged, resident and \
+                         one_rank",
+                        tensor.name,
+                        placed
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
+                ));
+            }
             tensors.push(TensorDecl {
                 name: tensor.name,
                 part: tensor.part,
@@ -1008,6 +1548,9 @@ impl Layout {
                 slot: tensor.slot,
                 reads_as: tensor.reads_as,
                 sections,
+                paged: tensor.paged,
+                resident: tensor.resident,
+                one_rank: tensor.one_rank,
             });
         }
         let vars = raw
@@ -1018,6 +1561,10 @@ impl Layout {
         Ok(Self {
             id: raw.id,
             replaces: raw.replaces,
+            release: raw
+                .release
+                .map(|release| Release::read(origin, release))
+                .transpose()?,
             architectures: raw.matcher.architectures,
             model_types: raw.matcher.model_types,
             quantizations: raw.matcher.quantization,
@@ -1026,6 +1573,41 @@ impl Layout {
             vars,
             tensors,
             origin: origin.to_owned(),
+            prompt: raw
+                .prompt
+                .map(|prompt| LayoutPrompt::read(origin, prompt))
+                .transpose()?,
+            reply_format: raw.reply.map(|reply| reply.format),
+            image: raw
+                .image
+                .map(|image| read_image(origin, image))
+                .transpose()?,
+            schedule: Schedule::read(origin, raw.schedule.as_deref())?,
+            profile: match raw.profile {
+                Some(stem) if crate::profiles::text(&stem).is_none() => {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!(
+                            "profile {stem:?} names no carried profile (models/profiles/*.toml: {})",
+                            crate::profiles::stems().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                profile => profile,
+            },
+            ledger: match raw.ledger {
+                Some(stem) if !crate::ledger::carries(&stem) => {
+                    return Err(LayoutError::invalid(
+                        origin,
+                        format!(
+                            "ledger {stem:?} names no carried ledger (models/ledgers/*.toml: {})",
+                            crate::ledger::stems().collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                ledger => ledger,
+            },
+            host_reference: raw.host_reference,
         })
     }
 
@@ -1049,7 +1631,12 @@ impl Layout {
                 .architectures
                 .iter()
                 .any(|name| architecture.architectures.iter().any(|have| have == name))
-                || self.model_types.contains(&architecture.family))
+                || {
+                    // A text-only release names its family `<family>_text` (one alias, folded by
+                    // the registry's helper for every lookup).
+                    let family = crate::canonical_model_type(&architecture.family);
+                    self.model_types.iter().any(|name| name == family)
+                })
     }
 
     /// Read the layout's keys into coverage, apply its wiring facts to architecture, and return
@@ -1086,6 +1673,78 @@ impl Layout {
     pub fn stacks(&self, architecture: &Architecture) -> Result<Vec<Stack>, LayoutError> {
         let tensors = self.tensors(architecture)?;
         self.describe_stacks(architecture, &tensors)
+    }
+
+    /// The description's fingerprint (doc 11 S4, D232: a registry row is held to its description): 16 hex digits of SipHash-1-3 over this
+    /// layout's id and the value of every config key it reads (its keys that are not ignored,
+    /// its vars' keys and its parts' fact keys), in path order, objects with their keys sorted.
+    ///
+    /// Two checkpoints share a fingerprint exactly when this layout reads them alike, so the
+    /// numerics registry can hold a served id to the description its bits were captured on: a
+    /// fine-tune served under a release's id with another shape claims none of its versions.
+    ///
+    /// # Errors
+    /// A key path with an empty segment.
+    pub fn description_fingerprint(&self, root: &Value) -> Result<String, LayoutError> {
+        fn fact_key(value: &FactValue) -> Option<&str> {
+            match value {
+                FactValue::Literal(_) => None,
+                FactValue::Key { key, .. }
+                | FactValue::Array { key, .. }
+                | FactValue::Length { key, .. } => Some(key),
+            }
+        }
+        fn canonical(value: &Value, out: &mut String) {
+            match value {
+                Value::Object(map) => {
+                    let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+                    out.push('{');
+                    for (index, (key, value)) in sorted.into_iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&Value::String(key.clone()).to_string());
+                        out.push(':');
+                        canonical(value, out);
+                    }
+                    out.push('}');
+                }
+                Value::Array(items) => {
+                    out.push('[');
+                    for (index, item) in items.iter().enumerate() {
+                        if index > 0 {
+                            out.push(',');
+                        }
+                        canonical(item, out);
+                    }
+                    out.push(']');
+                }
+                scalar => out.push_str(&scalar.to_string()),
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for key in &self.keys {
+            if key.ignore.is_none() {
+                paths.insert(key.path.as_str());
+            }
+        }
+        paths.extend(self.vars.values().filter_map(fact_key));
+        for stack in self.stacks.values() {
+            for part in &stack.parts {
+                paths.extend(part.facts.iter().filter_map(|fact| fact_key(&fact.value)));
+            }
+        }
+        let mut text = format!("{}\n", self.id);
+        for path in paths {
+            text.push_str(path);
+            text.push('=');
+            match read_path(root, path, self)? {
+                Some(value) => canonical(value, &mut text),
+                None => text.push_str("absent"),
+            }
+            text.push('\n');
+        }
+        Ok(sparkflash_weights::home::short_hash(&text))
     }
 
     /// Read the layout's keys and wiring facts, without building its tensors.
@@ -1214,7 +1873,7 @@ impl Layout {
             }
         }
         let mut applied = BTreeSet::new();
-        self.apply_facts(architecture, &facts, &mut applied)?;
+        self.apply_facts(architecture, root, &facts, &mut applied)?;
         let carried: Vec<String> = facts
             .keys()
             .filter(|name| !applied.contains(*name))
@@ -1226,7 +1885,45 @@ impl Layout {
                 .insert(name.clone(), facts[name].clone());
         }
         coverage.carry_facts(carried);
+        self.resolve_image(architecture, root, coverage)?;
         Ok(facts)
+    }
+
+    /// Resolve `[image]` onto the architecture: its budget keys read (and claimed), then the
+    /// processor the section and the tower describe. A tower with no `[image]` has no processor;
+    /// a section without a tower is inert, like the vision stack's facts.
+    fn resolve_image(
+        &self,
+        architecture: &mut Architecture,
+        root: &Value,
+        coverage: &mut ConfigCoverage,
+    ) -> Result<(), LayoutError> {
+        architecture.image_processor = None;
+        let (Some(image), Some(vision)) = (&self.image, &architecture.vision) else {
+            return Ok(());
+        };
+        let mut budget = BTreeMap::new();
+        for (name, number) in &image.budget {
+            let value = match number {
+                crate::image_processor::LayoutNumber::Literal(value) => Some(*value),
+                crate::image_processor::LayoutNumber::Key(key) => {
+                    coverage.claim_path(key);
+                    read_path(root, key, self)?.and_then(Value::as_u64)
+                }
+            };
+            if let Some(value) = value.and_then(|value| usize::try_from(value).ok()) {
+                budget.insert(name.clone(), value);
+            }
+        }
+        let processor = crate::image_processor::ImageProcessor::from_layout(
+            image,
+            &budget,
+            vision,
+            &architecture.tokens,
+        )
+        .map_err(|detail| LayoutError::refused(&self.id, format!("[image] {detail}")))?;
+        architecture.image_processor = Some(processor);
+        Ok(())
     }
 
     fn part_fact(
@@ -1382,7 +2079,7 @@ impl Layout {
         architecture: &mut Architecture,
         layout: &str,
         name: &str,
-        apply: impl Fn(&mut crate::architecture::Moe),
+        mut apply: impl FnMut(&mut crate::architecture::Moe),
     ) -> Result<(), LayoutError> {
         let mut applied = false;
         for layer in &mut architecture.layers {
@@ -1401,6 +2098,29 @@ impl Layout {
         }
     }
 
+    /// Applies a router rule to every routed layer, refusing the layout by name when `apply`
+    /// reports a disagreement with the config.
+    fn apply_router_rule(
+        architecture: &mut Architecture,
+        layout: &str,
+        name: &str,
+        apply: impl Fn(&mut crate::architecture::Moe) -> Result<(), String>,
+    ) -> Result<(), LayoutError> {
+        let mut disagreement = None;
+        Self::apply_routed(architecture, layout, name, |moe| {
+            if let Err(error) = apply(moe) {
+                disagreement.get_or_insert(error);
+            }
+        })?;
+        match disagreement {
+            None => Ok(()),
+            Some(error) => Err(LayoutError::refused(
+                layout,
+                format!("fact {name} disagrees with the checkpoint: {error}"),
+            )),
+        }
+    }
+
     fn unknown_value(layout: &str, name: &str, value: &str, expected: &str) -> LayoutError {
         LayoutError::refused(layout, format!("fact {name} is {value:?}, not {expected}"))
     }
@@ -1408,6 +2128,7 @@ impl Layout {
     fn apply_facts(
         &self,
         architecture: &mut Architecture,
+        root: &Value,
         facts: &BTreeMap<String, LayoutValue>,
         applied: &mut BTreeSet<String>,
     ) -> Result<(), LayoutError> {
@@ -1704,6 +2425,64 @@ impl Layout {
                         moe.active_experts = active;
                     })?;
                 }
+                // Whether the shared expert's row is multiplied by a learned sigmoid gate
+                // (Qwen2-MoE's `shared_expert_gate`). A configuration that names its shared
+                // expert by width alone does not say; the reader's guess is Qwen's, and a release
+                // whose producer adds the row ungated (Laguna) states it here.
+                // The router's rule, where the checkpoint's config does not say it (Laguna's
+                // states neither `scoring_func` nor `topk_method`; its producer always routes by a
+                // sigmoid with a learned selection bias). A config that states a rule keeps it,
+                // and a layout that disagrees with it is refused. Both stay carried facts too.
+                "language.moe.router" => {
+                    let stated = Self::fact_string(value, &self.id, name)?;
+                    let score = match stated {
+                        "softmax" => Score::Softmax,
+                        "sigmoid" => Score::Sigmoid,
+                        "sqrtsoftplus" => Score::SqrtSoftPlus,
+                        other => {
+                            return Err(Self::unknown_value(
+                                &self.id,
+                                name,
+                                other,
+                                "softmax, sigmoid or sqrtsoftplus",
+                            ));
+                        }
+                    };
+                    let silent = !config_states(root, "scoring_func");
+                    Self::apply_router_rule(architecture, &self.id, name, |moe| {
+                        if moe.score == score {
+                            Ok(())
+                        } else if silent {
+                            moe.score = score;
+                            Ok(())
+                        } else {
+                            Err(format!("the config's scoring_func routes {:?}", moe.score))
+                        }
+                    })?;
+                    applied.remove(name);
+                }
+                "language.moe.selection_bias" => {
+                    if Self::fact_string(value, &self.id, name)? == "learned" {
+                        let silent = !config_states(root, "topk_method");
+                        Self::apply_router_rule(architecture, &self.id, name, |moe| {
+                            if moe.selection_bias {
+                                Ok(())
+                            } else if silent {
+                                moe.selection_bias = true;
+                                Ok(())
+                            } else {
+                                Err("the config's topk_method selects with no bias".to_owned())
+                            }
+                        })?;
+                    }
+                    applied.remove(name);
+                }
+                "language.moe.shared_gated" => {
+                    let gated = Self::fact_bool(value, &self.id, name)?;
+                    Self::apply_routed(architecture, &self.id, name, |moe| {
+                        moe.shared_gated = gated;
+                    })?;
+                }
                 _ => {
                     applied.remove(name);
                 }
@@ -1755,15 +2534,16 @@ impl Layout {
     pub fn tensors(&self, architecture: &Architecture) -> Result<Vec<LayoutTensor>, LayoutError> {
         let mut tensors = Vec::new();
         for declaration in &self.tensors {
-            let part = Part::parse(&declaration.part).ok_or_else(|| {
-                LayoutError::refused(
-                    &self.id,
-                    format!(
-                        "tensor {:?} names unknown part {:?}",
-                        declaration.name, declaration.part
-                    ),
-                )
-            })?;
+            let part =
+                row_part(&declaration.part, declaration.unloaded.is_some()).ok_or_else(|| {
+                    LayoutError::refused(
+                        &self.id,
+                        format!(
+                            "tensor {:?} names unknown part {:?}",
+                            declaration.name, declaration.part
+                        ),
+                    )
+                })?;
             let stack = match &declaration.stack {
                 Some(name) => stack_kind(name).ok_or_else(|| {
                     LayoutError::refused(
@@ -2275,26 +3055,11 @@ impl Layout {
                 ));
             }
         };
-        let split = match declaration.split.as_str() {
-            "whole" => TensorSplit::Whole,
-            "rows" => TensorSplit::Rows,
-            "columns" => TensorSplit::Columns,
-            "kv_rows" => TensorSplit::KvRows,
-            "vector" => TensorSplit::Vector,
-            "conv" => TensorSplit::Conv,
-            "expert_rows" => TensorSplit::ExpertRows,
-            "expert_columns" => TensorSplit::ExpertColumns,
-            "expert_axis" => TensorSplit::ExpertAxis,
-            "stacked_rows" => TensorSplit::StackedRows,
-            "stacked_columns" => TensorSplit::StackedColumns,
-            "tiles" => TensorSplit::Tiles,
-            "tile_rows" => TensorSplit::TileRows,
-            other => {
-                return Err(LayoutError::refused(
-                    &self.id,
-                    format!("tensor {name:?}: unknown split {other:?}"),
-                ));
-            }
+        let Some(split) = TensorSplit::parse(&declaration.split) else {
+            return Err(LayoutError::refused(
+                &self.id,
+                format!("tensor {name:?}: unknown split {:?}", declaration.split),
+            ));
         };
         let sections = match &declaration.sections {
             None => Vec::new(),
@@ -2339,7 +3104,7 @@ impl Layout {
                 })?;
             match declaration.tile {
                 // A block-scale plane: its rows are blocks of `block` projection rows, which
-                // the heads' rows may share (doc 09 D142).
+                // the heads' rows may share.
                 Some(block) => {
                     let head_rows = vars
                         .get("head_dim")
@@ -2420,6 +3185,9 @@ impl Layout {
             sections,
             kv_heads,
             kv_head_rows,
+            paged: declaration.paged,
+            resident: declaration.resident.clone(),
+            one_rank: declaration.one_rank.clone(),
         });
         Ok(())
     }
@@ -2825,24 +3593,6 @@ fn insert(vars: &mut BTreeMap<String, i64>, name: &str, value: usize) {
     vars.insert(name.to_owned(), i64::try_from(value).unwrap_or(i64::MAX));
 }
 
-fn split_name(split: TensorSplit) -> &'static str {
-    match split {
-        TensorSplit::Whole => "whole",
-        TensorSplit::Rows => "rows",
-        TensorSplit::Columns => "columns",
-        TensorSplit::KvRows => "kv_rows",
-        TensorSplit::Vector => "vector",
-        TensorSplit::Conv => "conv",
-        TensorSplit::ExpertRows => "expert_rows",
-        TensorSplit::ExpertColumns => "expert_columns",
-        TensorSplit::ExpertAxis => "expert_axis",
-        TensorSplit::StackedRows => "stacked_rows",
-        TensorSplit::StackedColumns => "stacked_columns",
-        TensorSplit::Tiles => "tiles",
-        TensorSplit::TileRows => "tile_rows",
-    }
-}
-
 fn attach_tensors(block: &mut Block, tensors: &[LayoutTensor], stack: StackKind) {
     for instance in &mut block.parts {
         let claimed: Vec<&LayoutTensor> = tensors
@@ -2871,7 +3621,7 @@ fn attach_tensors(block: &mut Block, tensors: &[LayoutTensor], stack: StackKind)
                     LayoutDtype::I64 => "i64",
                 }
                 .to_owned(),
-                split: split_name(tensor.split).to_owned(),
+                split: tensor.split.name().to_owned(),
                 tile: tensor.tile,
                 slot: tensor.slot.clone(),
                 sections: tensor.sections.clone(),
@@ -3006,11 +3756,19 @@ fn layout_value(value: &Value, layout: &Layout, what: &str) -> Result<LayoutValu
 }
 
 /// Read a dotted config path, recording every member along it.
+///
+/// A text-only release writes its language configuration at the document root, with no
+/// `text_config` wrapper: there a `text_config.` path reads from the root, as
+/// [Architecture::from_json] reads either form.
 fn read_path<'a>(
     root: &'a Value,
     path: &str,
     layout: &Layout,
 ) -> Result<Option<&'a Value>, LayoutError> {
+    let path = match path.strip_prefix("text_config.") {
+        Some(rest) if read_key(root, "text_config").is_none() => rest,
+        _ => path,
+    };
     let mut value = root;
     for segment in path.split('.') {
         if segment.is_empty() {
@@ -3309,19 +4067,8 @@ impl LayoutSet {
     /// A malformed shipped or cache file; a cache file that replaces an unknown shipped id; a
     /// duplicate id.
     pub fn load() -> Result<Self, LayoutError> {
-        let mut layouts = Vec::new();
-        let mut ids = BTreeSet::new();
-        for (name, text) in SHIPPED {
-            let origin = format!("models/layouts/{name}");
-            let layout = Layout::parse(&origin, text)?;
-            if !ids.insert(layout.id.clone()) {
-                return Err(LayoutError::invalid(
-                    &origin,
-                    format!("duplicate layout id {:?}", layout.id),
-                ));
-            }
-            layouts.push(layout);
-        }
+        let Self { mut layouts } = Self::shipped()?;
+        let mut ids: BTreeSet<String> = layouts.iter().map(|layout| layout.id.clone()).collect();
         for path in cache_paths()? {
             let origin = path.display().to_string();
             let text = std::fs::read_to_string(&path)
@@ -3346,6 +4093,20 @@ impl LayoutSet {
             layouts.push(layout);
         }
         Ok(Self { layouts })
+    }
+
+    /// The layouts this build ships (`models/layouts/`), without this node's cache or derived
+    /// files: what the build itself knows how to serve.
+    ///
+    /// # Errors
+    /// A malformed shipped file, or a duplicate id.
+    pub fn shipped() -> Result<Self, LayoutError> {
+        Self::from_sources(
+            &SHIPPED
+                .iter()
+                .map(|(name, text)| (format!("models/layouts/{name}"), (*text).to_owned()))
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// A set from explicit sources, for tests.
@@ -3430,6 +4191,225 @@ impl LayoutSet {
             }),
         }
     }
+}
+
+/// How a released description serves, as its shipped layout states it (doc 11 S5).
+///
+/// This is the one answer the serve, the converter, the CLI's tables and the web console read
+/// for "how does this checkpoint run": the release the layout states, whether the base's host
+/// reference opens it, how its forward is scheduled, and the profile it installs. Every fact a
+/// control surface needs (the world, whether its group steps lanes, whether it converts) is
+/// derived here, so no surface keeps a table of models of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Serving {
+    /// The shipped layout's id.
+    pub layout: String,
+    /// What the layout states about the release.
+    pub release: Release,
+    /// The `model_type` the layout lists first: the release's own spelling.
+    pub model_type: String,
+    /// Whether the base's host reference opens the description ([Layout::host_reference]).
+    pub host_reference: bool,
+    /// How the release's forward is scheduled.
+    pub schedule: Schedule,
+    /// The carried profile the layout names, by file stem.
+    pub profile: Option<String>,
+    /// The strategy ledger the layout names, by file stem.
+    pub ledger: Option<String>,
+}
+
+impl Serving {
+    /// What `layout` states, when it states a release (a derived layout states none).
+    #[must_use]
+    pub fn of(layout: &Layout) -> Option<Self> {
+        Some(Self {
+            layout: layout.id.clone(),
+            release: layout.release.clone()?,
+            model_type: layout.model_types.first()?.clone(),
+            host_reference: layout.host_reference,
+            schedule: layout.schedule,
+            profile: layout.profile.clone(),
+            ledger: layout.ledger.clone(),
+        })
+    }
+
+    /// How the checkpoint `architecture` describes serves: the shipped layout that matches it,
+    /// when that layout states a release. A fine-tune of a release serves as the release does;
+    /// a description no shipped layout states a release for has none.
+    ///
+    /// # Errors
+    /// As [LayoutSet::shipped] and [LayoutSet::select].
+    pub fn of_architecture(architecture: &Architecture) -> Result<Option<Self>, LayoutError> {
+        let set = LayoutSet::shipped()?;
+        Ok(set.select(architecture)?.and_then(Self::of))
+    }
+
+    /// How the release `query` names serves ([of_release]), for a release not downloaded yet.
+    #[must_use]
+    pub fn of_release(query: &str) -> Option<Self> {
+        of_release(query).as_ref().and_then(Self::of)
+    }
+
+    /// Every release the shipped layouts state: the host reference's first, the rest in
+    /// layout-file order.
+    ///
+    /// # Panics
+    /// Only if the shipped layouts do not parse, which every build's tests refuse.
+    #[must_use]
+    pub fn releases() -> Vec<Self> {
+        let set = LayoutSet::shipped().expect("the shipped layouts parse");
+        let mut releases: Vec<Self> = set.layouts().iter().filter_map(Self::of).collect();
+        releases.sort_by_key(|serving| !serving.host_reference);
+        releases
+    }
+
+    /// The group world the release converts at and launches on when the operator names none.
+    #[must_use]
+    pub const fn world(&self) -> usize {
+        self.release.world
+    }
+
+    /// Whether the release serves as the base's lanes from its own description: a lane group
+    /// on the device, with the drafting and lane-memory knobs. The host reference's release
+    /// steps the V4.1 scheduler's lanes instead, and the recurrence runs in its own crate.
+    #[must_use]
+    pub fn lanes(&self) -> bool {
+        !self.host_reference && self.schedule == Schedule::Lanes
+    }
+
+    /// Whether launch needs a per-rank converted file and the device's cubins: every schedule
+    /// but the recurrence, which reads its safetensors directly.
+    #[must_use]
+    pub fn converts(&self) -> bool {
+        self.schedule != Schedule::Recurrence
+    }
+
+    /// Whether the release drafts when the operator leaves drafting at its default: its
+    /// profile's `speculation.enabled`. A profile that does not parse does not draft.
+    #[must_use]
+    pub fn drafts_by_default(&self) -> bool {
+        crate::profiles::of_layout_profile(self.profile.as_deref())
+            .ok()
+            .and_then(|profile| profile.speculation.enabled)
+            .unwrap_or(false)
+    }
+
+    /// The strategy ledger the release holds itself to ([crate::ledger]).
+    ///
+    /// # Errors
+    /// The layout names a ledger no file carries, or it does not parse.
+    pub fn ledger(&self) -> Result<&'static crate::ArmLedger, String> {
+        crate::ledger::named(self.ledger.as_deref().unwrap_or(crate::ledger::DEFAULT))
+    }
+
+    /// The crate the release's code lives in: the recurrence's own (Q2), else the base's.
+    #[must_use]
+    pub fn crate_name(&self) -> &'static str {
+        crate_of(self.schedule)
+    }
+
+    /// What the numerics registry holds for the release ([numerics_status]).
+    #[must_use]
+    pub fn numerics_status(&self) -> &'static str {
+        numerics_status(&[self.release.weights.as_str()])
+    }
+}
+
+/// The lanes a lane group steps when its operator names none: the CLI's default for a
+/// `--tp4-rank` group that opens its ranks as lanes, and what the web console writes into a lane
+/// group's plan.
+pub const GROUP_LANES: usize = 4;
+
+/// The crate the base's code lives in: every schedule but the recurrence, and a checkpoint no
+/// shipped layout releases (its layout derived from its headers, doc 11 C3).
+pub const BASE_CRATE: &str = "sparkflash-engine";
+
+/// The crate the recurrence schedule's code lives in (Q2).
+pub const RECURRENCE_CRATE: &str = "sparkflash-model-dory";
+
+/// The crate a layout of `schedule` serves from.
+#[must_use]
+pub fn crate_of(schedule: Schedule) -> &'static str {
+    if schedule == Schedule::Recurrence {
+        RECURRENCE_CRATE
+    } else {
+        BASE_CRATE
+    }
+}
+
+/// The crate a release's code lives in, by its layout id, its release id, its weight selector,
+/// or a crate's name with or without `sparkflash-model-`, ignoring case; `dense` names a
+/// checkpoint no layout releases, which serves on the base. `sparkflash arms --crate` prints it,
+/// and `scripts/onboard-gate.sh` reads a release's conformance crate through that, so the script
+/// keeps no list of its own.
+#[must_use]
+pub fn crate_for(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let crate_named = [BASE_CRATE, RECURRENCE_CRATE].into_iter().find(|krate| {
+        let short = krate.strip_prefix("sparkflash-model-").unwrap_or(krate);
+        krate.eq_ignore_ascii_case(name) || short.eq_ignore_ascii_case(name)
+    });
+    if crate_named.is_some() {
+        return crate_named;
+    }
+    if name.eq_ignore_ascii_case("dense") {
+        return Some(BASE_CRATE);
+    }
+    Serving::releases()
+        .into_iter()
+        .find(|serving| {
+            [
+                serving.layout.as_str(),
+                serving.release.id.as_str(),
+                serving.release.weights.as_str(),
+            ]
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+        })
+        .map(|serving| serving.crate_name())
+}
+
+/// The numerics registry's status for a set of weight selectors: `captured` when any has a
+/// capture, else whether any has an entry at all. `sparkflash arms` prints it.
+#[must_use]
+pub fn numerics_status(weights: &[&str]) -> &'static str {
+    let registry = match crate::numerics::Registry::embedded() {
+        Ok(registry) => registry,
+        Err(_) => return "none (the registry does not parse)",
+    };
+    let mut registered = false;
+    let mut captured = false;
+    for entry in &registry.config {
+        let Some(model) = crate::find_model(&entry.model) else {
+            continue;
+        };
+        if weights.contains(&model.weights_id.as_str()) {
+            registered = true;
+            captured |= entry.is_captured();
+        }
+    }
+    match (registered, captured) {
+        (_, true) => "captured",
+        (true, false) => "none (registered, uncaptured)",
+        (false, false) => "none (no entry)",
+    }
+}
+
+/// The shipped layout stating the release `query` names, if any: a served id, weight selector or
+/// id leaf, or a family one release has ([crate::find_model]).
+#[must_use]
+pub fn of_release(query: &str) -> Option<Layout> {
+    let id = &crate::find_model(query)?.id;
+    LayoutSet::shipped()
+        .ok()?
+        .layouts
+        .into_iter()
+        .find(|layout| {
+            layout
+                .release
+                .as_ref()
+                .is_some_and(|release| &release.id == id)
+        })
 }
 
 /// The one layout that describes architecture, if any.
@@ -3625,10 +4605,11 @@ fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, Layo
 /// [sparkflash_weights::safetensors::SafeTensorsSource::open]: a directory without a config, or
 /// whose layout gives no slot, opens exactly as that does. A directory holding a lone
 /// `model.safetensors` and no index, the layout Hugging Face writes for a small release, opens
-/// from that file's header ([sparkflash_weights::safetensors::open_checkpoint]). When the profile
-/// names a converted directory (`runtime.converted_dir`), the shards its
-/// [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR) holds (the tables a rank pages at serve
-/// time, placed there by `sparkflash convert`) are read from there, not from the checkpoint.
+/// from that file's header ([sparkflash_weights::safetensors::open_checkpoint]). The shards the
+/// checkpoint's converted home ([sparkflash_weights::home::ConvertedHome], from
+/// `runtime.converted_dir`) holds in its [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR)
+/// (the tables a rank pages at serve time, placed there by `sparkflash convert`) are read from
+/// there, not from the checkpoint. The converter opens with [open_checkpoint_stored] instead.
 ///
 /// # Errors
 /// As the plain open; [WeightError::Malformed] when the config does not parse, the layout does
@@ -3638,15 +4619,40 @@ pub fn open_checkpoint(
     directory: impl Into<PathBuf>,
     index_path: &Path,
 ) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
+    open_described(directory.into(), index_path, true)
+}
+
+/// As [open_checkpoint], with every shard read from the checkpoint itself and none from a
+/// converted home: the converter's open, which writes the home rather than reading it, so a copy
+/// already there (perhaps stale) cannot stop or feed the conversion that replaces it.
+///
+/// # Errors
+/// As [open_checkpoint].
+pub fn open_checkpoint_stored(
+    directory: impl Into<PathBuf>,
+    index_path: &Path,
+) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
+    open_described(directory.into(), index_path, false)
+}
+
+fn open_described(
+    directory: PathBuf,
+    index_path: &Path,
+    local_tables: bool,
+) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
     use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
-    let directory = directory.into();
     let config = directory.join("config.json");
     let source = if !index_path.is_file() && index_path == directory.join(INDEX_NAME) {
         sparkflash_weights::safetensors::open_checkpoint(&directory)?
     } else {
         SafeTensorsSource::open(directory, index_path)?
     };
-    let source = match local_tables_dir() {
+    let tables = if local_tables {
+        local_tables_dir(source.dir())
+    } else {
+        None
+    };
+    let source = match tables {
         Some(tables) => source.with_local_shards(&tables)?,
         None => source,
     };
@@ -3675,19 +4681,15 @@ pub fn open_checkpoint(
     source.with_names(names)
 }
 
-/// The converted directory's local table shards, when the profile names a converted directory.
-/// Read with [crate::peek_profile]: opening a checkpoint must not freeze the process's profile
-/// ahead of the boot that installs its own.
-fn local_tables_dir() -> Option<PathBuf> {
-    crate::peek_profile()
-        .runtime
-        .converted_dir
-        .as_deref()
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| {
-            sparkflash_weights::home::expand_home(dir)
-                .join(sparkflash_weights::rank_file::TABLES_DIR)
-        })
+/// The local table shards of `checkpoint`'s converted home, the one the rank load resolves
+/// ([sparkflash_weights::home::ConvertedHome]); none when the checkpoint is served as it is. Read
+/// with [crate::peek_profile]: opening a checkpoint must not freeze the process's profile ahead of
+/// the boot that installs its own.
+fn local_tables_dir(checkpoint: &Path) -> Option<PathBuf> {
+    let named = crate::peek_profile().runtime.converted_dir;
+    sparkflash_weights::home::ConvertedHome::resolve(named.as_deref(), checkpoint)
+        .dir()
+        .map(|dir| dir.join(sparkflash_weights::rank_file::TABLES_DIR))
 }
 
 /// The cache directory, expanded against this node's home.
@@ -3700,7 +4702,7 @@ pub fn cache_dir() -> PathBuf {
 /// with its origin ([register_derived]).
 static DERIVED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
 
-/// Register `text`, a layout derived from a checkpoint's own headers (doc 09 D137), as a source
+/// Register `text`, a layout derived from a checkpoint's own headers (D137: a layout derived from the shared naming), as a source
 /// every later [LayoutSet::load] in this process reads after the shipped and cached files. A
 /// shipped or cached layout that also matches the checkpoint is then an ambiguity refusal, as
 /// two files are. Registering the same text again is a no-op.
@@ -3761,9 +4763,35 @@ fn cache_paths() -> Result<Vec<PathBuf>, LayoutError> {
     Ok(paths)
 }
 
+/// Whether the checkpoint's config states `key`, at its root or in its text stack, without
+/// claiming it (the reader claims what it reads).
+fn config_states(root: &Value, key: &str) -> bool {
+    root.get(key).is_some_and(|value| !value.is_null())
+        || root
+            .get("text_config")
+            .and_then(|text| text.get(key))
+            .is_some_and(|value| !value.is_null())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_split_name_parses_back() {
+        for split in TensorSplit::ALL {
+            assert_eq!(TensorSplit::parse(split.name()), Some(split));
+        }
+        let mut names: Vec<_> = TensorSplit::ALL.iter().map(|split| split.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            TensorSplit::ALL.len(),
+            "two splits share a word"
+        );
+        assert_eq!(TensorSplit::parse("diagonal"), None);
+    }
 
     const SOURCE: &str = r#"
 schema = 1
@@ -3771,6 +4799,73 @@ id = "one"
 [match]
 model_types = ["synthetic"]
 "#;
+
+    /// Only Dory's layout states the recurrence schedule (D172: Dory stays as it is): it is the one release a
+    /// serve hands to its own crate, and the layout's statement is how a serve knows, never a
+    /// family name.
+    #[test]
+    fn only_the_dory_layout_states_a_recurrence_schedule() {
+        let mut recurrent = Vec::new();
+        for (name, text) in SHIPPED {
+            let layout = Layout::parse(name, text).expect("a shipped layout parses");
+            if layout.schedule == Schedule::Recurrence {
+                recurrent.push(*name);
+            }
+        }
+        assert_eq!(recurrent, ["dory1-4b.toml"]);
+        let plain = Layout::parse("one", SOURCE).expect("the small layout parses");
+        assert_eq!(plain.schedule, Schedule::Lanes, "lanes is the default");
+    }
+
+    /// Every shipped layout names a carried profile that parses (doc 11 S3b, D228: a profile states only what the serve applies).
+    #[test]
+    fn every_layout_names_a_profile_that_parses() {
+        for (name, text) in SHIPPED {
+            let layout = Layout::parse(name, text).expect("a shipped layout parses");
+            let stem = layout
+                .profile
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} names no profile", layout.id));
+            crate::profiles::named(stem).unwrap_or_else(|error| panic!("{}: {error}", layout.id));
+        }
+    }
+
+    /// A profile no file carries is refused by name where the layout is read.
+    #[test]
+    fn an_unknown_profile_is_refused_by_name() {
+        let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nprofile = \"nope\"\n");
+        let error = Layout::parse("one", &text).expect_err("an unknown profile is refused");
+        assert!(error.to_string().contains("\"nope\""), "{error}");
+        let text = SOURCE.replace(
+            "id = \"one\"\n",
+            "id = \"one\"\nprofile = \"glm53_flash\"\n",
+        );
+        assert_eq!(
+            Layout::parse("one", &text)
+                .expect("it parses")
+                .profile
+                .as_deref(),
+            Some("glm53_flash")
+        );
+    }
+
+    /// A schedule the reader does not know is refused by name, never read as the lanes.
+    #[test]
+    fn an_unknown_schedule_is_refused_by_name() {
+        let text = SOURCE.replace("id = \"one\"\n", "id = \"one\"\nschedule = \"pipeline\"\n");
+        let error = Layout::parse("one", &text).expect_err("an unknown schedule is refused");
+        assert!(error.to_string().contains("\"pipeline\""), "{error}");
+        for schedule in [Schedule::Lanes, Schedule::Recurrence] {
+            let text = SOURCE.replace(
+                "id = \"one\"\n",
+                &format!("id = \"one\"\nschedule = \"{}\"\n", schedule.name()),
+            );
+            assert_eq!(
+                Layout::parse("one", &text).expect("it parses").schedule,
+                schedule
+            );
+        }
+    }
 
     /// A small Hugging Face release ships a lone `model.safetensors` and no index; the base's
     /// open reads it from the file's own header, as conversion does.
@@ -3789,6 +4884,111 @@ model_types = ["synthetic"]
         assert!(source.contains("w"));
         // An index named elsewhere is the caller's, and still must exist.
         assert!(open_checkpoint(dir.path(), &dir.path().join("other.json")).is_err());
+    }
+
+    #[test]
+    fn prompt_section_parses_every_key() {
+        let text = format!(
+            "{SOURCE}[prompt]\ndialect = \"dsml\"\nignore_template = \"why\"\nthinking = \"enable_thinking\"\n[prompt.effort]\nvariable = \"reasoning_effort\"\nnames = [\"none\", \"low\"]\nrange = [1.0, 100.0]\noff = [\"none\"]\n"
+        );
+        let layout = Layout::parse("one.toml", &text).expect("a layout");
+        let prompt = layout.prompt.expect("a prompt section");
+        assert_eq!(prompt.dialect.as_deref(), Some("dsml"));
+        assert_eq!(prompt.ignore_template.as_deref(), Some("why"));
+        assert_eq!(prompt.thinking.as_deref(), Some("enable_thinking"));
+        let effort = prompt.effort.expect("an effort");
+        assert_eq!(effort.variable, "reasoning_effort");
+        assert_eq!(effort.names, ["none", "low"]);
+        assert_eq!(effort.range, Some([1.0, 100.0]));
+        assert_eq!(effort.off, ["none"]);
+        assert!(
+            Layout::parse("one.toml", SOURCE)
+                .expect("a layout")
+                .prompt
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_reply_section_names_a_format_and_nothing_else() {
+        let layout = Layout::parse("one.toml", &format!("{SOURCE}[reply]\nformat = \"dsml\"\n"))
+            .expect("a layout");
+        assert_eq!(layout.reply_format.as_deref(), Some("dsml"));
+        assert!(
+            Layout::parse("one.toml", SOURCE)
+                .expect("a layout")
+                .reply_format
+                .is_none()
+        );
+        let refused = Layout::parse(
+            "one.toml",
+            &format!("{SOURCE}[reply]\nformat = \"dsml\"\nparser = \"x\"\n"),
+        )
+        .expect_err("an unknown reply key");
+        assert!(refused.to_string().contains("parser"), "{refused}");
+    }
+
+    /// An `[image]` section that cannot be read is refused at parse, naming what is wrong.
+    #[test]
+    fn image_sections_that_cannot_be_read_are_refused() {
+        const IMAGE: &str = "[image]\nplan = \"cells\"\nform = \"fused\"\nmean = [0.5, 0.5, 0.5]\n\
+                             std = [0.5, 0.5, 0.5]\nfill = -1.0\nplacement = \"none\"\n\
+                             alpha = \"drop\"\nspan = \"rows\"\n";
+        let layout = Layout::parse("one.toml", &format!("{SOURCE}{IMAGE}")).expect("a section");
+        assert_eq!(layout.image.expect("an image section").plan, "cells");
+        for (change, says) in [
+            ("crop = 1\n", "unknown field"),
+            ("[image] plan = \"cells\"", "plan \"tiles\""),
+            ("form = \"fused\"", "form \"halved\""),
+            ("alpha = \"drop\"", "alpha \"blend\""),
+            ("span = \"rows\"", "span \"enclosed\""),
+            ("placement = \"none\"", "placement \"middle\""),
+        ] {
+            let section = match change {
+                "crop = 1\n" => format!("{IMAGE}crop = 1\n"),
+                "[image] plan = \"cells\"" => IMAGE.replace("plan = \"cells\"", "plan = \"tiles\""),
+                "form = \"fused\"" => IMAGE.replace(change, "form = \"halved\""),
+                "alpha = \"drop\"" => IMAGE.replace(change, "alpha = \"blend\""),
+                "span = \"rows\"" => IMAGE.replace(change, "span = \"enclosed\""),
+                _ => IMAGE.replace(change, "placement = \"middle\""),
+            };
+            let error = Layout::parse("one.toml", &format!("{SOURCE}{section}"))
+                .expect_err(&section)
+                .to_string();
+            assert!(
+                error.contains(says) || error.contains(&says.replace('\\', "")),
+                "{section}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_sections_that_cannot_be_read_are_refused() {
+        for (section, says) in [
+            ("[prompt]\ntemplate = \"x\"\n", "unknown field"),
+            ("[prompt]\nignore_template = \"why\"\n", "needs a dialect"),
+            (
+                "[prompt]\nsource = \"legacy\"\n",
+                "source was milestone 6's switch",
+            ),
+            (
+                "[prompt.effort]\nvariable = \"e\"\n",
+                "neither names nor a range",
+            ),
+            (
+                "[prompt.effort]\nvariable = \"e\"\nnames = [\"low\"]\noff = [\"none\"]\n",
+                "off value",
+            ),
+            (
+                "[prompt.effort]\nvariable = \"e\"\nrange = [2.0, 1.0]\n",
+                "is empty",
+            ),
+        ] {
+            let error = Layout::parse("one.toml", &format!("{SOURCE}{section}"))
+                .expect_err(section)
+                .to_string();
+            assert!(error.contains(says), "{section}: {error}");
+        }
     }
 
     #[test]
@@ -3913,6 +5113,76 @@ tile = 8
         .expect("an expert-axis layout");
         let tensors = expert.tensors(&architecture).expect("a description");
         assert_eq!(tensors[0].split, TensorSplit::ExpertAxis);
+    }
+
+    /// Doc 11 W2a: a row states its resident placement by `paged`, `resident` or `one_rank`;
+    /// a group name no group has, and two of the keys on one row, are refused by name.
+    #[test]
+    fn paged_and_resident_keys_parse_and_refuse_unknown_groups() {
+        let source = |keys: &str| {
+            format!(
+                r#"
+schema = 1
+id = "placed"
+[match]
+model_types = ["synthetic"]
+
+[[tensor]]
+name = "model.embed.weight"
+part = "embedding"
+role = "embedding"
+dtype = "bf16"
+shape = ["vocab", "hidden"]
+split = "whole"
+{keys}
+"#
+            )
+        };
+        let architecture = Architecture::from_json(
+            r#"{"model_type":"synthetic","hidden_size":8,"vocab_size":8,"num_hidden_layers":0,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":8}"#,
+        )
+        .expect("a config");
+        let tensor = |keys: &str| {
+            Layout::parse("placed.toml", &source(keys))
+                .expect("a layout")
+                .tensors(&architecture)
+                .expect("a description")
+                .remove(0)
+        };
+        let plain = tensor("");
+        assert!(!plain.paged);
+        assert_eq!((plain.resident, plain.one_rank), (None, None));
+        assert!(tensor("paged = true").paged);
+        assert_eq!(
+            tensor("resident = \"special-tokens\"").resident.as_deref(),
+            Some("special-tokens")
+        );
+        assert_eq!(
+            tensor("one_rank = \"mhc\"").one_rank.as_deref(),
+            Some("mhc")
+        );
+        for group in RESIDENT_GROUPS {
+            assert!(
+                Layout::parse("placed.toml", &source(&format!("resident = {group:?}"))).is_ok()
+            );
+        }
+        let refused = |keys: &str| {
+            Layout::parse("placed.toml", &source(keys))
+                .expect_err("refused")
+                .to_string()
+        };
+        let unknown = refused("resident = \"attention\"");
+        assert!(
+            unknown.contains("model.embed.weight") && unknown.contains("\"attention\""),
+            "{unknown}"
+        );
+        let unknown = refused("one_rank = \"heads\"");
+        assert!(
+            unknown.contains("one_rank") && unknown.contains("\"heads\""),
+            "{unknown}"
+        );
+        let both = refused("paged = true\nresident = \"embedding\"");
+        assert!(both.contains("paged and resident"), "{both}");
     }
 
     #[test]
@@ -4213,31 +5483,44 @@ split = "whole"
         assert!(architecture.vision.is_none());
     }
 
-    /// The resident plan skips a tower by the name it plans the tensor by ([TOWER_PREFIXES]), so
-    /// every shipped layout's tower tensor is planned under one: a tower tensor planned by another
-    /// checkpoint spelling would be refused by the plan as an unknown name at convert.
+    /// Every release resolves to its crate by its layout id, its release id and its weight
+    /// selector, the recurrence to its own; a crate's short name and `dense` resolve too, and a
+    /// name no release has resolves to none.
     #[test]
-    fn every_shipped_tower_tensor_is_planned_under_a_tower_name() {
-        let mut bare = Vec::new();
-        for (name, text) in SHIPPED {
-            let layout = Layout::parse(name, text).expect("a shipped layout");
-            for tensor in layout
-                .tensors
-                .iter()
-                .filter(|tensor| tensor.role == "vision")
-            {
-                let planned = tensor.slot.as_deref().unwrap_or(&tensor.name);
-                if !TOWER_PREFIXES
-                    .iter()
-                    .any(|prefix| planned.starts_with(prefix))
-                {
-                    bare.push(format!("{name}: {}", tensor.name));
-                }
+    fn a_release_names_its_crate() {
+        let releases = Serving::releases();
+        assert!(!releases.is_empty());
+        for serving in &releases {
+            let krate = serving.crate_name();
+            assert_eq!(
+                krate == RECURRENCE_CRATE,
+                serving.schedule == Schedule::Recurrence,
+                "{}",
+                serving.layout
+            );
+            for name in [
+                &serving.layout,
+                &serving.release.id,
+                &serving.release.weights,
+            ] {
+                assert_eq!(crate_for(&name.to_ascii_uppercase()), Some(krate), "{name}");
             }
+            let status = serving.numerics_status();
+            assert!(
+                status == "captured"
+                    || status == "none (registered, uncaptured)"
+                    || status == "none (no entry)",
+                "{} has no numerics status: {status}",
+                serving.layout
+            );
+            serving
+                .ledger()
+                .unwrap_or_else(|error| panic!("{}: {error}", serving.layout));
         }
-        assert!(
-            bare.is_empty(),
-            "tower tensors planned under no tower name: {bare:?}"
-        );
+        assert_eq!(crate_for("deepseek-v41-flash"), Some(BASE_CRATE));
+        assert_eq!(crate_for("sparkflash-engine"), Some(BASE_CRATE));
+        assert_eq!(crate_for("Dory"), Some(RECURRENCE_CRATE));
+        assert_eq!(crate_for("dense"), Some(BASE_CRATE));
+        assert_eq!(crate_for("no-such-release"), None);
     }
 }

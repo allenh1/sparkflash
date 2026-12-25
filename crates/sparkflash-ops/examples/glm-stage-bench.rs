@@ -239,6 +239,7 @@ fn main() -> Result<(), String> {
                 position: seq - rows,
                 regions: &regs,
                 snapshots: &[],
+                rotary: None,
             }];
             let cx = NoopCx {
                 cuda: &cuda,
@@ -278,6 +279,7 @@ fn main() -> Result<(), String> {
                 position: seq - rows,
                 regions: &regs,
                 snapshots: &[],
+                rotary: None,
             }];
             let cx = NoopCx {
                 cuda: &cuda,
@@ -388,6 +390,7 @@ fn main() -> Result<(), String> {
             position: 0,
             regions: &regs,
             snapshots: &[],
+            rotary: None,
         }];
         let cx = NoopCx {
             cuda: &cuda,

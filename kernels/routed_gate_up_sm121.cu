@@ -20,8 +20,8 @@
 // the six-cubin set reduces K=5120 against packed FP4 weights") and the one b12x_mxfp4_moe_sm121.cu
 // deliberately does NOT contain: that kernel is the down/combine projection only.
 //
-// The operands are the same D14 W4A8 pair the combine kernel reads, with the same provenance
-// (docs/DECISIONS.md D14; docs/architecture/03-moe.md:118-134 for the checkpoint's grid):
+// The operands are the same W4A8 pair (D14) the combine kernel reads, with the same provenance
+// (D14: W4A8 expert GEMMs; docs/architecture/03-moe.md:118-134 for the checkpoint's grid):
 //
 //   * A - the ffn block input, as the reference's own act_quant leaves it (kernel.py:41-124):
 //     FP8 E4M3, one byte per value, with one ue8m0 scale per 32 values along K. The producer is
@@ -30,10 +30,10 @@
 //     hidden size, 5120, because this GEMM reduces the block input, not the routed width.
 //   * B - one expert's w1 or w3 slice for THIS RANK: FP4 E2M1 packed two per byte (low nibble first),
 //     one ue8m0 scale per output row per 32 values along K, i.e. the checkpoint's [out, in/32] grid.
-//     There are 576 output rows per rank: this is D30's implemented routed-expert layout, TP=4 over
+//     There are 576 output rows per rank: this is the implemented routed-expert layout (D30), TP=4 over
 //     the intermediate width (moe_inter_dim 2304 / four ranks), padded to 640 in the activation and
-//     output rows. D2's reference rule shards whole experts at full 2304 width and is corrected by
-//     D30, so 576-per-rank is the implemented shape, not the reference's.
+//     output rows. The earlier whole-expert rule shards whole experts at full 2304 width and is corrected by
+//     the split by intermediate width (D30), so 576-per-rank is the implemented shape, not the reference's.
 //   * out - bf16, [tokens * top_k][640]: the 576 real columns plus 64 zero columns. The padding is
 //     part of the ABI because the pinned SwiGLU routed shape is 640 wide and the combine kernel masks
 //     the last 64 of its A operand; this kernel therefore WRITES zeros to columns 576..639 rather

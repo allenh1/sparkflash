@@ -374,10 +374,12 @@ fn the_drafter_family_has_its_released_shape_and_a_second_shape() {
         .copied()
         .filter(|row| row.cubin == "opt_draft_sm121")
         .collect();
+    // Thirty since D14 added MXFP4 draft head top-K exact BF16 rescoring
+    // (opt_draft_logits_topk, opt_draft_logits_rescore).
     assert_eq!(
         released.len(),
-        15,
-        "the released drafter cubin carries fifteen entries"
+        30,
+        "the released drafter cubin carries thirty entries"
     );
     for row in &released {
         assert_eq!(row.shapes["hidden"], 5120);

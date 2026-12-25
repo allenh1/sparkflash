@@ -16,7 +16,8 @@
 //!
 //! The preview reads the checkpoint's own `config.json` (the operator's `--config`, the local
 //! Hugging Face cache, and only then the Hub) through [Architecture], then reads the registrations
-//! this tree already has: `ARMS`, `MODELS`, `DEFAULTS` and the kernel catalogue behind the scan.
+//! this tree already has: the shipped layouts' releases, `DEFAULTS` and the kernel catalogue behind
+//! the scan.
 //! Nothing is copied into a second table here.
 //!
 //! The output answers three questions in order:
@@ -29,6 +30,11 @@
 //! It opens no device. When a local snapshot or the Hub can supply safetensors headers, those
 //! headers are read without weights so the tensor check runs; otherwise the report says
 //! `tensors not checked` and is not clean.
+//!
+//! `--emit` writes the layout the base derives from those headers (D137: a layout derived from the shared naming) into the layout
+//! cache, or into `--into DIR`: the file the operator reads, edits and keeps, which every later
+//! convert and serve reads as a cached layout. A checkpoint the base cannot derive is refused
+//! with its first missing part; one a shipped or cached layout already describes needs no file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -36,9 +42,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use sparkflash_model::layout::Serving;
 use sparkflash_model::{
-    ARMS, Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
-    canonical_model_type, find_model_by_type, gib,
+    Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
+    find_model_for, gib,
 };
 use sparkflash_ops::{EnginePlan, stored_bytes_floor};
 
@@ -59,28 +66,30 @@ struct Input {
     architecture: Architecture,
     /// Declarations [Architecture] reads through but does not model.
     unmodelled: Vec<String>,
-    /// The document as read, which `--emit` copies into the crate.
+    /// The document as read.
     text: String,
-    /// The checkpoint's tensor index, when local safetensors headers or the Hub supplied one.
-    tensors: Option<sparkflash_ops::TensorIndex>,
+    /// The checkpoint's tensor index, when local safetensors headers or the Hub supplied one: the
+    /// scan's tensor check and `--emit`'s derivation both read it.
+    tensors: Option<sparkflash_weights::tensor_index::TensorIndex>,
 }
 
 /// Parse the arguments after `onboard`.
 ///
-/// `sparkflash onboard ORG/REPO [--config FILE] [--emit DIR]`; with `--config` the id is optional
-/// and names only the output's title. `--emit` writes the family's crate into the new directory
-/// `DIR` ([sparkflash_model_dense::onboard]), or says no crate is needed.
+/// `sparkflash onboard ORG/REPO [--config FILE] [--emit [--into DIR]]`; with `--config` the id is
+/// optional and names only the output's title. `--emit` writes the derived layout ([emit]).
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
-    const USAGE: &str = "usage: sparkflash onboard <hf-id> [--config FILE] [--emit DIR]";
+    const USAGE: &str = "usage: sparkflash onboard <hf-id> [--config FILE] [--emit [--into DIR]]";
     let mut id: Option<String> = None;
     let mut config: Option<String> = None;
-    let mut emit: Option<String> = None;
+    let mut emit = false;
+    let mut into: Option<String> = None;
     let mut args = args.peekable();
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            flag @ ("--config" | "--emit") => match args.next() {
+            "--emit" => emit = true,
+            flag @ ("--config" | "--into") => match args.next() {
                 Some(path) if flag == "--config" => config = Some(path),
-                Some(path) => emit = Some(path),
+                Some(path) => into = Some(path),
                 None => {
                     eprintln!("sparkflash onboard: {flag} needs a path; {USAGE}");
                     return ExitCode::FAILURE;
@@ -107,6 +116,10 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         eprintln!("sparkflash onboard: {USAGE}");
         return ExitCode::FAILURE;
     }
+    if into.is_some() && !emit {
+        eprintln!("sparkflash onboard: --into names where --emit writes, and --emit is not given");
+        return ExitCode::FAILURE;
+    }
     let input = match load(id.as_deref(), config.as_deref().map(Path::new)) {
         Ok(input) => input,
         Err(error) => {
@@ -115,32 +128,89 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         }
     };
     print!("{}", render(&input));
-    let Some(dir) = emit else {
+    if !emit {
         return ExitCode::SUCCESS;
-    };
-    let architecture = &input.architecture;
-    let survey = sparkflash_model_dense::onboard::survey(architecture, input.unmodelled.clone());
-    let title = input.id.as_deref().unwrap_or(architecture.family.as_str());
-    match sparkflash_model_dense::onboard::emit(
-        title,
-        &input.text,
-        architecture,
-        &survey,
-        dir.as_ref(),
-    ) {
+    }
+    match self::emit(&input, into.as_deref().map(Path::new)) {
         Ok(report) => {
             print!("{report}");
             ExitCode::SUCCESS
         }
-        Err(answer) if survey.catalogue_only() => {
-            print!("{answer}");
-            ExitCode::SUCCESS
-        }
         Err(error) => {
-            eprintln!("sparkflash onboard: {error}");
+            eprintln!("sparkflash onboard: --emit: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Write the layout the base derives from `input`'s headers and configuration
+/// ([sparkflash_ops::derived_layout::derive]) as `<id>.toml` under `into`, or the layout cache
+/// ([sparkflash_model::layout::cache_dir]) when none is named. Returns what was written, or why
+/// nothing needs to be: a shipped or cached layout already describes the checkpoint.
+///
+/// # Errors
+/// No headers were read (a `--config` with no shards beside it, or a Hub checkpoint whose headers
+/// did not answer), the derivation's first refusal, or a file already at the path: an emitted
+/// layout is the operator's to edit, so it is never overwritten.
+fn emit(input: &Input, into: Option<&Path>) -> Result<String, String> {
+    let Some(tensors) = input.tensors.as_ref() else {
+        return Err(
+            "the layout is derived from the checkpoint's safetensors headers, and none were read \
+             (name a --config beside its shards, a snapshot in the Hugging Face cache, or a Hub \
+             checkpoint whose headers answer)"
+                .to_owned(),
+        );
+    };
+    if let Some(held) = sparkflash_model::layout::matching(&input.architecture)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(format!(
+            "emit: nothing written; layout {:?} already describes this checkpoint\n",
+            held.id
+        ));
+    }
+    let dir = into.map_or_else(sparkflash_model::layout::cache_dir, Path::to_path_buf);
+    let (id, path) = write_derived(input, tensors, &dir)?;
+    Ok(format!(
+        "emit: wrote layout {id:?} to {} ({} tensors read from {}); convert and serve read it{}\n",
+        path.display(),
+        tensors.len(),
+        tensors.source,
+        if into.is_some() {
+            format!(
+                " once it is in {}",
+                sparkflash_model::layout::cache_dir().display()
+            )
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// Derive `input`'s layout from `tensors` and write it as `dir/<id>.toml`, returning the id and
+/// the path. A file already there is refused, never overwritten.
+fn write_derived(
+    input: &Input,
+    tensors: &sparkflash_weights::tensor_index::TensorIndex,
+    dir: &Path,
+) -> Result<(String, std::path::PathBuf), String> {
+    let architecture = &input.architecture;
+    let config: serde_json::Value =
+        serde_json::from_str(&input.text).map_err(|error| format!("config.json: {error}"))?;
+    let text = sparkflash_ops::derived_layout::derive(architecture, &config, tensors)
+        .map_err(|reason| format!("the base cannot derive this checkpoint's layout: {reason}"))?;
+    let layout = sparkflash_model::layout::Layout::parse("the derived layout", &text)
+        .map_err(|error| error.to_string())?;
+    let path = dir.join(format!("{}.toml", layout.id));
+    if path.exists() {
+        return Err(format!(
+            "{} exists; it is never overwritten (remove it to derive again)",
+            path.display()
+        ));
+    }
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    std::fs::write(&path, &text).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok((layout.id, path))
 }
 
 /// Load a document from `--config`, the hub cache, or the Hub, in that order.
@@ -152,7 +222,7 @@ fn load(id: Option<&str>, config: Option<&Path>) -> Result<Input, String> {
         input.tensors =
             path.parent().and_then(
                 |directory| match sparkflash_weights::tensor_index::read_local(directory) {
-                    Ok(index) => Some(sparkflash_ops::TensorIndex::from_reader(&index)),
+                    Ok(index) => Some(index),
                     Err(error) => {
                         eprintln!("sparkflash onboard: tensor index: {error}");
                         None
@@ -175,7 +245,7 @@ fn load(id: Option<&str>, config: Option<&Path>) -> Result<Input, String> {
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let unmodelled = unmodelled(&text);
         let tensors = match sparkflash_weights::tensor_index::read_local(&directory) {
-            Ok(index) => Some(sparkflash_ops::TensorIndex::from_reader(&index)),
+            Ok(index) => Some(index),
             Err(error) => {
                 eprintln!("sparkflash onboard: tensor index: {error}");
                 None
@@ -193,7 +263,7 @@ fn load(id: Option<&str>, config: Option<&Path>) -> Result<Input, String> {
     let text = fetch(id)?;
     let mut input = from_text(Some(id), &text, format!("the Hub ({id})"))?;
     input.tensors = match sparkflash_weights::tensor_index::read_hub(id, "main") {
-        Ok(index) => Some(sparkflash_ops::TensorIndex::from_reader(&index)),
+        Ok(index) => Some(index),
         Err(error) => {
             eprintln!("sparkflash onboard: tensor index: {error}");
             None
@@ -275,40 +345,32 @@ fn render(input: &Input) -> String {
         let _ = writeln!(out, "unmodelled: {}", input.unmodelled.join("; "));
     }
 
-    let canonical = canonical_model_type(&architecture.family);
-    let arm = ARMS.iter().find(|arm| arm.families().contains(&canonical));
-    let model = find_model_by_type(&architecture.family);
-    match arm {
-        Some(arm) => {
-            let conversion = arm.conversion();
+    // The shipped layout that describes the checkpoint states the release it serves as (a
+    // fine-tune of a release serves as the release does).
+    let serving = Serving::of_architecture(architecture).unwrap_or(None);
+    let model = find_model_for(architecture).unwrap_or(None);
+    match &serving {
+        Some(serving) => {
             let _ = writeln!(
                 out,
-                "registered arm: {} (model {}, weights {}, context {}, tokenizer {}, template {}, \
-                 conversion TP{} {}, ledger {})",
-                arm.id(),
-                arm.model_id(),
-                if arm.weights().is_empty() {
-                    "the checkpoint".to_owned()
-                } else {
-                    arm.weights().join(", ")
-                },
-                arm.default_context(),
-                arm.tokenizer().tokenizer_id,
-                arm.tokenizer().chat_template(),
-                conversion.world_size,
-                if conversion.released() {
-                    "released"
-                } else {
-                    "dynamic"
-                },
-                arm.ledger().arm
+                "registered release: {} (model {}, weights {}, context {}, prompt {}, conversion \
+                 {}, ledger {})",
+                serving.layout,
+                serving.release.id,
+                serving.release.weights,
+                serving.release.context_tokens,
+                crate::arms::prompt_of(serving),
+                crate::arms::conversion_of(serving),
+                serving
+                    .ledger()
+                    .map_or_else(|error| error, |ledger| ledger.arm.to_owned())
             );
         }
         None => {
             let _ = writeln!(
                 out,
-                "registered arm: none (the catalogue can preview it; a new ARMS entry is part of \
-                 what you supply)"
+                "registered release: none (the catalogue can preview it; a layout stating its \
+                 release is part of what you supply)"
             );
         }
     }
@@ -321,7 +383,7 @@ fn render(input: &Input) -> String {
     } else {
         let _ = writeln!(
             out,
-            "registered model: none (MODELS has no descriptor for this family)"
+            "registered model: none (no shipped layout states a release for this family)"
         );
     }
     let defaults = DEFAULTS
@@ -331,10 +393,14 @@ fn render(input: &Input) -> String {
         .join(", ");
     let _ = writeln!(out, "serving defaults (DEFAULTS): {defaults}");
 
-    render_formats(&mut out, architecture, input, arm.is_some());
+    render_formats(&mut out, architecture, input, serving.is_some());
     render_tensor_core(&mut out, architecture);
     render_scan(&mut out, input);
-    render_fit(&mut out, architecture, arm.map(|arm| arm.default_context()));
+    render_fit(
+        &mut out,
+        architecture,
+        serving.map(|serving| serving.release.context_tokens),
+    );
     out
 }
 
@@ -362,9 +428,9 @@ fn render_formats(out: &mut String, architecture: &Architecture, input: &Input, 
         "checkpoint: id {}, register {}",
         input.id.as_deref().unwrap_or("not named"),
         if registered {
-            "already in ARMS"
+            "already a release"
         } else {
-            "new to ARMS"
+            "new to the layouts"
         }
     );
     let plan = EnginePlan::for_architecture(architecture.clone(), TARGET, 1, 0);
@@ -414,7 +480,11 @@ fn render_tensor_core(out: &mut String, architecture: &Architecture) {
 fn scan_section(input: &Input) -> String {
     sparkflash_web::fit::scan_plain(
         &input.text,
-        input.tensors.as_ref(),
+        input
+            .tensors
+            .as_ref()
+            .map(sparkflash_ops::TensorIndex::from_reader)
+            .as_ref(),
         sparkflash_web::fit::SCAN_TARGETS,
         &WORLDS,
     )
@@ -426,9 +496,9 @@ fn render_scan(out: &mut String, input: &Input) {
 }
 
 /// The fit at each world and the stored-bytes-per-token floor.
-fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option<usize>) {
+fn render_fit(out: &mut String, architecture: &Architecture, release_context: Option<usize>) {
     let declared = architecture.max_position_embeddings;
-    let requested = arm_context
+    let requested = release_context
         .filter(|context| *context > 0)
         .unwrap_or(declared);
     let context = match (requested, declared) {
@@ -438,7 +508,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
     let budget = NODE_MEMORY_BUDGET_BYTES.saturating_sub(MEMORY_FLOOR_BYTES);
     let _ = writeln!(
         out,
-        "fit at {context} tokens (arm/default context, capped by the checkpoint), one DGX Spark \
+        "fit at {context} tokens (the release's window, capped by the checkpoint), one DGX Spark \
          node, {} budget:",
         gib(budget)
     );
@@ -496,8 +566,80 @@ fn gib_u128(bytes: u128) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../tests/support/dense_fixtures.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fixture` written as a checkpoint under `root` and read back as `--config` reads it.
+    fn onboarded(fixture: &fixtures::Fixture, root: &Path) -> Input {
+        let checkpoint = root.join("checkpoint");
+        fixtures::write_fixture(fixture, &checkpoint);
+        load(None, Some(&checkpoint.join("config.json"))).expect("the fixture loads")
+    }
+
+    #[test]
+    fn emit_writes_the_layout_serve_derives_for_every_derived_fixture() {
+        for fixture in fixtures::derived_fixtures() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let input = onboarded(&fixture, root.path());
+            let tensors = input.tensors.as_ref().expect("the shards' headers read");
+            let out = root.path().join("layouts");
+            let (id, path) = write_derived(&input, tensors, &out).expect("the layout writes");
+            let written = std::fs::read_to_string(&path).expect("the layout reads");
+            assert_eq!(path, out.join(format!("{id}.toml")));
+            // The headers alone derive what serve derives from the opened shards.
+            let source =
+                sparkflash_weights::safetensors::open_checkpoint(&root.path().join("checkpoint"))
+                    .expect("the checkpoint opens");
+            let served = sparkflash_ops::derived_layout::derive(
+                &input.architecture,
+                &fixture.config,
+                &source,
+            )
+            .expect("serve derives it");
+            assert_eq!(written, served, "{id}");
+            sparkflash_model::layout::register_derived("an emitted layout", &written)
+                .expect("the base registers the emitted layout");
+            let again = write_derived(&input, tensors, &out).expect_err("never overwritten");
+            assert!(again.contains("never overwritten"), "{again}");
+        }
+    }
+
+    #[test]
+    fn emit_refuses_without_headers_and_names_the_first_missing_part() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = root.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::to_string(&fixtures::gated().config).expect("renders"),
+        )
+        .expect("the config writes");
+        let bare = load(None, Some(&config)).expect("a lone config loads");
+        let refused = emit(&bare, Some(root.path())).expect_err("no headers, no layout");
+        assert!(refused.contains("safetensors headers"), "{refused}");
+
+        let mut input = onboarded(&fixtures::gated(), root.path());
+        let tensors = input.tensors.take().expect("the shards' headers read");
+        let kept = sparkflash_weights::tensor_index::TensorIndex::new(
+            tensors.source.clone(),
+            tensors
+                .tensors
+                .into_iter()
+                .filter(|tensor| !tensor.name.ends_with("norm.weight"))
+                .collect(),
+        );
+        let refused =
+            write_derived(&input, &kept, &root.path().join("out")).expect_err("a part missing");
+        assert!(refused.contains("cannot derive"), "{refused}");
+        assert!(
+            !root.path().join("out").exists(),
+            "nothing written on a refusal"
+        );
+    }
 
     /// The committed Dory document, so the test opens no network and no checkpoint.
     const DORY: &str = include_str!(

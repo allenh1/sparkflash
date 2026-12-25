@@ -18,7 +18,7 @@
 //! nothing and copies nothing. With the store native (compressed_append_sm121) and the ring
 //! allocated to max_positions, the sequence entry reads the window contiguously from a
 //! base-pointer offset, so the old window copy has nothing left to do; and since the ring rotation
-//! is the only thing that could bring a copy back, the stage is the seam where the D49 134-slot
+//! is the only thing that could bring a copy back, the stage is the seam where the 134-slot (ring capacity apart from the window, D49)
 //! ring would become real body again.
 //!
 //! What the stage does own is the operand validation, because that is where a plausible wrong

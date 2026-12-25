@@ -124,6 +124,14 @@ pub struct Pass<'a> {
     /// limited the commits to the prompt's end (`window_commits`), and one that ran to the
     /// chunk's own end would do the last chunk's work twice.
     pub prompt_end: Option<usize>,
+    /// The rows of the prompt still to come before a position its state is handed out at while
+    /// the prompt goes on ([`crate::Runtime::mark_waypoint`]): `0` is the chunk that ends there,
+    /// and `None` a pass with no such position ahead.
+    ///
+    /// A state handed out there is taken up by a prompt that may end a few ids later, so a
+    /// drafter that commits a window of its prompt work commits the window before this
+    /// position as it does the one before the prompt's end.
+    pub waypoint: Option<usize>,
     /// The hook between the last layer and the head ([tick-ahead][`WalkHook`]).
     pub hook: Option<&'a mut dyn WalkHook>,
 }
@@ -136,6 +144,7 @@ impl<'a> Pass<'a> {
             kind: PassKind::TokenRows,
             constraint: None,
             prompt_end: None,
+            waypoint: None,
             hook: None,
         }
     }
@@ -147,6 +156,7 @@ impl<'a> Pass<'a> {
             kind: PassKind::Bulk { rows },
             constraint: None,
             prompt_end: None,
+            waypoint: None,
             hook: None,
         }
     }
@@ -158,6 +168,7 @@ impl<'a> Pass<'a> {
             kind: PassKind::Paired { chunks },
             constraint: None,
             prompt_end: None,
+            waypoint: None,
             hook: None,
         }
     }
@@ -169,6 +180,7 @@ impl<'a> Pass<'a> {
             kind: PassKind::Verify { rows },
             constraint: Some(constraint),
             prompt_end: None,
+            waypoint: None,
             hook: None,
         }
     }
@@ -184,6 +196,14 @@ impl<'a> Pass<'a> {
     #[must_use]
     pub const fn with_prompt_end(mut self, after: usize) -> Self {
         self.prompt_end = Some(after);
+        self
+    }
+
+    /// The same bulk pass with `after` rows still to come before the position the prompt's
+    /// state is handed out at ([`Self::waypoint`]).
+    #[must_use]
+    pub const fn with_waypoint(mut self, after: usize) -> Self {
+        self.waypoint = Some(after);
         self
     }
 

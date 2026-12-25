@@ -44,9 +44,11 @@ target/release/sparkflash serve --model qwen3.8-flash-next-nvfp4 \
 
 With no `--checkpoint`, the server resolves the canonical snapshot in the Hugging Face cache
 (`models--nvidia--Qwen3.8-Flash-Next-NVFP4/snapshots/<refs/main>`) and its `tokenizer.json`.
-`--checkpoint` and `--tokenizer` still override that. The DFlash 2 drafter follows the same rule:
-`hf download incoai/Qwen3.8-Flash-Next-DFlash2` is enough; unset `SPARKFLASH_QWEN4_DFLASH2` picks
-up the canonical cache snapshot, and setting it to a path or repo id overrides the choice.
+`--checkpoint` and `--tokenizer` still override that. The Qwen3.8 profile names the DFlash 2
+drafter by kind: `hf download incoai/Qwen3.8-Flash-Next-DFlash2` is enough for unset
+`SPARKFLASH_DRAFTER` to pick up the canonical cache snapshot. A missing snapshot is refused by
+name (set `SPARKFLASH_DRAFTER` to `mtp` for the checkpoint's own MTP head, or `SPARKFLASH_DRAFT=0`
+to turn drafting off), and setting `SPARKFLASH_DRAFTER` to a path or repo id overrides the choice.
 
 ## Benchmarks
 
@@ -238,7 +240,7 @@ cargo build --release -p sparkflash-cli --features cuda,tp4-serve   # Rust from 
 scripts/build-cubins.sh target/cubins                               # nvcc is in /usr/local/cuda/bin
 scripts/fetch-nccl.sh                                               # NCCL into target/deps/nccl
 target/release/sparkflash convert --checkpoint /data/DeepSeek-V4.1-Flash \
-    --output-dir /data/sparkflash-conv --tp-world-size 4 --tp-rank 0 --no-pad-moe-640 --no-verify
+    --output-dir /data/sparkflash-conv --tp-world-size 4 --tp-rank 0 --no-verify
 ```
 
 Use `--tp-rank 0` on the first node, 1 on the second, and so on. Then, from the first node, with
@@ -326,14 +328,15 @@ crates/
   sparkflash-cli/        the `sparkflash` binary: serve, convert, models, the TP=4 device runtime
   sparkflash-api/        OpenAI / Anthropic HTTP + SSE server, tool and reasoning parsing
   sparkflash-model/      model descriptors, registry, engine selectors and PromptCodec contract
-  sparkflash-model-deepseek-v41/  the V4.1 model pack: config, plans, host forward, encoding, loader
+  sparkflash-engine/     the base's model reader: config, plans, host forward, encoding, loader
+  sparkflash-forward/    the base's device forward: every released model but Dory serves from it
   sparkflash-weights/    generic storage formats, safetensors container, weight sources, host arithmetic
   sparkflash-kernels/    sm_121a CUDA kernels' Rust bindings and CPU reference kernels
   sparkflash-device/     device arena, converted-weight loader, device sessions
   sparkflash-comm/       NCCL and one-shot RDMA collectives
-  sparkflash-engine/     compatibility facade re-exporting the V4.1 host pack
   sparkflash-engram/     Engram n-gram hashing and table storage
   sparkflash-kv/         KV cache planning
+  sparkflash-kvpd/       `kvpd`: the remote KV cache pool daemon (RAM and disk tiers, manifest WAL)
   sparkflash-scheduler/  batching and speculation scheduling
   sparkflash-serve/      model-agnostic host driver and request lifecycle
   sparkflash-vision/     image decoding and resizing for the vision path
@@ -379,7 +382,7 @@ SparkFlash serves one model, DeepSeek-V4.1-Flash, on one topology: four DGX Spar
 parallelism 4. Other models, node counts and GPUs are not supported yet. The model identity and
 selector boundary now lives in `sparkflash-model`, and the V4.1 host model — plans, reference
 forward, checkpoint loader, sequence fixture and prompt encoding — lives in
-`sparkflash-model-deepseek-v41`; `sparkflash-engine` is a compatibility facade. The generic
+`sparkflash-engine`. The generic
 storage container, weight sources and host arithmetic are in `sparkflash-weights`, the HTTP
 layer holds `Arc<dyn PromptCodec>`, and a toy dense model in `sparkflash-model`'s tests keeps
 the contracts from assuming V4.1 geometry. Shared telemetry and the vision front end are model
@@ -387,5 +390,5 @@ contracts too, so `sparkflash-api`'s normal dependency tree no longer contains t
 Engram, KV or the vision crate. `sparkflash-model::backend` names the host execution seam, and
 `sparkflash-serve` now provides a generic `HostDriver` over it; its toy test serves a chat
 completion through the real router without any V4.1 type. The V4.1 reference driver still lives
-in the CLI until the remaining Phase 3 move. D60 in [docs/DECISIONS.md](docs/DECISIONS.md) is the
+in the CLI until the remaining Phase 3 move. The model registry descriptor (D60 in [docs/DECISIONS.md](docs/DECISIONS.md)) is the
 record of how a model pack is built and registered.

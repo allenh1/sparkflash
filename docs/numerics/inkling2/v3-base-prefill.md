@@ -26,17 +26,17 @@ its crate was deleted (milestone 5, D147), and its prefill was rebuilt for speed
 below is either a declared bit change or held bit for bit by its own check:
 
 * **The bits move.**
-  * The base move: the release's activation rules on the experts (D127) and its producer's types,
+  * The base move: the release's activation rules on the experts (D127: activations follow the release's recipe) and its producer's types,
     BF16 streams and module outputs (D128), on the base's bodies; the decoder skip runs only on a
-    stack with an encoder half (D154, a bug fix).
+    stack with an encoder half (a bug fix).
   * **D155 (the owner's).** A prompt chunk's attention and dense projections take one BF16 copy of
     their inputs, the release's compute dtype, instead of a BF16 head and remainder
     (`prefill.activation = "bf16"`; `SPARKFLASH_PREFILL_ACTIVATION=split` keeps two planes).
-  * **D156.** Under the default expert walk a prompt chunk's experts multiply the activation
+  * **Block-scaled prompt experts.** Under the default expert walk a prompt chunk's experts multiply the activation
     rule's own codes and block scales on the block-scaled tensor cores (NVFP4 `ue4m3`, MXFP8
     `ue8m0`), the per-row outer scale on the f32 sum: the planes walk's values in another f32 sum
     order (`SPARKFLASH_EXPERT_WALK=planes` keeps the old body).
-  * **D157 (the owner's).** Prompt chunks take DeepSeek's 4096 rows instead of D153's 2048. A
+  * **D157 (the owner's).** Prompt chunks take DeepSeek's 4096 rows instead of the 2048 that came with the 1M default (D153). A
     prompt longer than one chunk attends across chunk boundaries in another order.
 * **The bits do not move** (each held against the build before it by the long-prompt greedy
   check and the teacher-forced logprobs): the chained block-residual entries, BF16 values held
@@ -46,7 +46,7 @@ below is either a declared bit change or held bit for bit by its own check:
   and a bulk chunk carving no release rows.
 
 The suite's prompts are all shorter than one chunk (the longest is 575 tokens), so the card
-measures D155, D156 and the base move; D157 is measured on long prompts below.
+measures D155, the block-scaled experts and the base move; D157 is measured on long prompts below.
 
 ## The verdict
 
@@ -59,11 +59,11 @@ measures D155, D156 and the base move; D157 is measured on long prompts below.
 | producer comparison | no further than the crate | no producer (BF16 host) capture exists for Inkling | **not available** |
 | served turns | coherent | plain, drafted and continued turns coherent; `served-gate.py turns` reports its reuse expectations missed (MISS, a cold replay after 56 evicting prompts); the deployed m5ik4 build (`183366f2`) misses the same checks in the same window (ipf13) | see below |
 
-The recorded KL figures are per-decision maxima over twelve teacher-forced cuts (D117, D120, D122);
+The recorded KL figures are per-decision maxima over twelve teacher-forced cuts (Inkling's tensor-core prompt walk by default, D117; its intermediate expert split, D122);
 the suite's mean sits well inside them and its maximum (0.235 at one position) above. Every
 top-1 flip examined is a near-tie.
 
-### D157 on long prompts
+### 4096-row chunks (D157) on long prompts
 
 Teacher-forced on the served build (`tf-check.py`, greedy 160 tokens, top-5 logprobs), 4096-row
 chunks against 2048-row chunks on the same build otherwise (window ipf11 against ipf8):
@@ -87,7 +87,7 @@ captured with `SPARKFLASH_PREFIX_CACHE=0`, and a check must be the first pass on
 server or run with reuse off. Window ipf12: cold captures 4 of 4 identical, a fresh boot's first
 pass with reuse on equal to the card, its warm second pass `6d46c0ee…` (that one value).
 
-## Speed (the reason for D155-D157)
+## Speed (the reason for D155 and D157)
 
 Four ranks, the served configuration (four lanes, drafting on, 10240 MiB lanes), one prompt at a
 time, cold:

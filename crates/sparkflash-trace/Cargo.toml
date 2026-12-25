@@ -26,7 +26,7 @@ default = ["trace-points"]
 #
 # `trace-gpu-in-graph` and `trace-nvtx` used to be declared here and gated nothing: no `cfg` in
 # the workspace named either one, so enabling them changed nothing at all, which reads as a
-# capability claim. They are deleted until the in-graph ring and the NVTX mirror exist; D15 in
+# capability claim. They are deleted until the in-graph ring and the NVTX mirror exist; the commit that deleted them in
 # docs/DECISIONS.md records the decision (review A6, round 4).
 trace-points = []
 

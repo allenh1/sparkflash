@@ -92,18 +92,18 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FIXTURE = ROOT / "crates/sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+FIXTURE = ROOT / "crates/sparkflash-forward/tests/fixtures/second-shape/config.json"
 # GLM-5.3-Flash's architecture at small widths (the base host's described-GLM fixture): KDA
 # blocks split by heads, absorbed NoPE MLA with the pooled indexer, a dense prefix, the
 # noaux_tc router, FP8 128 x 128 tiles with f32 scales on dynamic activations, and the MTP layer.
-GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
+GLM_FIXTURE = ROOT / "crates/sparkflash-engine/tests/fixtures/glm-tiny/config.json"
 # Inkling-2-Small's architecture at small widths (the base host's described-Inkling fixture): the
 # block attention residual, relative attention (windowed and global) with its short convolutions,
 # the softcapped scaled experts on the release's NVFP4/MXFP8 split, and the capped head. The split
 # and the BF16 dense class are written only in the release's quantization groups, which sit beside
 # the config as `hf_quant_config.json`.
 INKLING_FIXTURE = (
-    ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
+    ROOT / "crates/sparkflash-engine/tests/fixtures/inkling-tiny/config.json"
 )
 INKLING_QUANT = ROOT / "models/configs/inkling2_small.hf_quant.json"
 INKLING_RELEASE = ROOT / "models/configs/inkling2_small.hf.json"
@@ -1062,9 +1062,6 @@ def env_for_world(
         # the checkpoint does not hold. The variants serve text, as the released cubin set they
         # stage would otherwise make them open images.
         "SPARKFLASH_VISION": "0",
-        # Every variant is the base's: GLM is served by the base from its description, which is
-        # what the variant proves.
-        "SPARKFLASH_ON_BASE": "1",
         # Parity against the host reference compares f32 latents; an operator may override this
         # to fp8 to exercise the serving default (E4M3 latent cache).
         "SPARKFLASH_LATENT_CACHE": os.environ.get("SPARKFLASH_LATENT_CACHE", "f32"),
@@ -1388,9 +1385,9 @@ SEAM_GATED = {
         # flat 3e-2 (measured where no row was held past layer 30) failed world 2 at layer 25 by
         # 1%. The bar is twice that envelope: 2.4e-2 at layer 0 (tighter than 3e-2 and the widened
         # bank fault's 3.3e-2) to 3.4e-2 at layer 5, where every layer kind has run once (local
-        # from 0, global from 5); a wiring fault shows at its kind's first layer (doc 09 D134).
+        # from 0, global from 5); a wiring fault shows at its kind's first layer (D134: Inkling's held-row bar grows with depth).
         "bar": 2.4e-2,
-        # The release's four-over-six NVFP4 activations (D127) turn the BF16 stream's rounding
+        # The release's four-over-six NVFP4 activations (D127: activations follow the release's recipe) turn the BF16 stream's rounding
         # into whole FP4 steps: window m5qs22 (082fa1f7, one rank) met the host's FFN input at
         # layer 0 to 2.8e-3 and left its FFN output 9.3e-2 away on every row, where one
         # four-over-six pass alone takes those inputs 2.5e-2 apart (the wide host sits 1.56e-1

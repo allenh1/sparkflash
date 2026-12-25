@@ -121,7 +121,7 @@ extern "C" __global__ void rope_rotate_bf16(
 // reduction would sum in another order and lose bit-exactness (kernels/rmsnorm_sm121.cu makes the
 // same choice for the same reason).
 //
-// DECLARED DEVIATION, for the D54 tolerance arm: the device latent is ALREADY bf16 (the wkv GEMV
+// DECLARED DEVIATION, for the numerical gate's tolerance arm (D54): the device latent is ALREADY bf16 (the wkv GEMV
 // writes bf16) where the host keeps it f32 from its own f32 GEMV, so the device widens bf16 inputs
 // where the host had f32. That is one rounding the host does not have, and it is the only difference
 // in the sequence; the reference twin's tests pin both facts (see src/kv_path_ref.rs: the twin is

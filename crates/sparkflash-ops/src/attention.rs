@@ -34,6 +34,40 @@ pub const GQA_GROUP_SELECTED: usize = 2052;
 pub const GQA_GROUP_KERNELS: [(usize, &str); 2] =
     [(4, "token_attn_group"), (6, "token_attn_group6")];
 
+/// The typed grouped attention on tensor cores (`token_attn_group_mma`,
+/// kernels/token_attention_sm121.cu): [GQA_MMA_HEADS] query heads of one KV head a block, at a
+/// [GQA_MMA_HEAD_DIM]-wide head, over at most [GQA_GROUP_SELECTED] selected tokens, on a typed
+/// (BF16-stream) stack only. Its sums run in the tensor cores' order, so it holds the typed bar
+/// against the host rather than the scalar bodies' bits.
+pub const GQA_MMA_KERNEL: &str = "token_attn_group_mma";
+/// The query heads a [GQA_MMA_KERNEL] block computes.
+pub const GQA_MMA_HEADS: usize = 8;
+/// The head width [GQA_MMA_KERNEL] takes.
+pub const GQA_MMA_HEAD_DIM: usize = 256;
+
+/// [GQA_MMA_KERNEL]'s dynamic shared memory: eight heads' BF16 weights in rows of 2,072 slots,
+/// the selection padded to whole tiles of sixteen, and the warps' reductions (41,664 bytes).
+#[must_use]
+pub const fn gqa_mma_shared_bytes() -> u32 {
+    let tiles = GQA_GROUP_SELECTED.div_ceil(16);
+    (GQA_MMA_HEADS * 2072 * 2 + tiles * 16 * 4 + 8 * GQA_MMA_HEADS * 4) as u32
+}
+
+/// Whether [GQA_MMA_KERNEL] takes a configuration: a typed stack, query groups a multiple of
+/// [GQA_MMA_HEADS], a [GQA_MMA_HEAD_DIM]-wide head and a selection its shared memory holds.
+#[must_use]
+pub const fn gqa_mma_takes(
+    typed: bool,
+    query_groups: usize,
+    head_dim: usize,
+    selected: usize,
+) -> bool {
+    typed
+        && query_groups.is_multiple_of(GQA_MMA_HEADS)
+        && head_dim == GQA_MMA_HEAD_DIM
+        && selected <= GQA_GROUP_SELECTED
+}
+
 /// A grouped attention body's dynamic shared memory over `heads` heads: a row of logits and a
 /// block of reduction floats for each head, then the token's selection (45,136 bytes at four
 /// heads, 63,600 at six).

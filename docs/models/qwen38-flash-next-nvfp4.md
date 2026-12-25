@@ -53,8 +53,8 @@ from the checkpoint.
 | PLE | layer 2 (index 1): 16 hashed heads (8 bigram + 8 trigram), 160 dims each, 320,001,536 rows |
 | Vocabulary | 248,320 |
 | Context | 262,144 native |
-| MTP | 1 layer, the speculative drafter when no DFlash 2 drafter is named (72% of its drafts accepted) |
-| DFlash 2 drafter | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), loaded separately: 5 layers, block 8, reads target layers 5/15/25/35/45 |
+| MTP | 1 layer, the speculative drafter when `SPARKFLASH_DRAFTER=mtp` selects it (72% of its drafts accepted) |
+| DFlash 2 drafter | [incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), named by the profile by kind and loaded separately: 5 layers, block 8, reads target layers 5/15/25/35/45 |
 | Vision | 27-layer tower in the checkpoint; host front end and reference tower in the pack, device prefill not wired |
 
 ## Storage, and what is device-resident
@@ -150,9 +150,8 @@ bytes in request order, from four threads at once.
 
 | variable | effect |
 | :-- | :-- |
-| `SPARKFLASH_QWEN4_PREFILL_MMA=0` | every chunk on the token kernels, at their 128-token chunk |
-| `SPARKFLASH_QWEN4_PREFILL_CHUNK=N` | tokens per chunk, clamped to 16..4,096 and, past 512, rounded down to a multiple of 512; the scratch is about 0.85 MiB a token |
-| `SPARKFLASH_QWEN4_PREFILL_PARTS=dense,experts,gdn` | which of the image's three paths a chunk may take, for bisecting a difference against the token kernels |
+| `SPARKFLASH_PREFILL_MMA=0` | every chunk on the token kernels, at their 128-token chunk |
+| `SPARKFLASH_PREFILL_CHUNK=N` | tokens per chunk, clamped to 16..4,096 and, past 512, rounded down to a multiple of 512; the scratch is about 0.85 MiB a token |
 | `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)) |
 
 ### Decode on the tensor cores
@@ -244,7 +243,7 @@ at TP=4 by 8%. Four streams under `--fuse-batch` (TP=1, 256 tokens each, two lau
 measured no difference past the run's noise: 43.7 to 46.7 tok/s aggregate on the tensor cores
 against 34.4 to 48.5 on the token kernels, with step medians of 79 to 81 ms against 77 to 117 (the
 first pass after the first boot, 25.9 tok/s on a cold page cache, left out). At TP=1, both an nsys
-critical-path split of a step and the `SPARKFLASH_QWEN4_PROF` stages put the difference in
+critical-path split of a step and the `SPARKFLASH_PROF` stages put the difference in
 `bulk_dense_rows` reading the medium shapes slower than the token GEMVs do, where the large ones are
 at parity (the LM head 5.45 against 5.31 ms) and attention's q/k/v projection is faster. In the
 order of what they cost: the hyper connection's down and up projections (about 1.8 ms of a 52 ms
@@ -272,10 +271,11 @@ stream stays as it is.
 
 ### Speculative decode with DFlash 2
 
-`SPARKFLASH_QWEN4_DFLASH2` loads the drafter beside the target and replaces the MTP head. It is
-optional: unset, the canonical `incoai/Qwen3.8-Flash-Next-DFlash2` cache snapshot is used when
-present, so `hf download incoai/Qwen3.8-Flash-Next-DFlash2` is the normal setup. Set the variable
-to a path or a repo id only to override that choice. DFlash drafts a whole block at once: the token
+The profile names the DFlash 2 drafter by kind (`speculation.drafter = "dflash2"`), so the
+canonical `incoai/Qwen3.8-Flash-Next-DFlash2` cache snapshot is used when present and
+`hf download incoai/Qwen3.8-Flash-Next-DFlash2` is the normal setup. A missing snapshot is refused
+by name; `SPARKFLASH_DRAFTER=mtp` selects the checkpoint's own MTP head, `SPARKFLASH_DRAFT=0` turns
+drafting off, and setting `SPARKFLASH_DRAFTER` to a path or repo id overrides the choice. DFlash drafts a whole block at once: the token
 the target just chose
 and seven mask positions run through the drafter's five non-causal layers, whose keys and values
 for the committed context come from the target's own hidden states at layers 5, 15, 25, 35 and 45.
@@ -318,12 +318,12 @@ drafter's block, 8.4 ms a verified draft on an RTX Spark).
 
 | variable | effect |
 | :-- | :-- |
-| `SPARKFLASH_QWEN4_DFLASH2=DIR\|REPO_ID` | override the drafter; unset uses the canonical cache snapshot, and no cache entry serves the MTP head |
+| `SPARKFLASH_DRAFTER=DIR\|REPO_ID\|KIND` | override the profile's `dflash2` choice (`mtp` selects the checkpoint's own MTP head); unset uses the cached snapshot the profile's kind finds, and a missing snapshot is refused by name |
 | `SPARKFLASH_DRAFT_POLICY=adaptive\|fixed` | adaptive (the default) or always all seven drafts |
 | `SPARKFLASH_DRAFT_MIN_DEPTH=N` | the fewest drafts an adaptive step verifies |
 | `SPARKFLASH_DRAFT=0` | no drafter at all |
 | `SPARKFLASH_DRAFT_DEPTH=2` | two chained MTP proposals instead of one (MTP only) |
-| `SPARKFLASH_QWEN4_SPEC_TRACE=1` | log each draft's confidence, its rank in the target's own row, and whether it was kept |
+| `SPARKFLASH_SPEC_TRACE=1` | log each draft's confidence, its rank in the target's own row, and whether it was kept |
 
 ### Decode since the drafter
 
@@ -343,7 +343,7 @@ checkpoint's own safetensors headers and names each group after the profiler mar
 the first rule of the [optimisation strategy](../optimization-strategy.md#0-the-rules-everything-else-follows)
 applied to this arm. One row reads 9.46 GiB: 8.18 GiB of dense stack once, plus the 1.28 GiB that
 its ten experts a layer name. At 270 GB/s, the rate `lm_head` reaches on this node, that is
-37.6 ms, and one `SPARKFLASH_QWEN4_PROF=1` run at one row measures:
+37.6 ms, and one `SPARKFLASH_PROF=1` run at one row measures:
 
 | stage | GiB | floor ms | measured ms | GB/s | of floor |
 | :-- | ---: | ---: | ---: | ---: | ---: |
@@ -549,10 +549,10 @@ arithmetic has the one documented difference above, so the gate is a tolerance, 
 fixture is what pins it.
 
 Two diagnostics exist for a deployed run, both off unless asked for and both silent on a healthy
-token: `SPARKFLASH_QWEN4_PROBE=1` copies back and reports the first buffer that holds a non-finite
+token: `SPARKFLASH_PROBE=1` copies back and reports the first buffer that holds a non-finite
 value, naming its layer, position and phase (`embed`, `after_ple`, `gdn_conv_out`, `mixed`,
 `router_logits`, `expert_accumulator`, `moe_combine_out`, `after_mlp`), and
-`SPARKFLASH_QWEN4_TRACE=1` synchronises after every launch and names the kernel. The probe is what
+`SPARKFLASH_TRACE=1` synchronises after every launch and names the kernel. The probe is what
 localised the E4M3 bug to layer 0's expert accumulator without a 77.8 GiB bisect. A router selection
 outside the expert table is a typed error that prints every index and weight, not an
 index-out-of-bounds panic.
@@ -617,7 +617,7 @@ tokens at **7,192 ms** against 12,965 ms at the start of this work. Decode is un
 18.7-19.7 tok/s: the chunk is a prefill property, and the GEMM hands back to the GEMV below
 sixty-four tokens.
 
-**The profile that found them** (`SPARKFLASH_QWEN4_PROF=1`, which stamps a stream drain and
+**The profile that found them** (`SPARKFLASH_PROF=1`, which stamps a stream drain and
 charges the elapsed time to a stage name; it costs ~6 ms across ~1,400 marks, so a benchmark runs
 without it). At 64.61 ms/token:
 
@@ -766,7 +766,7 @@ Concurrency alone does not add throughput. A decode step reads about 10.9 GB of 
 row, so two sessions on their own streams read it twice: measured on this node with four 256-token
 prompts, 29.9 tok/s aggregate at one session with the DFlash 2 drafter, 32.8 at two and 32.4 at
 four (1.10x), and 1.03x on 32-token greedy requests. The DRAM is the ceiling and the streams share
-no bytes. These figures, and the table below, were measured on the token kernels, before D68 made
+no bytes. These figures, and the table below, were measured on the token kernels, before every forward moved to the tensor-core image (D68), which made
 the tensor-core decode the default; they are what `SPARKFLASH_DECODE_MMA=off` serves. On the
 default, one session with the drafter measures 28.0 tok/s, and four `--fuse-batch` streams
 measure the same as on the token kernels within the run's noise
@@ -1238,4 +1238,3 @@ resident size, and the server is the largest such task by construction. Two cons
 measurement as well as for serving: any compile, build or page-cache-heavy job moves decode
 throughput by 30-40% (15.5 tok/s idle against 8.3 contended) because both the PLE `pread` and the
 memory system are shared, and a benchmark taken during one is not comparable to one taken idle.
-

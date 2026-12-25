@@ -27,11 +27,13 @@ use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason, InferenceEngine,
     MissingCapability, MockEngine, MockResponse,
 };
-use sparkflash_api::{ImagePart, MODEL_ID};
 use sparkflash_device::{
     DeviceEngine, DeviceRefusal, DeviceSession, ExecutionEvidence, FakeSession, NON_GREEDY_CODE,
     SessionError,
 };
+
+/// The id the mock engine serves under; these tests name no release.
+const MODEL_ID: &str = "test/mock-model";
 
 /// A reference engine that counts how often it was entered, so a refusal can prove it did not
 /// delegate and a greedy request can prove it did.
@@ -79,16 +81,18 @@ impl InferenceEngine for CountingReference {
 
 fn request(temperature: f32) -> EngineRequest {
     EngineRequest {
+        tools_offered: false,
+        reply_prefix: None,
         request_id: "m1".to_owned(),
         model: MODEL_ID.to_owned(),
         prompt_tokens: vec![1, 2, 3],
         logprobs: sparkflash_api::LogprobsRequest::default(),
-        images: Vec::new(),
         vision: Vec::new(),
         max_tokens: 4,
         temperature,
         top_p: 1.0,
         top_k: 0,
+        min_p: 0.0,
         repetition_penalty: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
@@ -128,13 +132,30 @@ fn the_capability_report_says_vision_false_and_fake_session() {
     assert_eq!(engine.capabilities(), Capabilities::default());
 }
 
+/// A prepared image, for a request the device engine must refuse.
+fn an_image() -> sparkflash_model::vision::VisionImage {
+    let grid = sparkflash_model::vision::ImageGrid {
+        n_llm_h: 1,
+        n_llm_w: 1,
+        best_height: 42,
+        best_width: 42,
+        line_stride: 2,
+    };
+    sparkflash_model::vision::VisionImage {
+        span: sparkflash_model::vision::ImageSpan {
+            start: 1,
+            grid,
+            key: [0; 32],
+        },
+        pixels: vec![0; 42 * 42 * 3].into(),
+    }
+}
+
 #[test]
 fn an_image_request_is_refused_through_the_typed_missing_capability_path() {
     let (engine, calls) = engine();
     let mut image_request = request(0.0);
-    image_request.images = vec![ImagePart::Url {
-        url: "https://example.invalid/x.png".to_owned(),
-    }];
+    image_request.vision = vec![an_image()];
 
     let missing = engine
         .validate_request(&image_request)

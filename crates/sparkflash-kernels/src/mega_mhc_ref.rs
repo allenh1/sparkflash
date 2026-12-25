@@ -1142,7 +1142,7 @@ fn mega_mhc_layer_inner(
         // be used here: on a block whose amax lies above 1.75 * 2^floor(log2 amax) it picks a scale
         // one power of two too small, and the E4M3 operand differs from the engine's.
         // act_quant_scale_code is total, so a block containing inf takes code 254 instead of
-        // aborting this oracle (the D8 review's B1).
+        // aborting this oracle (the quantiser review's B1).
         let scale_code = act_quant_scale_code(amax);
         scales.push(scale_code);
         // MX encodes the value DIVIDED by the shared power-of-two scale; the decoder multiplies it

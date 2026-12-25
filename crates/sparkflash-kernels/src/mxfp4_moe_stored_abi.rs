@@ -16,7 +16,7 @@
 //! (kernels/b12x_mxfp4_moe_stored_sm121.cu).
 //!
 //! This is a separate module from m4_abi.rs for the same reason router_abi.rs and
-//! routed_gate_up_abi.rs are: m4_abi is frozen by the D26 size ratchet and its KERNELS array is the
+//! routed_gate_up_abi.rs are: m4_abi is frozen by the m4 ABI size ratchet (D26) and its KERNELS array is the
 //! six Milestone 4 kernels, so a new, non-M4 kernel is pinned here instead of growing it. Nothing in
 //! this module is read by the engine; it exists so that the kernel's signature, its constants, its
 //! stored row contract and its pinned cubin cannot drift without a test failing.

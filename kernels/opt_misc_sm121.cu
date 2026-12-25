@@ -137,9 +137,74 @@ extern "C" __global__ void __launch_bounds__(256) opt_rmsnorm_bf16(
         }
     } else {
         for (uint32_t c = t; c < cols; c += 256u) {
-            out_row[c] = __float2bfloat16_rn(
-                __fmul_rn(__fmul_rn(__bfloat162float(x_row[c]), inv), __bfloat162float(weight[c])));
+                out_row[c] = __float2bfloat16_rn(
+                    __fmul_rn(__fmul_rn(__bfloat162float(x_row[c]), inv), __bfloat162float(weight[c])));
+            }
         }
+}
+
+// Fused RMS norm + MXFP8 block quantiser (one warp per 32-element block, bit-identical to
+// opt_rmsnorm_bf16 followed by opt_rows_prologue_bf16). `out_bf16` may be null if callers do not
+// read the unquantised normed buffer.
+extern "C" __global__ void __launch_bounds__(256) opt_rmsnorm_quant_bf16(
+    const __nv_bfloat16 *__restrict__ x,
+    const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out_bf16,
+    uint8_t *__restrict__ out_codes,
+    uint8_t *__restrict__ out_scales,
+    const uint32_t rows,
+    const uint32_t cols,
+    const float eps) {
+    OPT_PDL_ENTRY();
+    __shared__ float s_part[8];
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const __nv_bfloat16 *x_row = x + (uint64_t)row * cols;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    float sum = 0.0f;
+    const uint4 *xv = reinterpret_cast<const uint4 *>(x_row);
+    for (uint32_t c = t; c < (cols >> 3); c += 256u) {
+        const uint4 v = __ldg(xv + c);
+        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float lo = opt_m_bf16lo(w[k]), hi = opt_m_bf16hi(w[k]);
+            sum = __fadd_rn(sum, __fmul_rn(lo, lo));
+            sum = __fadd_rn(sum, __fmul_rn(hi, hi));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
+    if (lane == 0u) s_part[warp] = sum;
+    __syncthreads();
+    float total = s_part[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) total = __fadd_rn(total, s_part[w]);
+    const float mean = __fdiv_rn(total, (float)cols);
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    const uint32_t blocks = cols / SPARK_M4_QUANT_BLOCK;
+    __nv_bfloat16 *out_b = out_bf16 != nullptr ? out_bf16 + (uint64_t)row * cols : nullptr;
+    uint8_t *codes_row = out_codes + (uint64_t)row * cols;
+    uint8_t *scales_row = out_scales + (uint64_t)row * blocks;
+    for (uint32_t blk = warp; blk < blocks; blk += 8u) {
+        const uint32_t col = blk * SPARK_M4_QUANT_BLOCK + lane;
+        const float raw = __fmul_rn(__fmul_rn(__bfloat162float(x_row[col]), inv), __bfloat162float(weight[col]));
+        const __nv_bfloat16 bval = __float2bfloat16_rn(raw);
+        if (out_b != nullptr) out_b[col] = bval;
+        const float qval = __bfloat162float(bval);
+        const float mag = qval < 0.0f ? -qval : qval;
+        float amax = mag > 0.0f ? mag : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, amax, o);
+            amax = other > amax ? other : amax;
+        }
+        const uint8_t scale = spark_act_quant_scale_code(amax);
+        const float inverse = __fdiv_rn(1.0f, spark_ue8m0_decode(scale));
+        if (lane == 0u) scales_row[blk] = scale;
+        codes_row[col] = spark_fp8_e4m3_encode(__fmul_rn(qval, inverse));
     }
 }
 
@@ -772,3 +837,284 @@ extern "C" __global__ void __launch_bounds__(256) opt_rows_group_append(
             (unsigned char)((code_a & 0xFu) | ((code_b & 0xFu) << 4));
     }
 }
+
+// opt_rows_group_fused: fuses a compressed-KV layer's entire completed-group write chain
+// (pool + narrow + rmsnorm + widen + B12x wk_proj + k_norm + RoPE(key, latent) + FP4 round-trip
+// index key + MXFP4 compressed_append) into one CTA per completed group (grid (groups), 256
+// threads) for both linear steps (tree_desc == nullptr) and D1 tree steps (tree_desc != nullptr).
+// Every rounding, reduction order, and scale floor reproduces the per-stage reference chain bit
+// for bit (head_dim == 512, index_dim == 128).
+#if defined(SPARK_INSTANCE_OPT_ROWS_GROUP_APPEND_HEAD_DIM)
+extern "C" __global__ void __launch_bounds__(256) opt_rows_group_fused(
+    uint8_t *__restrict__ ring_wkv_base,
+    uint8_t *__restrict__ ring_wgate_base,
+    const float *__restrict__ tree_wkv_owner,
+    const float *__restrict__ tree_wgate_owner,
+    const uint32_t *__restrict__ tree_desc,
+    const uint64_t *__restrict__ tab,
+    const uint32_t g0,
+    const uint32_t ratio,
+    const uint32_t ring_rows,
+    const __nv_bfloat16 *__restrict__ norm_w,
+    const __nv_bfloat16 *__restrict__ wk_w,
+    const __nv_bfloat16 *__restrict__ k_norm_w,
+    const float *__restrict__ cos_base,
+    const float *__restrict__ sin_base,
+    const uint32_t rope_head_dim,
+    const uint32_t pair_stride,
+    const float eps,
+    uint8_t *__restrict__ keys_base,
+    uint8_t *__restrict__ codes_base,
+    uint8_t *__restrict__ scales_base) {
+    OPT_PDL_ENTRY();
+    static_assert(REF_DIM == 512u, "opt_rows_group_fused requires head_dim == 512");
+    __shared__ float s_buf[512];
+    __shared__ float s_key[128];
+    __shared__ __nv_bfloat16 s_kbf[128];
+    __shared__ float s_scale[REF_SCALE_BYTES];
+    __shared__ float s_inv;
+
+    const uint32_t g = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    uint64_t lane_off = 0u;
+    uint32_t src_kind = 0u;
+    uint32_t rope_pos = 0u;
+    uint32_t aux = 0u;
+    uint32_t target_group = 0u;
+    uint32_t store_row = 0u;
+    if (tree_desc == nullptr) {
+        uint64_t first = 0u;
+        opt_group_at(tab, g0, ratio, g, lane_off, first);
+        src_kind = 0u;
+        rope_pos = static_cast<uint32_t>(first);
+        target_group = static_cast<uint32_t>(first / ratio);
+        store_row = static_cast<uint32_t>(first);
+    } else {
+        src_kind = tree_desc[4u * g + 0u];
+        rope_pos = tree_desc[4u * g + 1u];
+        aux = tree_desc[4u * g + 2u];
+        target_group = tree_desc[4u * g + 3u];
+        store_row = target_group * ratio;
+    }
+
+    // Stage 1: pool ratio rows + BF16 narrow (engram_narrow_bf16).
+#pragma unroll
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t e = t + pass * 256u;
+        float val = 0.0f;
+        if (src_kind == 1u) {
+            const uint32_t ring_slot = aux;
+            const float root_kv = tree_wkv_owner[e];
+            float *rwkv = reinterpret_cast<float *>(ring_wkv_base);
+            rwkv[(uint64_t)ring_slot * 512u + e] = root_kv;
+            float root_sc = 0.0f;
+            if (ring_wgate_base != nullptr && tree_wgate_owner != nullptr) {
+                root_sc = tree_wgate_owner[e];
+                reinterpret_cast<float *>(ring_wgate_base)[(uint64_t)ring_slot * 512u + e] = root_sc;
+            }
+            if (ratio == 1u) {
+                val = root_kv;
+            } else {
+                const uint32_t base_slot = rope_pos % ring_rows;
+                const float *rwgate = reinterpret_cast<const float *>(ring_wgate_base);
+                float mx = -__builtin_huge_valf();
+                for (uint32_t r = 0u; r < ratio; ++r) {
+                    const float sc = (r + 1u == ratio) ? root_sc : rwgate[(uint64_t)(base_slot + r) * 512u + e];
+                    mx = fmaxf(mx, sc);
+                }
+                if (isfinite(mx)) {
+                    float total = 0.0f;
+                    float acc = 0.0f;
+                    for (uint32_t r = 0u; r < ratio; ++r) {
+                        const float sc = (r + 1u == ratio) ? root_sc : rwgate[(uint64_t)(base_slot + r) * 512u + e];
+                        total += expf(sc - mx);
+                    }
+                    for (uint32_t r = 0u; r < ratio; ++r) {
+                        const float sc = (r + 1u == ratio) ? root_sc : rwgate[(uint64_t)(base_slot + r) * 512u + e];
+                        const float kv = (r + 1u == ratio) ? root_kv : rwkv[(uint64_t)(base_slot + r) * 512u + e];
+                        const float w = expf(sc - mx);
+                        acc += (total > 0.0f ? w / total : 0.0f) * kv;
+                    }
+                    val = acc;
+                }
+            }
+        } else if (src_kind == 2u) {
+            const uint32_t p_row = aux >> 16;
+            const uint32_t row = aux & 0xffffu;
+            if (ratio == 1u) {
+                val = tree_wkv_owner[(uint64_t)row * 512u + e];
+            } else {
+                const float sc0 = tree_wgate_owner[(uint64_t)p_row * 512u + e];
+                const float sc1 = tree_wgate_owner[(uint64_t)row * 512u + e];
+                float mx = -__builtin_huge_valf();
+                mx = fmaxf(mx, sc0);
+                mx = fmaxf(mx, sc1);
+                if (isfinite(mx)) {
+                    const float w0 = expf(sc0 - mx);
+                    const float w1 = expf(sc1 - mx);
+                    const float total = w0 + w1;
+                    float acc = 0.0f;
+                    acc += (total > 0.0f ? w0 / total : 0.0f) * tree_wkv_owner[(uint64_t)p_row * 512u + e];
+                    acc += (total > 0.0f ? w1 / total : 0.0f) * tree_wkv_owner[(uint64_t)row * 512u + e];
+                    val = acc;
+                }
+            }
+        } else {
+            const uint64_t at = lane_off + (uint64_t)(rope_pos % ring_rows) * 512u * 4u;
+            const float *kv_p = reinterpret_cast<const float *>(ring_wkv_base + at);
+            if (ratio == 1u) {
+                val = kv_p[e];
+            } else {
+                const float *sc_p = reinterpret_cast<const float *>(ring_wgate_base + at);
+                float mx = -__builtin_huge_valf();
+                for (uint32_t r = 0u; r < ratio; ++r) mx = fmaxf(mx, sc_p[(uint64_t)r * 512u + e]);
+                if (isfinite(mx)) {
+                    float total = 0.0f;
+                    float acc = 0.0f;
+                    for (uint32_t r = 0u; r < ratio; ++r) total += expf(sc_p[(uint64_t)r * 512u + e] - mx);
+                    for (uint32_t r = 0u; r < ratio; ++r) {
+                        const float w = expf(sc_p[(uint64_t)r * 512u + e] - mx);
+                        acc += (total > 0.0f ? w / total : 0.0f) * kv_p[(uint64_t)r * 512u + e];
+                    }
+                    val = acc;
+                }
+            }
+        }
+        s_buf[e] = __bfloat162float(__float2bfloat16_rn(val));
+    }
+    __syncthreads();
+
+    // Stage 2: exact opt_rmsnorm_bf16 8-warp reduction over 512 BF16 values (bit-identical to
+    // rmsnorm_launch::launch with install_opt active).
+    __shared__ float s_part[8];
+    float rms_sum = 0.0f;
+    if (t < 64u) {
+        const float *chunk = s_buf + t * 8u;
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const float v = chunk[k];
+            rms_sum = __fadd_rn(rms_sum, __fmul_rn(v, v));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        rms_sum = __fadd_rn(rms_sum, __shfl_xor_sync(0xffffffffu, rms_sum, o));
+    }
+    if ((t & 31u) == 0u) s_part[t >> 5] = rms_sum;
+    __syncthreads();
+    float rms_total = s_part[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) rms_total = __fadd_rn(rms_total, s_part[w]);
+    const float norm_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(rms_total, 512.0f), eps)));
+#pragma unroll
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t e = t + pass * 256u;
+        const float v = __fmul_rn(__fmul_rn(s_buf[e], norm_inv), __bfloat162float(norm_w[e]));
+        s_buf[e] = __bfloat162float(__float2bfloat16_rn(v));
+    }
+    __syncthreads();
+
+    // Stage 3: B12x tiled wk_proj [128 x 512] BF16 -> f32 (matches b12x_hostw_gemv_m1 bit-for-bit).
+    if (t < 128u) {
+        const uint32_t n_tile = t >> 5;
+        const uint32_t n_local = t & 31u;
+        const __nv_bfloat16 *col_w = wk_w + (uint64_t)n_tile * 16u * 1024u + (uint64_t)n_local * 32u;
+        float acc = 0.0f;
+        for (uint32_t kb = 0u; kb < 16u; ++kb) {
+            const uint4 *src = reinterpret_cast<const uint4 *>(col_w + (uint64_t)kb * 1024u);
+            const uint4 v0 = opt_m_ldw(src + 0u);
+            const uint4 v1 = opt_m_ldw(src + 1u);
+            const uint4 v2 = opt_m_ldw(src + 2u);
+            const uint4 v3 = opt_m_ldw(src + 3u);
+            const uint32_t words[16] = {
+                v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w,
+                v2.x, v2.y, v2.z, v2.w, v3.x, v3.y, v3.z, v3.w
+            };
+            const float *a = s_buf + kb * 32u;
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t w = words[i];
+                const float lo = spark_bits_float((w & 0xffffu) << 16);
+                const float hi = spark_bits_float(w & 0xffff0000u);
+                acc = __fadd_rn(acc, __fmul_rn(a[2u * i], lo));
+                acc = __fadd_rn(acc, __fmul_rn(a[2u * i + 1u], hi));
+            }
+        }
+        s_key[t] = acc;
+    }
+    __syncthreads();
+
+    // Stage 4: exact sequential k_norm [128] + RoPE(index_key[128], latent[512]).
+    if (t == 0u) {
+        float sum = 0.0f;
+        for (uint32_t c = 0u; c < 128u; ++c) {
+            const float v = s_key[c];
+            sum = __fadd_rn(sum, __fmul_rn(v, v));
+        }
+        const float mean = __fdiv_rn(sum, 128.0f);
+        s_inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    }
+    __syncthreads();
+    if (t < 128u) {
+        s_kbf[t] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(s_key[t], s_inv), __bfloat162float(k_norm_w[t])));
+    }
+    __syncthreads();
+    const uint32_t rpairs = rope_head_dim >> 1u;
+    if (t < rpairs) {
+        const float cv = cos_base[(uint64_t)rope_pos * pair_stride + t];
+        const float sv = sin_base[(uint64_t)rope_pos * pair_stride + t];
+        const uint32_t k0 = (128u - rope_head_dim) + 2u * t;
+        const float ka = __bfloat162float(s_kbf[k0]);
+        const float kb = __bfloat162float(s_kbf[k0 + 1u]);
+        s_kbf[k0] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(ka, cv), -__fmul_rn(kb, sv)));
+        s_kbf[k0 + 1u] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(ka, sv), __fmul_rn(kb, cv)));
+        const uint32_t l0 = (512u - rope_head_dim) + 2u * t;
+        const float la = s_buf[l0];
+        const float lb = s_buf[l0 + 1u];
+        s_buf[l0] = __bfloat162float(__float2bfloat16_rn(__fadd_rn(__fmul_rn(la, cv), -__fmul_rn(lb, sv))));
+        s_buf[l0 + 1u] = __bfloat162float(__float2bfloat16_rn(__fadd_rn(__fmul_rn(la, sv), __fmul_rn(lb, cv))));
+    }
+    __syncthreads();
+
+    // Stage 5: write FP4-round-tripped index_key[128] and MXFP4 compressed_append[512].
+    if (t < 4u) {
+        const __nv_bfloat16 *s = s_kbf + t * 32u;
+        float *d = reinterpret_cast<float *>(keys_base + lane_off + (uint64_t)target_group * 128u * 4u) + t * 32u;
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const float v = fabsf(__bfloat162float(s[i]));
+            amax = v > amax ? v : amax;
+        }
+        const float floor_val = 6.0f * spark_bits_float(0x00800000u);
+        const float floored = amax > floor_val ? amax : floor_val;
+        const uint8_t code = opt_e8m0_encode_ceil(__fmul_rn(floored, 1.0f / 6.0f));
+        const float scale = spark_ue8m0_decode(code);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const float v = __bfloat162float(s[i]);
+            const float scaled = fminf(fmaxf(__fdiv_rn(v, scale), -6.0f), 6.0f);
+            const uint8_t nibble = spark_fp4_e2m1_encode_fallback(scaled);
+            d[i] = __fmul_rn(spark_fp4_e2m1_decode(nibble), scale);
+        }
+    }
+    if (t < REF_SCALE_BYTES) {
+        const float *group = s_buf + t * REF_SCALE_GROUP;
+        float amax = 0.0f;
+        for (unsigned at = 0u; at < REF_SCALE_GROUP; ++at) amax = fmaxf(amax, fabsf(group[at]));
+        const float floored = fmaxf(amax, REF_AMAX_FLOOR);
+        const unsigned enc = ref_e4m3_encode(floored / REF_E2M1_MAX);
+        s_scale[t] = ref_e4m3_decode(enc);
+        (scales_base + lane_off)[(uint64_t)store_row * REF_SCALE_BYTES + t] = (unsigned char)enc;
+    }
+    __syncthreads();
+    if (t < REF_CODE_BYTES) {
+        const unsigned at = t * 2u;
+        const float scale = s_scale[at / REF_SCALE_GROUP];
+        const float a = s_buf[at] / scale;
+        const float b = s_buf[at + 1u] / scale;
+        const unsigned code_a = ref_e2m1_encode(fminf(fmaxf(a, -REF_E2M1_MAX), REF_E2M1_MAX));
+        const unsigned code_b = ref_e2m1_encode(fminf(fmaxf(b, -REF_E2M1_MAX), REF_E2M1_MAX));
+        (codes_base + lane_off)[(uint64_t)store_row * REF_CODE_BYTES + t] =
+            (unsigned char)((code_a & 0xFu) | ((code_b & 0xFu) << 4));
+    }
+}
+#endif

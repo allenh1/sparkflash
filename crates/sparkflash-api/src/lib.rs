@@ -20,45 +20,45 @@
 //! server (crate::server::router) that needs no GPU, no checkpoint and no network to test.
 
 pub mod build;
+pub mod chat_template;
+pub mod chatml_segments;
 pub mod constrained;
 pub mod device_chain;
 pub mod device_token;
+pub mod dialect;
 pub mod engine;
 pub mod error;
-pub mod glm;
-pub mod glm_codec;
-pub mod glm_vision;
-pub mod inkling;
-pub mod inkling_codec;
-pub mod inkling_vision;
+pub mod image_carrier;
 pub mod loop_abort;
+pub mod media;
 pub mod metrics;
+pub mod mock_codec;
 pub mod multimodal;
-pub mod prompt;
-pub mod qwen;
+pub mod prompt_capture;
+pub mod prompt_plan;
+pub mod prompt_source;
 pub mod qwen_codec;
-pub mod qwen_vision;
 pub mod reasoning;
+pub mod reply;
 pub mod schema;
 pub mod server;
 pub mod state;
 pub mod telemetry_types;
-pub mod tool_block;
-pub mod tool_parser;
+pub mod template_codec;
 pub mod vision;
 pub mod vocab;
 
 pub use build::id as build_id;
 pub use engine::{
     Capabilities, Capability, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason,
-    InferenceEngine, LogprobAlternative, LogprobSelection, LogprobsRequest, MODEL_ID,
-    MissingCapability, MockEngine, NodeStats, PromptLogprobs, TokenLogprob, TokenString,
+    InferenceEngine, LogprobAlternative, LogprobSelection, LogprobsRequest, MissingCapability,
+    MockEngine, NodeStats, PromptLogprobs, TokenLogprob, TokenString,
 };
 pub use error::ApiError;
 pub use loop_abort::{LoopAbort, LoopAbortConfig, LoopAbortDetector};
 pub use metrics::Metrics;
-pub use multimodal::{ImagePart, MultimodalError, count_image_tokens};
-pub use prompt::{PromptSummary, estimate_text_tokens};
+pub use mock_codec::MockCodec;
+pub use multimodal::{ImagePart, MultimodalError};
 pub use reasoning::{ReasoningError, ReasoningSpec};
 pub use server::{GPU_TRACE_RING_CAPACITY, TraceDirective, arm_traces, disarm_traces, router};
 pub use state::AppState;

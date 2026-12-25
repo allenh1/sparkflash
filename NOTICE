@@ -50,13 +50,14 @@ Attribution:
   kernels/opt_mma_sm121.cu, kernels/opt_mma_common_sm121.cuh and
   kernels/opt_mma_bf16_sm121.cuh draws on prior art from b12x's SM120/SM121
   block-scaled GEMM kernels.
-- In crates/sparkflash-model-qwen4-exp (kernels/token_sm121.cu,
-  kernels/bulk_prefill_sm121.cu, src/ple.rs, src/checkpoint.rs, src/device.rs,
-  src/device/prefill.rs, src/device/blocks.rs) and kernels/quant_decode_sm121.cuh,
-  the SM120/SM121 NVFP4/FP8 decode kernels, asynchronous CUDA driver dispatch,
-  and out-of-core safetensors Per-Layer Embedding (PLE) shard paging with
-  POSIX_FADV_RANDOM and parallel pread draw on prior art from b12x
-  (b12x/loader/_ple_reader.c and SM120/SM121 MoE/attention kernels).
+- In kernels/token_sm121.cu, kernels/bulk_prefill_sm121.cu and
+  kernels/quant_decode_sm121.cuh, the SM120/SM121 NVFP4/FP8 decode kernels draw
+  on prior art from b12x (SM120/SM121 MoE/attention kernels). So did the
+  Qwen3.8 model crate's asynchronous CUDA driver dispatch and out-of-core
+  safetensors Per-Layer Embedding (PLE) shard paging with POSIX_FADV_RANDOM and
+  parallel pread (b12x/loader/_ple_reader.c); that crate,
+  crates/sparkflash-model-qwen4-exp, was deleted when Qwen3.8 moved onto the
+  base (doc 11).
 - The pre-converted per-rank weight files (the shared container,
   crates/sparkflash-weights/src/rank_file.rs; DeepSeek-V4.1-Flash's index and
   arena loader, crates/sparkflash-device/src/converted.rs, which has also
@@ -148,6 +149,7 @@ Attribution:
 --------------------------------------------------------------------------------
 Repositories:
 - https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
+- https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
 - https://github.com/deepseek-ai/deepseek-recipe
 Papers:
 - DeepSeek-V4.1-Flash Technical Report (arXiv:2609.19969)
@@ -159,9 +161,14 @@ License: MIT License
 Attribution:
 - Upstream model configuration, tokenizer, and Python encoding reference files
   under reference/ are Copyright (c) DeepSeek and licensed under the MIT License.
+  reference/encoding-1017/ is the 1017 release's encoding/ directory
+  (encoding.py, test_encoding.py, tests/), copied unchanged; the release's
+  repository states the MIT License. The 1017 rules in
+  crates/sparkflash-engine/src/encoding/ (effort table, tool
+  namespaces, tool-result turns) follow that encoder.
 - Prompt formatting, DSML tool-call parsing, thinking-mode sampling defaults,
   and dynamic-resolution vision preprocessing in crates/sparkflash-api,
-  crates/sparkflash-model-deepseek-v41, and crates/sparkflash-vision follow the
+  crates/sparkflash-engine, and crates/sparkflash-vision follow the
   official deepseek-recipe Rust crates.
 - The host mHC reference in crates/sparkflash-weights/src/mhc.rs (the
   coefficient mixes, the split Sinkhorn, hc_pre and hc_post) follows the
@@ -171,6 +178,14 @@ Attribution:
   unbiased scores weight them) shared through
   crates/sparkflash-weights/src/topk.rs follows the same reference's gate; the
   GLM-5.3-Flash pack routes through it.
+- scripts/deepseek_reference.py runs the 1017 release's own inference/model.py
+  and inference/engram.py on the CPU, read from the local snapshot and not
+  copied. Its six replacements for inference/kernel.py's tilelang kernels (the
+  FP8 and FP4 activation quantizers, the FP8 and FP4 block-scaled GEMMs, the
+  sparse attention with its sink, and the split Sinkhorn) re-implement that
+  file's arithmetic in plain torch; no source is copied.
+  scripts/deepseek-anchor.py builds DeepSeek's numerics anchor
+  (numerics/references/deepseek-v41-anchor.json) on it.
 
 --------------------------------------------------------------------------------
 7. Qwen / Alibaba Cloud, vLLM, and NVIDIA ModelOpt (Qwen3.8-Flash-Next-NVFP4)
@@ -185,8 +200,9 @@ Papers:
   Representations (ICLR), 2025.
 
 Attribution:
-- The Qwen4ExpForConditionalGeneration architecture implemented in
-  crates/sparkflash-model-qwen4-exp (48-layer 3:1 hybrid Gated DeltaNet linear
+- The Qwen4ExpForConditionalGeneration architecture served on the base (its
+  layout in crates/sparkflash-model, walked by crates/sparkflash-forward;
+  first implemented in the since-deleted crates/sparkflash-model-qwen4-exp) (48-layer 3:1 hybrid Gated DeltaNet linear
   attention + Qwen Sparse Attention with 4-token block-compressed indexer,
   4-stream gated hyper-connections, 512-expert top-10 MoE + sigmoid-gated
   shared expert, and Layer-2 16-head bigram/trigram Per-Layer Embedding with
@@ -194,9 +210,8 @@ Attribution:
   Qwen3.8-Flash-Next model release by the Qwen team and its reference
   implementation in vLLM.
 - The Per-Layer Embedding's bucket layout, hash multipliers, EOS-segment
-  rolling hash and gated, convolved branch shared by the base's host walk and
-  the crate's oracle (crates/sparkflash-weights/src/ple.rs) follow the same
-  release.
+  rolling hash and gated, convolved branch of the base's host walk
+  (crates/sparkflash-weights/src/ple.rs) follow the same release.
 - The Gated DeltaNet linear-attention recurrence (the host oracle in
   src/forward.rs with its convolution and state step in
   crates/sparkflash-weights/src/linear_attention.rs, the token_gdn_* decode
@@ -210,6 +225,35 @@ Attribution:
   per-16-column FP8 E4M3 block scales, FP32 weight_scale_2, and 128-shard FP8
   E4M3 PLE n-gram table) follows NVIDIA's TensorRT ModelOpt 0.46 checkpoint
   format in nvidia/Qwen3.8-Flash-Next-NVFP4.
+- The Qwen4MoeForConditionalGeneration release served on the shared base
+  (models/layouts/qwen4-moe-fp8.toml; the softmax route under run-time
+  activation tiles in
+  crates/sparkflash-forward/src/tp4_forward/stated.rs) follows
+  https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 (Alibaba Cloud Qwen Team,
+  Apache-2.0) and its reference implementation in Hugging Face Transformers
+  (models/qwen4_moe and integrations/finegrained_fp8.py, Apache-2.0), which
+  were read for the arithmetic: FP8 E4M3 routed experts with a float32 scale
+  per 128 x 128 block, inputs quantised per 128-wide block at run time, each
+  expert's row weighted in BF16 and summed in ascending expert order.
+- The released configuration carried as
+  models/configs/qwen4_35b_a3b_fp8.hf.json is the config.json of
+  Qwen/Qwen4-35B-A3B-FP8 (Alibaba Cloud Qwen Team, Apache-2.0).
+- The released configuration carried as
+  models/configs/qwen36_35b_a3b_fp8.hf.json is the config.json of
+  Qwen/Qwen3.6-35B-A3B-FP8 (Alibaba Cloud Qwen Team, Apache-2.0).
+- The Qwen4 chat protocol in crates/sparkflash-api/src/chatml_segments.rs (the
+  reasoning-effort system turn, the tool catalogue's prose, the tight think
+  block, tool turns ordered by the calls they answer, and scaffolding and data
+  tokenized as separate segments) follows encoding_qwen4.py and
+  tokenization_qwen4.py of the same release. The Rust code is an independent
+  implementation; the fixed prompt strings are the release's, because the
+  model was trained on them.
+- The Qwen4 draft stage's entry (StreamFold::Each in
+  crates/sparkflash-ops/src/roles.rs: fc_hidden over each stream on its own,
+  fc_embedding's output added to every stream) follows vLLM's
+  Qwen4ExpMultiTokenPredictor (vllm/models/qwen4_exp/nvidia/mtp.py, vLLM
+  Contributors, Apache-2.0), which was read for the arithmetic. The Rust code
+  is an independent implementation on this repository's own kernels.
 
 --------------------------------------------------------------------------------
 8. DFlash / DFlash 2 (Z Lab, Inco AI) and SGLang (Qwen3.8 and GLM-5.3 DFlash2)
@@ -233,9 +277,9 @@ Attribution:
   token plus mask positions, conditioned on hidden states captured from the
   target model and verified by the target in one pass) is the DFlash method of
   Chen, Liang and Liu, with its reference implementation in z-lab/dflash.
-- The DFlash 2 drafter served by crates/sparkflash-model-qwen4-exp (its
-  configuration in crates/sparkflash-model/src/dflash2.rs, src/device/dflash.rs
-  and the q4d_* kernels in kernels/dflash2_sm121.cu) follows
+- The DFlash 2 drafter served on the base (its configuration in
+  crates/sparkflash-model/src/dflash2.rs, its drafter in
+  crates/sparkflash-ops/src/dflash.rs and the q4d_* kernels in kernels/dflash2_sm121.cu) follows
   Inco AI's DFlash 2 release for Qwen3.8-Flash-Next: the five-layer non-causal
   sliding-window drafter, the per-block grouped causal convolutions around
   attention and MLP, the low-rank candidate path selector over the target head's
@@ -247,7 +291,7 @@ Attribution:
   geometry (4,096 wide, target layers 5/14/24/33/42), served by the same drafter
   code (crates/sparkflash-ops/src/dflash.rs) on the tensor-parallel ranks of
   DeepSeek-V4.1-Flash's base forward
-  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_draft.rs; before
+  (crates/sparkflash-forward/src/tp4_forward/stated_draft.rs; before
   2026-11-26, on the ranks of crates/sparkflash-model-glm5-next, deleted that
   day): every rank runs it whole, scores its blocks with its own
   slice of the target head, and the ranks merge their candidates. Its target
@@ -297,8 +341,8 @@ Attribution:
   288-expert top-8 sigmoid MoE with one shared expert, and one MTP layer), planned from
   the checkpoint's description (crates/sparkflash-model/src/architecture.rs and
   models/layouts/glm5-next.toml) and run on DeepSeek-V4.1-Flash's base forward
-  (the host reference in crates/sparkflash-model-deepseek-v41/src/forward/, the
-  device forward in crates/sparkflash-deepseek-forward), follows Z.ai's
+  (the host reference in crates/sparkflash-engine/src/forward/, the
+  device forward in crates/sparkflash-forward), follows Z.ai's
   GLM-5.3-Flash release and its reference implementation in Transformers
   (src/transformers/models/glm5_next), which was read for the arithmetic; no
   Transformers source is copied. Until 2026-11-26 it was planned and run in
@@ -315,7 +359,7 @@ Attribution:
   without hyper-connections, the head norm and the shared LM head) is
   DeepSeek-V3's multi-token prediction module as Z.ai's release ships it. The
   speculative decoding that drafts with it and verifies the drafts in one step
-  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_draft.rs, which
+  (crates/sparkflash-forward/src/tp4_forward/stated_draft.rs, which
   runs the MTP layer as a stated draft stack on the base's own bodies;
   formerly crates/sparkflash-model-glm5-next/src/device.rs, deleted
   2026-11-26) is an independent implementation.
@@ -332,7 +376,7 @@ Attribution:
   zero scale). The tensor plan's byte totals are pinned to both Z.ai releases' model.safetensors.index.json
   files.
 - The device forward
-  (crates/sparkflash-deepseek-forward/src/tp4_forward/stated.rs, on the role
+  (crates/sparkflash-forward/src/tp4_forward/stated.rs, on the role
   bodies in crates/sparkflash-ops; formerly the device arm
   crates/sparkflash-model-glm5-next/src/device.rs, deleted 2026-11-26) decodes
   through the decode cubin (kernels/decode_sm121.cu, once the GLM-5.3-Flash
@@ -386,13 +430,13 @@ Attribution:
   opt_vision_layernorm_bias, opt_vision_rope_axial and
   opt_vision_layer_scale_add entries of kernels/opt_vision_sm121.cu, and the
   driver crates/sparkflash-kernels/src/inkling_tower.rs, which the base runs
-  from crates/sparkflash-deepseek-forward/src/tp4_forward/vision.rs; formerly
+  from crates/sparkflash-forward/src/tp4_forward/vision.rs; formerly
   also crates/sparkflash-model-inkling2/src/device/tower.rs, deleted 2026-11-30)
   are an independent implementation of that arithmetic; they reuse this
   repository's DeepSeek vision GEMM and attention kernels
   (kernels/opt_vision_sm121.cu).
 - The DSpark drafter in crates/sparkflash-ops/src/dflare.rs,
-  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dflare.rs and
+  crates/sparkflash-forward/src/tp4_forward/stated_dflare.rs and
   kernels/draft_round_sm121.cu (formerly
   crates/sparkflash-model-inkling2/src/device/draft.rs, deleted 2026-11-30; the
   checkpoint's mtp.safetensors: the eight target taps, the softmax fusion rows,
@@ -422,7 +466,7 @@ Repositories & Models:
   is claimed here)
 
 Attribution:
-- The DFly2 drafter in crates/sparkflash-deepseek-forward/src/tp4_forward/dfly2.rs
+- The DFly2 drafter in crates/sparkflash-forward/src/tp4_forward/dfly2.rs
   and kernels/dfly2_sm121.cu (three block layers that attend the paired target
   layers' window and selected compressed keys at the anchor's previous row with
   the block's own keys, the gated embedding-and-hidden fusion into the block's
@@ -437,7 +481,7 @@ Attribution:
   (tp4_forward/draft.rs). Running the correction as a Jacobi iteration over the
   block, rather than one slot after another, is this repository's.
 - The GLM-5.3-Flash DFly2 drafter in
-  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs and the
+  crates/sparkflash-forward/src/tp4_forward/stated_dfly2.rs and the
   dfly2_* kernels in kernels/dfly2_sm121.cu (three MLA and routed-expert
   layers under staggered manifold hyper-connections that attend the paired
   target layers' latent cache at the indexer's picks of the anchor's previous
@@ -450,3 +494,68 @@ Attribution:
   arithmetic; no AngelSpec source is copied. The layers run on this
   repository's own stated-stack bodies (tp4_forward/stated.rs); quantising the
   released BF16 projections to E4M3 tiles at load is this repository's.
+
+--------------------------------------------------------------------------------
+12. Hugging Face Transformers chat templates and MiniJinja (milestone 6 prompts)
+--------------------------------------------------------------------------------
+Repositories:
+- https://github.com/huggingface/transformers at
+  42efcfde46e668067a74bbd439d33f107b4a7c6c (Copyright The HuggingFace Team,
+  Apache License, Version 2.0)
+- https://github.com/mitsuhiko/minijinja, crates minijinja 3.1 and
+  minijinja-contrib 3.1 (Copyright Armin Ronacher, Apache License, Version 2.0),
+  used as Cargo dependencies; no MiniJinja source is copied
+
+Attribution:
+- crates/sparkflash-api/src/chat_template.rs compiles a checkpoint's shipped
+  chat template the way Transformers does (_compile_jinja_template and
+  render_jinja_template in src/transformers/utils/chat_template_utils.py, and
+  apply_chat_template in src/transformers/tokenization_utils_base.py): the
+  environment's trim_blocks and lstrip_blocks, loop controls, the
+  {% generation %} tag, the raise_exception and strftime_now globals, and a
+  tojson filter that is Python's json.dumps with Transformers' defaults. Those
+  files were read for the behaviour; no Transformers source is copied. The Rust
+  is an independent implementation on MiniJinja.
+- crates/sparkflash-api/src/template_codec.rs and scripts/producer-render.py
+  follow the same files for the template search order (chat_template.jinja,
+  chat_template.json, tokenizer_config.json), the named-template choice, the
+  variables passed to the template, and continue_final_message's trimming.
+  scripts/producer-render.py renders with Jinja2 itself to stand in for the
+  checkpoint producer's tooling in proof/prompt.
+
+--------------------------------------------------------------------------------
+13. Poolside Laguna-S-2.1 and Hugging Face Transformers (milestone 7)
+--------------------------------------------------------------------------------
+Repositories & Models:
+- Poolside's Laguna-S-2.1 checkpoint and its DFlash drafter (read from the
+  operator's own copy; no weights are redistributed in this repository)
+- https://github.com/huggingface/transformers, release 5.24 (Copyright 2026
+  Poolside and the HuggingFace Inc. team, Apache License, Version 2.0)
+- https://github.com/vllm-project/vllm (Copyright contributors to the vLLM
+  project, Apache License, Version 2.0)
+
+Attribution:
+- The Laguna DFlash drafter: models/drafters/laguna-dflash.toml, the Laguna form
+  in crates/sparkflash-model/src/dflash2.rs and crates/sparkflash-ops/src/dflash.rs,
+  the q4d_head_gate kernel in kernels/dflash2_sm121.cu, and the host reference
+  scripts/laguna-dflash-reference.py follow vLLM's laguna_dflash model
+  (vllm/model_executor/models/laguna_dflash.py: the per-tap aux norms before fc,
+  the per-layer input norm of the context before its keys and values, the fused
+  qkv rows, the per-head softplus gate) and Transformers' LagunaConfig, which
+  were read for the arithmetic; no vLLM or Transformers source is copied.
+- models/layouts/laguna.toml and the reader's Laguna spellings in
+  crates/sparkflash-model/src/architecture.rs and
+  crates/sparkflash-model/src/layout.rs (per-layer query heads, the per-head
+  softplus output gate, each layer type's rotary with YaRN's attention factor on
+  cos and sin, the BF16 router logits with a sigmoid score and a BF16 selection
+  bias, the routed scale before the ungated shared expert, and Qwen2-MoE's
+  mlp_only_layers and decoder_sparse_step) follow Transformers' Laguna
+  implementation (src/transformers/models/laguna/modeling_laguna.py and
+  configuration_laguna.py), which was read for the arithmetic and the
+  configuration's meaning; no Transformers source is copied. The Rust is an
+  independent implementation.
+- The released configuration carried as models/configs/laguna_s_2_1.hf.json is
+  the config.json of poolside/Laguna-S-2.1 at revision 00af5a51 (Poolside,
+  OpenMDW License, version 1.1). The license requires a copy of itself in any
+  distribution of the release's materials; it is carried verbatim, from the same
+  revision, as models/configs/laguna_s_2_1.LICENSE.md.

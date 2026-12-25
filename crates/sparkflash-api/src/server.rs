@@ -48,13 +48,14 @@ use crate::device_token::{
 };
 use crate::engine::{
     EngineEvent, EngineRequest, FinishReason, InferenceEngine, LogprobSelection, LogprobsRequest,
-    MODEL_MAX_OUTPUT_TOKENS, MODEL_OWNED_BY, PromptLogprobs, TokenLogprob,
+    MODEL_OWNED_BY, PromptLogprobs, TokenLogprob,
 };
 use crate::error::ApiError;
-use crate::prompt::{
-    PromptSummary, find_image_carrier, summarize_chat_messages, summarize_prompt_text,
-};
+use crate::image_carrier::find_image_carrier;
+use crate::prompt_plan;
+use crate::prompt_plan::check_template_kwargs;
 use crate::reasoning::{self, ReasoningSpec};
+use crate::reply::dsml;
 use crate::schema::{
     ChatCompletionRequest, ChatMessage, CompletionRequest, MessagesRequest, PromptSpec,
     ResponseFormat, ResponsesRequest, StopSpec,
@@ -63,12 +64,12 @@ use crate::state::{AppState, CorsConfig};
 use crate::telemetry_types::{
     DSparkStepStats, DeepSeekSparkRequestStats, OpenAiUsageWithCache, safe_ratio,
 };
-use crate::tool_parser;
 use crate::vision::{
     ChatImage, VisionImage, fetch_enabled as image_fetch_enabled, place_images, prepare_images,
     refuse_unread_image, take_chat_images,
 };
-use sparkflash_model::{PromptCodec, PromptError};
+use sparkflash_model::prompt::PromptControls;
+use sparkflash_model::{PromptError, RequestSampling, SamplingPolicy};
 
 /// Decode-side trace request header.
 pub const TRACE_HEADER: &str = "x-sparkflash-trace";
@@ -403,7 +404,7 @@ fn parse_json(body: &Bytes) -> Result<Value, ApiError> {
     serde_json::from_slice(body).map_err(ApiError::malformed_json)
 }
 
-fn invalid_body(error: serde_json::Error) -> ApiError {
+pub(crate) fn invalid_body(error: serde_json::Error) -> ApiError {
     ApiError::invalid_request(
         format!("invalid request body: {error}"),
         None,
@@ -413,7 +414,7 @@ fn invalid_body(error: serde_json::Error) -> ApiError {
 
 /// Refuses an image carrier found in the raw request body before generation.
 ///
-/// This is D27's structural backstop: [find_image_carrier] walks every object and array, so
+/// This is the image refusal's structural backstop (D59): [find_image_carrier] walks every object and array, so
 /// an image spelling no typed parser knows (the documented computer_screenshot output, a
 /// file_id-only screenshot, a code_interpreter_call output, a case-variant type) is refused with
 /// the same HTTP 400 unsupported_capability as the capability seam, and the message names the
@@ -432,7 +433,7 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
             format!(
                 "this route does not read an image in this shape: it reads chat message \
                  image_url/input_image parts, Responses input_image parts and Anthropic image \
-                 blocks (DECISIONS.md D59), and the request body carries an image at {shape}; the \
+                 blocks (D59: the vision path), and the request body carries an image at {shape}; the \
                  request is refused rather than answered from its text tokens alone"
             ),
             None,
@@ -441,30 +442,42 @@ fn refuse_image_carrier(carrier: Option<String>, vision: bool) -> Result<(), Api
     }
     Err(ApiError::invalid_request(
         format!(
-            "this engine does not implement the vision capability: the request body carries an \
-             image at {shape}, and the 263 vision/aligner tensors and the three image delimiters \
-             are not wired into the tensor plan (DECISIONS.md D18), so it cannot be turned into \
-             visual tokens; the request is refused rather than answered from its text tokens alone"
+            "this engine does not serve the vision capability: the request body carries an \
+             image at {shape}, and the served model has no vision tower (its startup line names \
+             why), so the image cannot be turned into visual tokens; the request is refused \
+             rather than answered from its text tokens alone"
         ),
         None,
         Some("unsupported_capability".to_owned()),
     ))
 }
 
-/// Prepares a request's images and expands their placeholders in `summary` (DECISIONS.md D59).
+/// `body` under the served media policy (doc 11 V2): a video or audio part is refused by
+/// its type and path as unsupported_capability, or removed under the operator's opt-out.
+///
+/// # Errors
+/// The 400 naming the first such part when the policy refuses.
+fn admit_media(state: &AppState, body: Value) -> Result<Value, ApiError> {
+    state.media().admit(body).map_err(|refusal| {
+        ApiError::invalid_request(
+            refusal.message,
+            Some(refusal.param.to_owned()),
+            Some("unsupported_capability".to_owned()),
+        )
+    })
+}
+
+/// Prepares a request's images and expands their placeholders in `summary` (D59: the vision path).
 async fn prepare_and_place_images(
     state: &AppState,
     images: Vec<ChatImage>,
     summary: &mut PromptSummary,
 ) -> Result<Vec<VisionImage>, ApiError> {
-    let codec = state
-        .tokenizer()
-        .and_then(|seam| seam.vision_codec())
-        .ok_or_else(|| {
-            ApiError::internal(
-                "the engine advertises vision but the prompt codec has no vision front end",
-            )
-        })?;
+    let codec = state.codec().vision_codec().ok_or_else(|| {
+        ApiError::internal(
+            "the engine advertises vision but the prompt codec has no vision front end",
+        )
+    })?;
     let prepared = prepare_images(images, image_fetch_enabled(), Arc::clone(&codec)).await?;
     let (ids, placed) = place_images(&summary.token_ids, prepared, codec.as_ref())?;
     summary.token_ids = ids;
@@ -476,7 +489,7 @@ async fn prepare_and_place_images(
 /// The bridge turns only the fields it knows (`input` for Responses, `messages`/`system` for
 /// Anthropic) into chat parts, but [find_image_carrier] scans the whole raw body. An image
 /// anywhere else would be dropped from the prompt, so it is refused by name instead of answered
-/// from the text alone (D27's backstop, at the route's own boundary).
+/// from the text alone (the image backstop, D59, at the route's own boundary).
 ///
 /// # Errors
 ///
@@ -495,10 +508,10 @@ fn refuse_unbridged_image(body: &Value, rendered: &[&str]) -> Result<(), ApiErro
 
 /// Refuses an image on `/v1/completions`, which takes a prompt rather than messages.
 ///
-/// The route has no image part to read, so two spellings are refused by name: a marker inside
-/// the prompt (an `<image>...</image>` tag, a placeholder in any spelling, or the image token in
+/// The route has no image part to read, so two spellings are refused by name: the served vision
+/// codec's image token inside the prompt (in its text as the tokenizer reads it, or in
 /// pre-tokenized ids) and an image carrier in the body. Either would reach the model with no
-/// canvas behind it, and the request would be answered from its text alone (DECISIONS.md D59);
+/// canvas behind it, and the request would be answered from its text alone (D59: the vision path);
 /// the conversation routes read images.
 ///
 /// The check runs before the device-token fast path: a claimed envelope replays a recorded token
@@ -513,19 +526,20 @@ fn refuse_completion_image(
     carrier: Option<String>,
 ) -> Result<(), ApiError> {
     let image_token = state
-        .tokenizer()
-        .and_then(|seam| seam.vision_codec())
+        .codec()
+        .vision_codec()
         .map(|codec| codec.image_token_id());
     let marked = match prompt {
         None => None,
         Some(PromptSpec::Text(text)) => {
-            completion_prompt_marker(text, None, image_token).map(|marker| (1, marker))
+            completion_prompt_marker(state, text, None, image_token).map(|marker| (1, marker))
         }
         Some(PromptSpec::Many(items)) => items.iter().enumerate().find_map(|(index, text)| {
-            completion_prompt_marker(text, None, image_token).map(|marker| (index + 1, marker))
+            completion_prompt_marker(state, text, None, image_token)
+                .map(|marker| (index + 1, marker))
         }),
         Some(PromptSpec::Tokens(ids)) => {
-            completion_prompt_marker("", Some(ids), image_token).map(|marker| (1, marker))
+            completion_prompt_marker(state, "", Some(ids), image_token).map(|marker| (1, marker))
         }
     };
     let Some(shape) = marked
@@ -538,7 +552,7 @@ fn refuse_completion_image(
         format!(
             "/v1/completions takes a prompt, not messages, so it reads no image, and {shape} would \
              reach the model with no canvas behind it. Send the image on /v1/chat/completions, \
-             /v1/responses or /v1/messages (DECISIONS.md D59), or remove it; this route refuses \
+             /v1/responses or /v1/messages (D59: the vision path), or remove it; this route refuses \
              it rather than answering from the text alone"
         ),
         None,
@@ -546,19 +560,26 @@ fn refuse_completion_image(
     ))
 }
 
-/// The image marker in one completion prompt, named for a refusal message.
+/// Whether one completion prompt carries the image token, named for a refusal message.
 ///
-/// A pre-tokenized prompt is checked by id - the placeholder's spelling need not survive a decode
-/// - and a text prompt by its spelling.
+/// The prompt is read as the model reads it: a text prompt through the served codec, so the
+/// token is found in whatever spelling the checkpoint's tokenizer matches, and a pre-tokenized
+/// prompt by id. A model that serves no vision states no image token, and its prompts are text.
 fn completion_prompt_marker(
+    state: &AppState,
     text: &str,
     tokens: Option<&[u32]>,
     image_token: Option<u32>,
 ) -> Option<&'static str> {
-    if tokens.is_some_and(|ids| image_token.is_some_and(|id| ids.contains(&id))) {
-        return Some("image token id");
-    }
-    crate::multimodal::image_marker_in(text)
+    let image_token = image_token?;
+    let carries = match tokens {
+        Some(ids) => ids.contains(&image_token),
+        None => state
+            .codec()
+            .encode_text(text, false)
+            .is_ok_and(|ids| ids.contains(&image_token)),
+    };
+    carries.then_some("image token")
 }
 
 /// The chat-shape image path: take the body's image parts, refuse a carrier left behind, then
@@ -598,66 +619,24 @@ fn resolve_choice_count(n: Option<usize>, engine: &dyn InferenceEngine) -> Resul
 }
 
 /// The tool policy a chat request asked for, resolved before generation.
-struct ToolPolicy {
+pub(crate) struct ToolPolicy {
     /// Whether the tools are rendered into the prompt and a DSML block in the answer is lifted into
     /// `tool_calls`. False when the client sent `tool_choice: "none"`.
-    tools_offered: bool,
+    pub(crate) tools_offered: bool,
     /// Whether one response may carry more than one parsed call (`parallel_tool_calls`, default
     /// true).
-    parallel: bool,
+    pub(crate) parallel: bool,
     /// Forced DSML tool-call prefix when `tool_choice` forces a call on a constrained engine.
-    forced_prefix: Option<String>,
-}
-
-/// Whether `name` can be written as a DSML attribute value: the prefix is spelled into the prompt
-/// unescaped, so a quote, an angle bracket or a line break would end the attribute or the tag early
-/// and leave the model continuing a malformed block.
-fn dsml_attribute_safe(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['"', '<', '>', '\n', '\r'])
-}
-
-fn forced_dsml_prefix_for_tool(function: &Value) -> Option<String> {
-    let name = function
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| dsml_attribute_safe(name))?;
-    let params = function.get("parameters");
-    let required = params
-        .and_then(|p| p.get("required"))
-        .and_then(Value::as_array);
-    if let Some(req) = required {
-        if req.len() == 1
-            && let Some(req_param) = req[0].as_str()
-            && dsml_attribute_safe(req_param)
-        {
-            let is_string = params
-                .and_then(|p| p.get("properties"))
-                .and_then(|props| props.get(req_param))
-                .and_then(|schema| schema.get("type"))
-                .and_then(Value::as_str)
-                == Some("string");
-            let flag = if is_string { "true" } else { "false" };
-            return Some(format!(
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\"{req_param}\" string=\"{flag}\">"
-            ));
-        }
-        if !req.is_empty() {
-            return Some(format!(
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n<｜DSML｜ parameter name=\""
-            ));
-        }
-    }
-    Some(format!(
-        "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"
-    ))
+    pub(crate) forced_prefix: Option<String>,
 }
 
 /// Validates OpenAI's `tool_choice`/`parallel_tool_calls` pair.
-fn resolve_tool_policy(
+pub(crate) fn resolve_tool_policy(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
     parallel_tool_calls: Option<bool>,
     constrained: bool,
+    reply: &crate::reply::Reply,
 ) -> Result<ToolPolicy, ApiError> {
     let offered = tools.is_some_and(|tools| !tools.is_null());
     let parallel = parallel_tool_calls.unwrap_or(true);
@@ -679,6 +658,26 @@ fn resolve_tool_policy(
             Some("invalid_tool_choice".to_owned()),
         )
     };
+    // A call is forced in the model's own reply format (doc 11 T2); a choice its format cannot
+    // force is refused by name.
+    let unforceable = |what: &str, error: crate::reply::ForceError| {
+        let code = if matches!(error, crate::reply::ForceError::Unwritable { .. }) {
+            "invalid_tool_choice"
+        } else {
+            "unsupported_parameter"
+        };
+        ApiError::invalid_request(
+            format!("tool_choice {what} cannot be forced: {error}"),
+            Some("tool_choice".to_owned()),
+            Some(code.to_owned()),
+        )
+    };
+    let open_call = || {
+        reply
+            .open_call()
+            .map(str::to_owned)
+            .map_err(|error| unforceable("\"required\"", error))
+    };
     let mut forced_prefix = None;
     let mode = match tool_choice {
         None | Some(Value::Null) => "auto",
@@ -699,14 +698,19 @@ fn resolve_tool_policy(
                             Some("invalid_tool_choice".to_owned()),
                         )
                     })?;
-                forced_prefix = if list.len() == 1 {
-                    list[0]
+                // With one tool its call is opened by name; a name the format cannot write, or
+                // several tools, leave the name to the model after the opening every call shares.
+                let named = match list.as_slice() {
+                    [tool] => tool
                         .get("function")
-                        .and_then(forced_dsml_prefix_for_tool)
-                        .or_else(|| Some("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"".to_owned()))
-                } else {
-                    Some("<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"".to_owned())
+                        .map(|function| reply.forced_call(function)),
+                    _ => None,
                 };
+                forced_prefix = Some(match named {
+                    Some(Ok(prefix)) => prefix,
+                    None | Some(Err(crate::reply::ForceError::Unwritable { .. })) => open_call()?,
+                    Some(Err(error)) => return Err(unforceable("\"required\"", error)),
+                });
                 "required"
             }
             _ => return Err(malformed()),
@@ -746,16 +750,11 @@ fn resolve_tool_policy(
                         Some("invalid_tool_choice".to_owned()),
                     )
                 })?;
-            forced_prefix = Some(forced_dsml_prefix_for_tool(matched).ok_or_else(|| {
-                ApiError::invalid_request(
-                    format!(
-                        "tool_choice function \"{target}\" cannot be written into a forced tool \
-                         call: its name contains a quote, an angle bracket or a line break"
-                    ),
-                    Some("tool_choice".to_owned()),
-                    Some("invalid_tool_choice".to_owned()),
-                )
-            })?);
+            forced_prefix = Some(
+                reply
+                    .forced_call(matched)
+                    .map_err(|error| unforceable(&format!("function \"{target}\""), error))?,
+            );
             "function"
         }
         Some(_) => return Err(malformed()),
@@ -769,15 +768,18 @@ fn resolve_tool_policy(
 
 /// Validates OpenAI's `logit_bias`/`min_p` and refuses the values this engine cannot apply.
 ///
-/// Both need a logits processor inside the sampling path: vLLM applies `logit_bias` to the raw
-/// logits before the penalties and `min_p` as a candidate filter after `top_p`. The engine seam this
-/// server owns has no such hook, so a request that would change generation is refused typed instead
-/// of being silently dropped. The disabled values (`logit_bias: {}` and `min_p: 0.0`) are accepted
-/// as the no-ops they are, and the malformed forms get vLLM's own conversion errors first.
+/// vLLM applies `logit_bias` to the raw logits before the penalties, and `min_p` (v1's sampler) to
+/// the tempered distribution before `top_k` and `top_p` (D193). No engine seam here has a hook for
+/// `logit_bias`, so a request that would change generation is refused typed instead of being
+/// silently dropped. `min_p` is the shared Gumbel cut's on an engine that declares
+/// [`crate::engine::Capabilities::min_p`] (`applies_min_p`), and refused the same way on one that
+/// does not. The disabled values (`logit_bias: {}` and `min_p: 0.0`) are accepted as the no-ops
+/// they are, and the malformed forms get vLLM's own conversion errors first.
 fn check_sampling_extensions(
     logit_bias: Option<&Map<String, Value>>,
     min_p: Option<f32>,
     vocab_size: Option<usize>,
+    applies_min_p: bool,
 ) -> Result<(), ApiError> {
     if let Some(bias) = logit_bias.filter(|bias| !bias.is_empty()) {
         let mut bad_keys: Vec<&str> = Vec::new();
@@ -840,8 +842,10 @@ fn check_sampling_extensions(
             Some("min_p".to_owned()),
             Some("invalid_min_p".to_owned()),
         )),
-        Some(value) if value > 0.0 => Err(ApiError::invalid_request(
-            "min_p needs a candidate filter in the sampling path, and this engine seam has none; it              is refused instead of being silently ignored. The reference deployment refuses it too,              reporting min_p and logit_bias as unsupported for its speculative decoder",
+        Some(value) if value > 0.0 && !applies_min_p => Err(ApiError::invalid_request(
+            "min_p needs a candidate filter in the sampling path, and this engine has none; it is \
+             refused instead of being silently ignored. Serve the model on the TP=4 device path, \
+             whose sampler applies it, or omit min_p",
             Some("min_p".to_owned()),
             Some("unsupported_parameter".to_owned()),
         )),
@@ -856,7 +860,7 @@ fn check_sampling_extensions(
 /// instruction, but an instruction is not a guarantee, so `json_object` and `json_schema` are
 /// refused before generation instead of returning text that may not be valid JSON or match the
 /// schema. `{"type":"text"}` is the OpenAI default and is accepted as a no-op.
-fn refuse_unenforceable_response_format(
+pub(crate) fn refuse_unenforceable_response_format(
     format: Option<&ResponseFormat>,
     constrained: bool,
 ) -> Result<(), ApiError> {
@@ -890,7 +894,7 @@ fn refuse_unenforceable_response_format(
 ///
 /// `json_object` is the permissive object schema (vLLM compiles it the same way); `json_schema`
 /// is the caller's own. `text` and an absent field ask for nothing.
-fn constraint_schema(format: Option<&ResponseFormat>) -> Option<serde_json::Value> {
+pub(crate) fn constraint_schema(format: Option<&ResponseFormat>) -> Option<serde_json::Value> {
     match format {
         Some(ResponseFormat::JsonObject) => Some(serde_json::json!({ "type": "object" })),
         Some(ResponseFormat::JsonSchema { json_schema }) => Some(json_schema.schema.clone()),
@@ -1086,7 +1090,10 @@ fn device_token_response(
     response
 }
 
-fn resolve_reasoning(value: &Value) -> Result<ReasoningSpec, ApiError> {
+pub(crate) fn resolve_reasoning(
+    value: &Value,
+    controls: Option<&PromptControls>,
+) -> Result<ReasoningSpec, ApiError> {
     // The Responses API nests the effort in `reasoning.effort`; everything else uses the
     // top-level `reasoning_effort` that crate::reasoning understands.
     if value.get("reasoning_effort").is_none()
@@ -1101,9 +1108,9 @@ fn resolve_reasoning(value: &Value) -> Result<ReasoningSpec, ApiError> {
                 synthetic.insert(key.to_owned(), flag.clone());
             }
         }
-        return reasoning::resolve(&Value::Object(synthetic)).map_err(ApiError::from);
+        return reasoning::resolve_for(&Value::Object(synthetic), controls).map_err(ApiError::from);
     }
-    reasoning::resolve(value).map_err(ApiError::from)
+    reasoning::resolve_for(value, controls).map_err(ApiError::from)
 }
 
 fn resolve_model(state: &AppState, requested: Option<&str>) -> Result<String, ApiError> {
@@ -1142,32 +1149,6 @@ fn model_matches(requested: &str, engine_id: &str, aliases: &[String]) -> bool {
         || aliases
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(requested))
-}
-
-/// Resolves the requested output-token budget against the V4.1 ceiling.
-///
-/// This is the compatibility wrapper for tests and callers that have not selected a model. A
-/// serving path uses [`resolve_max_tokens_with_ceiling`] with the descriptor's ceiling.
-#[allow(dead_code)]
-fn resolve_max_tokens(
-    primary: Option<usize>,
-    primary_name: &'static str,
-    secondary: Option<usize>,
-    secondary_name: &'static str,
-    spec: ReasoningSpec,
-    prompt_tokens: usize,
-    context_limit: usize,
-) -> Result<usize, ApiError> {
-    resolve_max_tokens_with_ceiling(
-        primary,
-        primary_name,
-        secondary,
-        secondary_name,
-        spec,
-        prompt_tokens,
-        context_limit,
-        MODEL_MAX_OUTPUT_TOKENS,
-    )
 }
 
 /// Resolves the requested output-token budget.
@@ -1223,29 +1204,6 @@ fn resolve_max_tokens_for_messages_with_ceiling(
         context_limit,
         max_output_tokens,
         false,
-    )
-}
-
-/// Anthropic Messages with the V4.1 ceiling: the compatibility wrapper.
-#[allow(dead_code)]
-fn resolve_max_tokens_for_messages(
-    primary: Option<usize>,
-    primary_name: &'static str,
-    secondary: Option<usize>,
-    secondary_name: &'static str,
-    spec: ReasoningSpec,
-    prompt_tokens: usize,
-    context_limit: usize,
-) -> Result<usize, ApiError> {
-    resolve_max_tokens_for_messages_with_ceiling(
-        primary,
-        primary_name,
-        secondary,
-        secondary_name,
-        spec,
-        prompt_tokens,
-        context_limit,
-        MODEL_MAX_OUTPUT_TOKENS,
     )
 }
 
@@ -1335,6 +1293,7 @@ struct RequestBuilder {
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i32>,
+    min_p: Option<f32>,
     repetition_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
@@ -1348,28 +1307,8 @@ struct RequestBuilder {
     vision: Vec<VisionImage>,
     /// The schema a structured-output request must satisfy, when the engine enforces one.
     constraint: Option<serde_json::Value>,
-}
-
-/// V4.1 thinking-mode sampling policy, adopted from deepseek-recipe 0.2.
-///
-/// This is a deliberately labelled API-surface/sampling change (task-63), not a
-/// prompt change: thinking mode fixes `temperature` at 1.0 and raises `top_p` to at
-/// least 0.95; outside thinking mode the caller's values are passed through.
-fn resolve_sampling(temperature: Option<f32>, top_p: Option<f32>, thinking: bool) -> (f32, f32) {
-    if thinking {
-        // An explicit greedy request is a client decision (the reference servers honour it),
-        // and greedy is also the only sample the decoder can verify at full speculative depth.
-        // SPARKFLASH_THINKING_SAMPLING=recipe restores the unconditional recipe policy.
-        let honour_greedy =
-            std::env::var("SPARKFLASH_THINKING_SAMPLING").as_deref() != Ok("recipe");
-        if honour_greedy && temperature.is_some_and(|t| t <= 0.0) {
-            (0.0, 1.0)
-        } else {
-            (1.0, top_p.unwrap_or(1.0).max(0.95))
-        }
-    } else {
-        (temperature.unwrap_or(1.0), top_p.unwrap_or(1.0))
-    }
+    /// Whether the request offered tools (D183: tool calls only when tools were offered).
+    tools_offered: bool,
 }
 
 impl RequestBuilder {
@@ -1380,23 +1319,30 @@ impl RequestBuilder {
     ///
     /// The sampling parameters are validated here, once, for every endpoint that can carry them;
     /// the messages are vLLM's own (with one documented extension: `top_p` 0.0 is accepted as
-    /// "keep the single most likely token" where vLLM's range refuses it).
-    fn build(self) -> Result<EngineRequest, ApiError> {
-        let (temperature, top_p) =
-            resolve_sampling(self.temperature, self.top_p, self.spec.thinking);
+    /// "keep the single most likely token" where vLLM's range refuses it). A member the request
+    /// leaves out takes the served model's default from `policy` (the request, then generation_config, then DeepSeek's defaults, D174).
+    fn build(self, policy: &SamplingPolicy) -> Result<EngineRequest, ApiError> {
+        let sampling = policy.resolve(
+            RequestSampling {
+                temperature: self.temperature,
+                top_p: self.top_p,
+                top_k: self.top_k,
+                min_p: self.min_p,
+                repetition_penalty: self.repetition_penalty,
+            },
+            self.spec.thinking,
+        );
         Ok(EngineRequest {
             request_id: self.id,
             model: self.model,
             prompt_tokens: self.summary.token_ids,
-            images: self.summary.images,
             vision: self.vision,
             max_tokens: self.max_tokens,
-            temperature,
-            top_p: validate_top_p(top_p)?,
-            top_k: validate_top_k(self.top_k.unwrap_or(0))?,
-            repetition_penalty: validate_repetition_penalty(
-                self.repetition_penalty.unwrap_or(1.0),
-            )?,
+            temperature: sampling.temperature,
+            top_p: validate_top_p(sampling.top_p)?,
+            top_k: validate_top_k(sampling.top_k)?,
+            min_p: sampling.min_p,
+            repetition_penalty: validate_repetition_penalty(sampling.repetition_penalty)?,
             presence_penalty: validate_penalty(self.presence_penalty, "presence_penalty")?,
             frequency_penalty: validate_penalty(self.frequency_penalty, "frequency_penalty")?,
             skip_special_tokens: self.skip_special_tokens.unwrap_or(true),
@@ -1409,6 +1355,8 @@ impl RequestBuilder {
             trace_steps: self.trace.map_or(0, |directive| directive.steps),
             constraint: self.constraint,
             forced_tokens: Vec::new(),
+            tools_offered: self.tools_offered,
+            reply_prefix: None,
         })
     }
 }
@@ -2129,7 +2077,7 @@ fn chat_logprobs_value(output: &EngineOutput, info: LogprobInfo) -> Value {
 ///
 /// The message and the optional parameter/code come from the codec, so the V4.1 pack keeps the
 /// exactly matching refusal strings while the router stays model-agnostic.
-fn prompt_codec_error(error: PromptError) -> ApiError {
+pub(crate) fn prompt_codec_error(error: PromptError) -> ApiError {
     if error.is_internal() {
         return ApiError::internal(error.to_string());
     }
@@ -2140,12 +2088,18 @@ fn prompt_codec_error(error: PromptError) -> ApiError {
     )
 }
 
+/// A sized prompt: the checkpoint's ids, and the UTF-8 bytes of the text they came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PromptSummary {
+    token_ids: Vec<u32>,
+    text_bytes: usize,
+}
+
 /// A prompt summary carrying the checkpoint's real ids.
 fn tokenizer_prompt_summary(ids: Vec<u32>, text_bytes: usize) -> PromptSummary {
     PromptSummary {
         token_ids: ids,
         text_bytes,
-        images: Vec::new(),
     }
 }
 
@@ -2154,14 +2108,15 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let value = parse_json(&body)?;
-    let spec = resolve_reasoning(&value)?;
+    let value = admit_media(&state, parse_json(&body)?)?;
+    let controls = state.codec().controls();
+    check_template_kwargs(&value, controls)?;
+    let spec = resolve_reasoning(&value, controls)?;
     let image_carrier = find_image_carrier(&value);
     // The chat template reads the raw body (chat_template_kwargs and the top-level
-    // reasoning_effort decide thinking and the rendered budget), so keep a copy only when a
-    // tokenizer seam is attached; the placeholder path does not need it.
-    let seam = state.tokenizer().cloned();
-    let mut raw_for_seam = seam.as_ref().map(|_| value.clone());
+    // reasoning_effort decide thinking and the rendered budget), so the codec renders a copy.
+    let seam = Arc::clone(state.codec());
+    let mut raw = value.clone();
     let mut spec = spec;
     let request: ChatCompletionRequest = serde_json::from_value(value).map_err(invalid_body)?;
     // vLLM's auto tool choice is enabled by `--enable-auto-tool-choice --tool-call-parser
@@ -2172,60 +2127,33 @@ async fn chat_completions(
         request.tools.as_ref(),
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
-        constrained && seam.is_some(),
+        constrained,
+        &state.reply(),
     )?;
     let tools_offered = tool_policy.tools_offered;
-    if !tools_offered
-        && let Some(raw) = raw_for_seam.as_mut()
-        && let Some(map) = raw.as_object_mut()
-    {
-        // `tool_choice: "none"` removes the tools from the rendered template instead of merely
-        // ignoring the parsed call: vLLM's chat utils do not add a tool list the model is told not
-        // to use, and a prompt carrying tools changes what the model writes even when the caller
-        // forbade calls.
-        map.remove("tools");
-        map.remove("tool_choice");
-    }
-    if request.messages.is_empty() {
-        return Err(ApiError::invalid_request(
-            "\"messages\" must be a non-empty array",
-            Some("messages".to_owned()),
-            Some("invalid_messages".to_owned()),
-        ));
-    }
+    prompt_plan::strip_unoffered_tools(Some(&mut raw), tools_offered);
+    prompt_plan::refuse_empty_messages(&request)?;
     let n = resolve_choice_count(request.n, state.engine.as_ref())?;
     // A guided-decoding engine enforces the schema; one without a logits processor must refuse
     // rather than render the schema into the prompt and hope.
     refuse_unenforceable_response_format(request.response_format.as_ref(), constrained)?;
     let schema_enforced =
         constrained && constraint_schema(request.response_format.as_ref()).is_some();
-    if schema_enforced && tool_policy.forced_prefix.is_some() {
-        // The forced call's arguments are written as DSML after the seeded prefix, while the
-        // schema requires the continuation to be the response_format document: the document would
-        // close the sequence inside an unterminated tool-call block, which parses as neither.
-        return Err(ApiError::invalid_request(
-            "response_format json_object/json_schema cannot be combined with a tool_choice that \
-             forces a call: the call's arguments are not the response_format document",
-            Some("response_format".to_owned()),
-            Some("unsupported_parameter".to_owned()),
-        ));
-    }
-    // Guided decoding and forced tool calls emit directly into the visible content/tool channel
-    // without a reasoning block on this turn. Keep the conversation's rendered prefix unchanged so
-    // the KV cache still matches prior turns, and close the trailing thinking tag on the encoded
-    // prompt below.
+    prompt_plan::refuse_schema_with_forced_call(schema_enforced, &tool_policy)?;
     let suppress_thinking =
-        spec.thinking && (schema_enforced || tool_policy.forced_prefix.is_some());
-    if suppress_thinking {
-        spec.thinking = false;
-    }
+        prompt_plan::suppress_thinking(&mut spec, schema_enforced, &tool_policy);
     // Logprobs are resolved and validated before generation, exactly where vLLM validates them:
     // an impossible request (too many alternatives, out-of-vocabulary ids, streaming prompt
     // logprobs) is a 400, never a truncated answer.
     let vocab_size = state.engine.vocab_size();
-    // logit_bias/min_p are validated against the stated vocabulary, then refused typed: the engine
-    // seam has no logits processor (see the function's own comment).
-    check_sampling_extensions(request.logit_bias.as_ref(), request.min_p, vocab_size)?;
+    // logit_bias/min_p are validated against the stated vocabulary, then refused typed where the
+    // engine cannot apply them (see the function's own comment).
+    check_sampling_extensions(
+        request.logit_bias.as_ref(),
+        request.min_p,
+        vocab_size,
+        state.engine.capabilities().min_p,
+    )?;
     let logprobs_requested = request.logprobs.unwrap_or(false);
     let explicit_token_ids = request
         .logprob_token_ids
@@ -2303,46 +2231,16 @@ async fn chat_completions(
     };
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
-    // With the seam attached, the prompt is the released server's template rendered by the
-    // official encoder port and tokenized with the checkpoint tokenizer. Without it (the
-    // weight-free router tests), the Milestone 1 heuristic keeps the placeholder path.
-    let (mut summary, prompt_token_ids) = match (seam.as_ref(), raw_for_seam.as_ref()) {
-        (Some(seam), Some(raw)) => {
-            let mut ids = seam.encode_chat(raw).map_err(prompt_codec_error)?;
-            let closed = !spec.thinking && seam.close_thinking(&mut ids);
-            if suppress_thinking && !closed {
-                // The rendered prompt did not end on the opening think tag, so closing it in
-                // place is not possible: re-render with the template's own thinking switch,
-                // which costs the turn's prefix cache but keeps the prompt well formed. (A turn
-                // the client asked not to reason was rendered without it already.) Both switches
-                // are set over the client's other kwargs: the template reasons when either is
-                // true, and a top-level reasoning_effort fills in enable_thinking when it is
-                // absent.
-                if let Some(object) = raw_for_seam.as_ref().and_then(Value::as_object) {
-                    let mut restated = object.clone();
-                    let mut kwargs = restated
-                        .get("chat_template_kwargs")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    kwargs.insert("thinking".to_owned(), Value::Bool(false));
-                    kwargs.insert("enable_thinking".to_owned(), Value::Bool(false));
-                    restated.insert("chat_template_kwargs".to_owned(), Value::Object(kwargs));
-                    ids = seam
-                        .encode_chat(&Value::Object(restated))
-                        .map_err(prompt_codec_error)?;
-                }
-            }
-            if let Some(prefix) = tool_policy.forced_prefix.as_deref() {
-                let prefix_ids = seam
-                    .encode_text(prefix, false)
-                    .map_err(prompt_codec_error)?;
-                ids.extend(prefix_ids);
-            }
-            (tokenizer_prompt_summary(ids.clone(), 0), Some(ids))
-        }
-        _ => (summarize_chat_messages(&request.messages)?, None),
+    // The prompt is the checkpoint's template or dialect, rendered and tokenized by its codec.
+    let plan = prompt_plan::PromptPlan {
+        raw: raw.clone(),
+        thinking: spec.thinking,
+        suppress_thinking,
+        forced_prefix: tool_policy.forced_prefix.clone(),
     };
+    let ids = prompt_plan::chat_prompt_ids(seam.as_ref(), &plan)?;
+    let mut summary = tokenizer_prompt_summary(ids.clone(), 0);
+    let prompt_token_ids = Some(ids);
     // Device-chain scaffold: a plain chat request may be served from a claimed four-rank token
     // envelope; an unclaimed envelope, a missing source or any advanced field continues to the host
     // twin below, so the existing serve path stays byte-identical.
@@ -2370,12 +2268,10 @@ async fn chat_completions(
     // shape this route does not read, refused rather than answered without its image.
     let mut vision = Vec::new();
     let capabilities = state.engine.capabilities();
-    match raw_for_seam
-        .as_ref()
-        .filter(|_| image_carrier.is_some() && capabilities.vision)
-    {
-        Some(raw) => vision = apply_chat_images(&state, raw, &mut summary).await?,
-        None => refuse_image_carrier(image_carrier, capabilities.vision)?,
+    if image_carrier.is_some() && capabilities.vision {
+        vision = apply_chat_images(&state, &raw, &mut summary).await?;
+    } else {
+        refuse_image_carrier(image_carrier, capabilities.vision)?;
     }
     let id = state.next_id("chatcmpl-dsv41-");
     let created = state.now_unix();
@@ -2399,6 +2295,7 @@ async fn chat_completions(
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
+        min_p: request.min_p,
         repetition_penalty: request.repetition_penalty,
         presence_penalty: request.presence_penalty,
         frequency_penalty: request.frequency_penalty,
@@ -2410,8 +2307,15 @@ async fn chat_completions(
         trace,
         vision,
         constraint: constraint_schema(request.response_format.as_ref()),
+        tools_offered,
     }
-    .build()?;
+    .build(state.sampling())?;
+    // A forced call's opening is at the end of the prompt. The router reads a DSML reply with it
+    // in front; a layer around the engine is handed it to start its parser with.
+    let mut engine_request = engine_request;
+    if !state.reply().at_router() {
+        engine_request.reply_prefix = tool_policy.forced_prefix.clone();
+    }
     // One engine request per choice. The reference engine serves one sequence per request, so n
     // choices are n sequential generate calls on the same prompt, each with vLLM's per-choice seed
     // derivation. n == 1 keeps the original request id, so single-choice responses are unchanged.
@@ -2470,10 +2374,12 @@ async fn chat_completions(
             outputs.push(drive_engine(state.engine.as_ref(), engine_request).await?);
         }
         for output in &mut outputs {
-            if let Some(prefix) = tool_policy.forced_prefix.as_deref() {
+            if let Some(prefix) = tool_policy.forced_prefix.as_deref()
+                && state.reply().at_router()
+            {
                 output.content = format!("{prefix}{}", output.content);
             }
-            if tools_offered {
+            if tools_offered && state.reply().at_router() {
                 apply_deepseek_v41_tool_parser(output, &state);
             }
             if !tool_policy.parallel && output.tool_calls.len() > 1 {
@@ -2497,14 +2403,14 @@ async fn chat_completions(
 
 /// Lifts vLLM's `deepseek_v41` DSML tool calls out of the buffered content.
 ///
-/// The streaming path applies the incremental [`tool_parser::ToolCallStreamParser`] while the
+/// The streaming path applies the incremental [`dsml::ToolCallStreamParser`] while the
 /// content deltas arrive instead, so both shapes lift the same block; see
 /// [`chat_stream_response`].
 fn apply_deepseek_v41_tool_parser(output: &mut EngineOutput, state: &AppState) {
     if !output.tool_calls.is_empty() {
         return;
     }
-    let Some(parsed) = tool_parser::parse_completion(&output.content) else {
+    let Some(parsed) = dsml::parse_completion(&output.content) else {
         return;
     };
     if parsed.tool_calls.is_empty() {
@@ -2702,14 +2608,14 @@ fn next_tool_call_id(counter: &std::sync::atomic::AtomicU64) -> String {
 /// the drain.
 #[derive(Default)]
 struct StreamAssembler {
-    events: Vec<tool_parser::StreamToolEvent>,
+    events: Vec<dsml::StreamToolEvent>,
     logprobs: Vec<Value>,
     calls: usize,
 }
 
 impl StreamAssembler {
     /// Queues what the incremental parser produced for one content delta.
-    fn push(&mut self, events: Vec<tool_parser::StreamToolEvent>) {
+    fn push(&mut self, events: Vec<dsml::StreamToolEvent>) {
         self.events.extend(events);
     }
 
@@ -2738,15 +2644,15 @@ impl StreamAssembler {
         let mut chunks: Vec<(Value, Option<Value>)> = Vec::new();
         for event in std::mem::take(&mut self.events) {
             let delta = match event {
-                tool_parser::StreamToolEvent::Content(content) => json!({"content": content}),
-                tool_parser::StreamToolEvent::CallStart { index, name } => {
+                dsml::StreamToolEvent::Content(content) => json!({"content": content}),
+                dsml::StreamToolEvent::CallStart { index, name } => {
                     if !parallel && index > 0 {
                         continue;
                     }
                     self.calls += 1;
                     tool_call_delta(index, Some(next_id()), Some(name), String::new())
                 }
-                tool_parser::StreamToolEvent::ArgumentsDelta {
+                dsml::StreamToolEvent::ArgumentsDelta {
                     index,
                     arguments_delta,
                 } => {
@@ -2805,8 +2711,9 @@ fn chat_stream_response(
     // The parser runs whenever the client offered tools. It used to be switched off for
     // streaming-logprob requests, which left the raw DSML block in the content; vLLM parses that
     // combination too and puts the logprob entries on the same chunks as the tool-call deltas, so
-    // the assembler above carries both.
-    let parse_tool_calls = tools_offered;
+    // the assembler above carries both. Only a DSML reply is parsed here: every other format is
+    // lifted by its layer around the engine (doc 11 T1).
+    let parse_tool_calls = tools_offered && state.reply().at_router();
     let logprob_mode = logprob_info.wants_sample();
     let choice_count = requests.len();
     let prompt_tokens = requests
@@ -2862,7 +2769,7 @@ fn chat_stream_response(
             // TokenLogprobs event arrives.
             let mut buffered = String::new();
             let mut assembler = StreamAssembler::default();
-            let mut tool_parser = parse_tool_calls.then(tool_parser::ToolCallStreamParser::new);
+            let mut tool_parser = parse_tool_calls.then(dsml::ToolCallStreamParser::new);
             // A malformed or unterminated DSML block is terminal for the stream: the deltas already
             // sent cannot be taken back, so the error frame ends the response and later events are
             // dropped instead of interleaving content with a broken call.
@@ -3026,7 +2933,7 @@ fn chat_stream_response(
                                     "message": message,
                                     "type": "server_error",
                                     "param": null,
-                                    "code": tool_parser::TOOL_STREAM_REFUSAL_CODE,
+                                    "code": dsml::TOOL_STREAM_REFUSAL_CODE,
                                 },
                             })));
                             // The error frame is terminal for the response: no finish chunk and no
@@ -3265,7 +3172,9 @@ async fn completions(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
-    let spec = resolve_reasoning(&value)?;
+    // A completion's prompt is the client's own text: no template reads its reasoning options,
+    // which only set the default max_tokens.
+    let spec = resolve_reasoning(&value, None)?;
     let image_carrier = find_image_carrier(&value);
     let request: CompletionRequest = serde_json::from_value(value).map_err(invalid_body)?;
     let model = resolve_model(&state, request.model.as_deref())?;
@@ -3299,8 +3208,7 @@ async fn completions(
     // vLLM's completion batch contract: a list prompt is a list of independent prompts, each
     // producing its own choice in one response (vllm/entrypoints/openai/completion/serving.py
     // builds one choice per prompt and sums usage over the batch). `tokens` carries the pre-tokenized form straight through;
-    // text is tokenized with the checkpoint seam when attached, and the Milestone 1 heuristic keeps
-    // the weight-free placeholder path.
+    // text is tokenized with the checkpoint's codec.
     let prompts = match request.prompt.as_ref() {
         Some(PromptSpec::Text(text)) => vec![CompletionPrompt {
             text: text.clone(),
@@ -3321,10 +3229,7 @@ async fn completions(
             })
             .collect(),
         Some(PromptSpec::Tokens(ids)) => {
-            let text = state
-                .tokenizer()
-                .and_then(|seam| seam.decode(ids))
-                .unwrap_or_default();
+            let text = state.codec().decode(ids).unwrap_or_default();
             vec![CompletionPrompt {
                 text,
                 tokens: Some(ids.clone()),
@@ -3349,7 +3254,12 @@ async fn completions(
     // S2: the completions schema now carries response_format with the chat refusal rule, and S5's
     // best_of is accepted as vLLM's documented no-op. logit_bias/min_p follow the chat validation.
     refuse_unenforceable_response_format(request.response_format.as_ref(), false)?;
-    check_sampling_extensions(request.logit_bias.as_ref(), request.min_p, vocab_size)?;
+    check_sampling_extensions(
+        request.logit_bias.as_ref(),
+        request.min_p,
+        vocab_size,
+        state.engine.capabilities().min_p,
+    )?;
     let explicit_token_ids = request
         .logprob_token_ids
         .as_ref()
@@ -3414,15 +3324,13 @@ async fn completions(
     for (prompt_index, prompt) in prompts.iter().enumerate() {
         let summary = match &prompt.tokens {
             Some(ids) => tokenizer_prompt_summary(ids.clone(), prompt.text.len()),
-            None => match state.tokenizer() {
-                Some(seam) => {
-                    let ids = seam
-                        .encode_text(&prompt.text, false)
-                        .map_err(prompt_codec_error)?;
-                    tokenizer_prompt_summary(ids, prompt.text.len())
-                }
-                None => summarize_prompt_text(&prompt.text),
-            },
+            None => {
+                let ids = state
+                    .codec()
+                    .encode_text(&prompt.text, request.add_special_tokens.unwrap_or(true))
+                    .map_err(prompt_codec_error)?;
+                tokenizer_prompt_summary(ids, prompt.text.len())
+            }
         };
         // A forced request generates exactly its forced tokens: resolve_forced_tokens has refused
         // a different explicit max_tokens, and the ceilings below refuse rather than cut it.
@@ -3487,6 +3395,7 @@ async fn completions(
                 },
                 top_p: request.top_p,
                 top_k: request.top_k,
+                min_p: request.min_p,
                 repetition_penalty: request.repetition_penalty,
                 presence_penalty: request.presence_penalty,
                 frequency_penalty: request.frequency_penalty,
@@ -3498,8 +3407,9 @@ async fn completions(
                 trace,
                 vision: Vec::new(),
                 constraint: None,
+                tools_offered: false,
             }
-            .build()?;
+            .build(state.sampling())?;
             engine_request.forced_tokens = forced_tokens.clone();
             engine_requests.push(engine_request);
             request_plan.push((prompt_index, choice));
@@ -3693,6 +3603,12 @@ fn add_prompt_usage(total: &mut OpenAiUsageWithCache, usage: &OpenAiUsageWithCac
     total.prompt_tokens_details.uma_cached_tokens += usage.prompt_tokens_details.uma_cached_tokens;
     total.prompt_tokens_details.nvme_cached_tokens +=
         usage.prompt_tokens_details.nvme_cached_tokens;
+    if let Some(pool) = usage.prompt_tokens_details.pool_cached_tokens {
+        *total
+            .prompt_tokens_details
+            .pool_cached_tokens
+            .get_or_insert(0) += pool;
+    }
     total.prompt_tokens_details.image_tokens += usage.prompt_tokens_details.image_tokens;
 }
 
@@ -4667,7 +4583,11 @@ fn reasoning_effort_alias(effort: &Value) -> Value {
     }
 }
 
-fn responses_bridge(value: &Value, request: &ResponsesRequest) -> Result<ChatBridge, ApiError> {
+fn responses_bridge(
+    value: &Value,
+    request: &ResponsesRequest,
+    reply: &crate::reply::Reply,
+) -> Result<ChatBridge, ApiError> {
     if request.previous_response_id.is_some() {
         return Err(ApiError::invalid_request(
             "previous_response_id needs a response store, and this server keeps none; send the \
@@ -4691,6 +4611,7 @@ fn responses_bridge(value: &Value, request: &ResponsesRequest) -> Result<ChatBri
         request.tool_choice.as_ref(),
         request.parallel_tool_calls,
         false,
+        reply,
     )?;
     let tools = responses_tools_to_chat(request.tools.as_ref())?;
     let mut messages = Vec::new();
@@ -5061,13 +4982,17 @@ fn anthropic_tool_choice_to_chat(
     Ok((Some(converted), parallel))
 }
 
-fn anthropic_bridge(request: &MessagesRequest) -> Result<ChatBridge, ApiError> {
+fn anthropic_bridge(
+    request: &MessagesRequest,
+    reply: &crate::reply::Reply,
+) -> Result<ChatBridge, ApiError> {
     let (tool_choice, parallel) = anthropic_tool_choice_to_chat(request.tool_choice.as_ref())?;
     let policy = resolve_tool_policy(
         request.tools.as_ref(),
         tool_choice.as_ref(),
         Some(parallel),
         false,
+        reply,
     )?;
     let tools = anthropic_tools_to_chat(request.tools.as_ref())?;
     // The Messages API has no "system" role inside `messages`, but clients send one (Claude Code
@@ -5171,19 +5096,13 @@ fn anthropic_bridge(request: &MessagesRequest) -> Result<ChatBridge, ApiError> {
     chat_bridge(Value::Object(chat), policy.tools_offered, policy.parallel)
 }
 
-/// Sizes a bridged request with the checkpoint tokenizer, or the Milestone 1 estimator for the
-/// weight-free router. Mirrors the chat handler's seam choice exactly.
-fn bridge_prompt_summary(
-    state: &AppState,
-    bridge: &ChatBridge,
-) -> Result<(PromptSummary, Option<Vec<u32>>), ApiError> {
-    match state.tokenizer() {
-        Some(seam) => {
-            let ids = seam.encode_chat(&bridge.chat).map_err(prompt_codec_error)?;
-            Ok((tokenizer_prompt_summary(ids.clone(), 0), Some(ids)))
-        }
-        None => Ok((summarize_chat_messages(&bridge.messages)?, None)),
-    }
+/// Sizes a bridged request with the checkpoint's codec, as the chat handler does.
+fn bridge_prompt_summary(state: &AppState, bridge: &ChatBridge) -> Result<PromptSummary, ApiError> {
+    let ids = state
+        .codec()
+        .encode_chat(&bridge.chat)
+        .map_err(prompt_codec_error)?;
+    Ok(tokenizer_prompt_summary(ids, 0))
 }
 
 /// Response-appropriate ids for the tool calls of a buffered output.
@@ -5772,6 +5691,7 @@ fn responses_stream_response(
     context: ResponsesStreamContext,
     trace: Option<TraceDirective>,
 ) -> Response {
+    let at_router = state.reply().at_router();
     let engine = Arc::clone(&state.engine);
     let metrics = Arc::clone(&state.metrics);
     let counter = state.id_counter();
@@ -5798,7 +5718,8 @@ fn responses_stream_response(
             }
         };
         let mut items = ResponsesStreamItems::new();
-        let mut parser = tools_offered.then(tool_parser::ToolCallStreamParser::new);
+        let mut parser =
+            (tools_offered && at_router).then(dsml::ToolCallStreamParser::new);
         let mut parser_refusal: Option<String> = None;
         yield Ok::<Bytes, Infallible>(responses_sse_event(
             "response.created",
@@ -5835,7 +5756,7 @@ fn responses_stream_response(
                                 Ok(events) => {
                                     for event in events {
                                         match event {
-                                            tool_parser::StreamToolEvent::Content(text) => {
+                                            dsml::StreamToolEvent::Content(text) => {
                                                 for frame in responses_content_frames(
                                                     &mut items,
                                                     &message_id,
@@ -5845,7 +5766,7 @@ fn responses_stream_response(
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                                            dsml::StreamToolEvent::CallStart { index, name } => {
                                                 for frame in responses_open_parsed_call(
                                                     &mut items,
                                                     &mut next_id,
@@ -5857,7 +5778,7 @@ fn responses_stream_response(
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                                     && let Some(frame) = responses_arguments_frame(
                                                         &mut items,
@@ -5935,7 +5856,7 @@ fn responses_stream_response(
                 Ok(events) => {
                     for event in events {
                         match event {
-                            tool_parser::StreamToolEvent::Content(text) => {
+                            dsml::StreamToolEvent::Content(text) => {
                                 for frame in responses_content_frames(
                                     &mut items,
                                     &message_id,
@@ -5945,7 +5866,7 @@ fn responses_stream_response(
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                            dsml::StreamToolEvent::CallStart { index, name } => {
                                 for frame in responses_open_parsed_call(
                                     &mut items,
                                     &mut next_id,
@@ -5957,7 +5878,7 @@ fn responses_stream_response(
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                     && let Some(frame) = responses_arguments_frame(
                                         &mut items,
@@ -5982,7 +5903,7 @@ fn responses_stream_response(
                 created,
                 &model,
                 &output,
-                tool_parser::TOOL_STREAM_REFUSAL_CODE,
+                dsml::TOOL_STREAM_REFUSAL_CODE,
                 &message,
                 &mut sequence,
             ));
@@ -6046,8 +5967,10 @@ async fn responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let value = parse_json(&body)?;
-    let spec = resolve_reasoning(&value)?;
+    let value = admit_media(&state, parse_json(&body)?)?;
+    let controls = state.codec().controls();
+    check_template_kwargs(&value, controls)?;
+    let spec = resolve_reasoning(&value, controls)?;
     let image_carrier = find_image_carrier(&value);
     let request: ResponsesRequest = serde_json::from_value(value.clone()).map_err(invalid_body)?;
     // A text-only engine cannot serve an image on any route, and the refusal must not depend on
@@ -6057,7 +5980,7 @@ async fn responses(
         refuse_image_carrier(image_carrier.clone(), false)?;
     }
     refuse_unbridged_image(&value, &["input"])?;
-    let bridge = responses_bridge(&value, &request)?;
+    let bridge = responses_bridge(&value, &request, &state.reply())?;
     if bridge.messages.is_empty() {
         return Err(ApiError::invalid_request(
             "\"input\" must contain at least one message or item",
@@ -6067,9 +5990,9 @@ async fn responses(
     }
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
-    let (mut summary, _prompt_ids) = bridge_prompt_summary(&state, &bridge)?;
+    let mut summary = bridge_prompt_summary(&state, &bridge)?;
     // The bridge renders every input_image as a chat image_url part, so a request with an image
-    // takes the chat vision path (DECISIONS.md D59). A carrier the bridge left behind is a shape
+    // takes the chat vision path (D59). A carrier the bridge left behind is a shape
     // this route does not read, refused by name.
     let mut vision = Vec::new();
     if image_carrier.is_some() && capabilities.vision {
@@ -6106,6 +6029,7 @@ async fn responses(
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: None,
+        min_p: None,
         repetition_penalty: None,
         presence_penalty: None,
         frequency_penalty: None,
@@ -6117,8 +6041,9 @@ async fn responses(
         trace,
         vision,
         constraint: None,
+        tools_offered: bridge.tools_offered,
     }
-    .build()?;
+    .build(state.sampling())?;
     state
         .engine
         .validate_request(&engine_request)
@@ -6142,7 +6067,7 @@ async fn responses(
     }
     let _binding = RequestTraceBinding::new(trace_id);
     let mut output = drive_engine(state.engine.as_ref(), engine_request).await?;
-    if bridge.tools_offered {
+    if bridge.tools_offered && state.reply().at_router() {
         apply_deepseek_v41_tool_parser(&mut output, &state);
     }
     if !bridge.parallel_tool_calls && output.tool_calls.len() > 1 {
@@ -6512,6 +6437,7 @@ fn messages_stream_response(
     context: AnthropicStreamContext,
     trace: Option<TraceDirective>,
 ) -> Response {
+    let at_router = state.reply().at_router();
     let engine = Arc::clone(&state.engine);
     let metrics = Arc::clone(&state.metrics);
     let counter = state.id_counter();
@@ -6535,7 +6461,8 @@ fn messages_stream_response(
             }
         };
         let mut items = AnthropicStreamItems::new();
-        let mut parser = tools_offered.then(tool_parser::ToolCallStreamParser::new);
+        let mut parser =
+            (tools_offered && at_router).then(dsml::ToolCallStreamParser::new);
         let mut parser_refusal: Option<String> = None;
         // The engine's first event carries the cache hit, which Anthropic's message_start usage
         // must partition the same way message_delta does. Read that event before starting the
@@ -6600,12 +6527,12 @@ fn messages_stream_response(
                                 Ok(events) => {
                                     for event in events {
                                         match event {
-                                            tool_parser::StreamToolEvent::Content(text) => {
+                                            dsml::StreamToolEvent::Content(text) => {
                                                 for frame in anthropic_text_frames(&mut items, &text) {
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                                            dsml::StreamToolEvent::CallStart { index, name } => {
                                                 for frame in anthropic_open_parsed_call(
                                                     &mut items,
                                                     &mut next_id,
@@ -6616,7 +6543,7 @@ fn messages_stream_response(
                                                     yield Ok(frame);
                                                 }
                                             }
-                                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                                     && let Some(frame) = anthropic_arguments_frame(
                                                         &mut items,
@@ -6681,12 +6608,12 @@ fn messages_stream_response(
                 Ok(events) => {
                     for event in events {
                         match event {
-                            tool_parser::StreamToolEvent::Content(text) => {
+                            dsml::StreamToolEvent::Content(text) => {
                                 for frame in anthropic_text_frames(&mut items, &text) {
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::CallStart { index, name } => {
+                            dsml::StreamToolEvent::CallStart { index, name } => {
                                 for frame in anthropic_open_parsed_call(
                                     &mut items,
                                     &mut next_id,
@@ -6697,7 +6624,7 @@ fn messages_stream_response(
                                     yield Ok(frame);
                                 }
                             }
-                            tool_parser::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
+                            dsml::StreamToolEvent::ArgumentsDelta { index, arguments_delta } => {
                                 if let Some(call_index) = items.parsed_calls.get(&index).copied()
                                     && let Some(frame) = anthropic_arguments_frame(
                                         &mut items,
@@ -6750,7 +6677,7 @@ async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let value = parse_json(&body)?;
+    let value = admit_media(&state, parse_json(&body)?)?;
     let image_carrier = find_image_carrier(&value);
     let request: MessagesRequest = serde_json::from_value(value.clone()).map_err(invalid_body)?;
     // A text-only engine cannot serve an image on any route, and the refusal must not depend on
@@ -6774,7 +6701,7 @@ async fn messages(
         ));
     }
     refuse_unbridged_image(&value, &["messages", "system"])?;
-    let bridge = anthropic_bridge(&request)?;
+    let bridge = anthropic_bridge(&request, &state.reply())?;
     if bridge.messages.is_empty() {
         return Err(ApiError::invalid_request(
             "\"messages\" must carry at least one non-empty user or assistant turn",
@@ -6782,12 +6709,14 @@ async fn messages(
             Some("invalid_messages".to_owned()),
         ));
     }
-    let spec = resolve_reasoning(&bridge.chat)?;
+    let controls = state.codec().controls();
+    check_template_kwargs(&bridge.chat, controls)?;
+    let spec = resolve_reasoning(&bridge.chat, controls)?;
     let model = resolve_model(&state, request.model.as_deref())?;
     let trace = trace_context(&headers)?;
-    let (mut summary, _prompt_ids) = bridge_prompt_summary(&state, &bridge)?;
+    let mut summary = bridge_prompt_summary(&state, &bridge)?;
     // The bridge renders every Anthropic image block as a chat image_url part, so a request with
-    // an image takes the chat vision path (DECISIONS.md D59). A carrier the bridge left behind is
+    // an image takes the chat vision path (D59). A carrier the bridge left behind is
     // a shape this route does not read, refused by name.
     let mut vision = Vec::new();
     if image_carrier.is_some() && capabilities.vision {
@@ -6822,6 +6751,7 @@ async fn messages(
         temperature: request.temperature,
         top_p: request.top_p,
         top_k: request.top_k,
+        min_p: None,
         repetition_penalty: None,
         presence_penalty: None,
         frequency_penalty: None,
@@ -6833,8 +6763,9 @@ async fn messages(
         trace,
         vision,
         constraint: None,
+        tools_offered: bridge.tools_offered,
     }
-    .build()?;
+    .build(state.sampling())?;
     state
         .engine
         .validate_request(&engine_request)
@@ -6856,7 +6787,7 @@ async fn messages(
     }
     let _binding = RequestTraceBinding::new(trace_id);
     let mut output = drive_engine(state.engine.as_ref(), engine_request).await?;
-    if bridge.tools_offered {
+    if bridge.tools_offered && state.reply().at_router() {
         apply_deepseek_v41_tool_parser(&mut output, &state);
     }
     if !bridge.parallel_tool_calls && output.tool_calls.len() > 1 {
@@ -6962,7 +6893,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
     //
     // `multimodal` and `image_url` are `Capabilities::vision`: true only for an engine with the
     // vision tower loaded, the same fact that decides whether the chat route prepares an image or
-    // refuses it (DECISIONS.md D59).
+    // refuses it (D59: the vision path).
     //
     // The capability block is a promise, so the modes that this seam cannot enforce are named
     // here rather than discovered by a 400: `tool_choice` accepts "auto" and "none" only
@@ -7033,6 +6964,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
     let checkpoint = state.served_checkpoint();
     let mut card = json!({
         "id": state.model_id(),
+        "aliases": state.model_aliases(),
         "object": "model",
         "created": created,
         "owned_by": MODEL_OWNED_BY,
@@ -7078,20 +7010,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
 }
 
 async fn cluster_stats(State(state): State<AppState>) -> Response {
-    Json(state.engine.cluster_stats()).into_response()
-}
-
-/// The tokenizer seam a token-level route needs, or the typed 503 that says why it is absent.
-///
-/// `sparkflash serve` always attaches one; the weight-free router tests (and the synthetic tiny
-/// plan's decode path) do not, so the route has to say that instead of answering from the
-/// Milestone 1 placeholder estimate, which would report ids that are not the checkpoint's.
-fn require_tokenizer(state: &AppState) -> Result<Arc<dyn PromptCodec>, ApiError> {
-    state.tokenizer().cloned().ok_or_else(|| {
-        ApiError::service_unavailable(
-            "this server was started without a tokenizer, so it cannot report checkpoint token ids;              start `sparkflash serve` with a tokenizer attached (the default is              reference/tokenizer.json)",
-        )
-    })
+    Json(state.cluster_stats()).into_response()
 }
 
 /// `POST /tokenize`: the checkpoint tokenizer's ids for a prompt or a rendered chat request.
@@ -7104,7 +7023,7 @@ fn require_tokenizer(state: &AppState) -> Result<Arc<dyn PromptCodec>, ApiError>
 async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
     let _model = resolve_model(&state, value.get("model").and_then(Value::as_str))?;
-    let seam = require_tokenizer(&state)?;
+    let seam = Arc::clone(state.codec());
     let add_special_tokens = value
         .get("add_special_tokens")
         .and_then(Value::as_bool)
@@ -7117,9 +7036,14 @@ async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response
         .get("messages")
         .is_some_and(|messages| !messages.is_null())
     {
-        // The chat form tokenizes the rendered V4.1 template, so the ids are what
+        // The chat form goes through the chat route's own prompt steps, so the ids are what
         // /v1/chat/completions would prefill.
-        seam.encode_chat(&value).map_err(prompt_codec_error)?
+        prompt_plan::chat_prompt(
+            seam.as_ref(),
+            &value,
+            state.engine.capabilities().constrained,
+            &state.reply(),
+        )?
     } else if let Some(prompt) = value.get("prompt").filter(|prompt| !prompt.is_null()) {
         let text = prompt.as_str().ok_or_else(|| {
             ApiError::invalid_request(
@@ -7160,7 +7084,7 @@ async fn tokenize(State(state): State<AppState>, body: Bytes) -> Result<Response
 async fn detokenize(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let value = parse_json(&body)?;
     let _model = resolve_model(&state, value.get("model").and_then(Value::as_str))?;
-    let seam = require_tokenizer(&state)?;
+    let seam = Arc::clone(state.codec());
     let Some(tokens_value) = value.get("tokens") else {
         return Err(ApiError::invalid_request(
             "the request must carry `tokens` (an array of token ids)",
@@ -7262,7 +7186,7 @@ async fn trace_dump() -> Result<Response, ApiError> {
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
-    let snapshot = state.engine.cluster_stats();
+    let snapshot = state.cluster_stats();
     state.metrics.observe_cluster(&snapshot, active_mask());
     let text = state.metrics.render();
     let mut response = Response::new(Body::from(text));
@@ -7333,7 +7257,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_tool_prefix_only_spells_names_dsml_can_hold() {
+    fn a_forced_call_the_format_cannot_name_is_refused_or_left_open() {
         let tool = |name: &str, param: &str| {
             json!({
                 "name": name,
@@ -7344,30 +7268,17 @@ mod tests {
                 },
             })
         };
-        assert_eq!(
-            forced_dsml_prefix_for_tool(&tool("get", "city")).as_deref(),
-            Some(
-                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get\">\n\
-                 <｜DSML｜ parameter name=\"city\" string=\"true\">"
-            )
-        );
-        // A parameter name the attribute cannot hold is left for the model to write.
-        let prefix = forced_dsml_prefix_for_tool(&tool("get", "a\"b")).expect("the name is fine");
-        assert!(prefix.ends_with("parameter name=\""), "{prefix}");
-        assert_eq!(forced_dsml_prefix_for_tool(&tool("g\"et", "city")), None);
-        assert_eq!(forced_dsml_prefix_for_tool(&tool("get>", "city")), None);
-        assert_eq!(forced_dsml_prefix_for_tool(&tool("get\n", "city")), None);
-
+        let dsml = crate::reply::Reply::router_default();
         // A named tool_choice whose name cannot be spelled is refused rather than left unforced.
         let tools = json!([{"type": "function", "function": tool("g\"et", "city")}]);
         let choice = json!({"type": "function", "function": {"name": "g\"et"}});
-        let error = resolve_tool_policy(Some(&tools), Some(&choice), None, true)
+        let error = resolve_tool_policy(Some(&tools), Some(&choice), None, true, &dsml)
             .err()
             .expect("the name cannot be forced");
         assert!(error.to_string().contains("cannot be written"), "{error}");
         // "required" with that one tool still forces a call, the name left to the model.
         let required = json!("required");
-        let policy = resolve_tool_policy(Some(&tools), Some(&required), None, true)
+        let policy = resolve_tool_policy(Some(&tools), Some(&required), None, true, &dsml)
             .expect("a call is still forced");
         assert!(
             policy
@@ -7377,6 +7288,74 @@ mod tests {
             "{:?}",
             policy.forced_prefix
         );
+    }
+
+    /// Inkling's typed messages name the tool before anything every call shares: "required"
+    /// with several tools is refused by name, with one tool its call is opened by name.
+    #[test]
+    fn typed_messages_required_with_several_tools_refuses() {
+        let typed = crate::reply::Reply::named("typed_messages").expect("format");
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let required = json!("required");
+        let several = json!([tool("a"), tool("b")]);
+        let error = resolve_tool_policy(Some(&several), Some(&required), None, true, &typed)
+            .err()
+            .expect("several tools cannot be forced");
+        assert!(error.to_string().contains("name one function"), "{error}");
+        let one = json!([tool("a")]);
+        let policy = resolve_tool_policy(Some(&one), Some(&required), None, true, &typed)
+            .expect("one tool is forced by name");
+        assert_eq!(
+            policy.forced_prefix.as_deref(),
+            Some("<|message_model|>a<|content_invoke_tool_json|>{\"name\":\"a\",\"args\":{")
+        );
+    }
+
+    /// The output ceiling these tests resolve against (a 384K-token protocol bound).
+    const CEILING: usize = 393_216;
+
+    /// [resolve_max_tokens_with_ceiling] under [CEILING].
+    fn resolve_max_tokens(
+        primary: Option<usize>,
+        primary_name: &'static str,
+        secondary: Option<usize>,
+        secondary_name: &'static str,
+        spec: ReasoningSpec,
+        prompt_tokens: usize,
+        context_limit: usize,
+    ) -> Result<usize, ApiError> {
+        resolve_max_tokens_with_ceiling(
+            primary,
+            primary_name,
+            secondary,
+            secondary_name,
+            spec,
+            prompt_tokens,
+            context_limit,
+            CEILING,
+        )
+    }
+
+    /// [resolve_max_tokens_for_messages_with_ceiling] under [CEILING].
+    fn resolve_max_tokens_for_messages(
+        primary: Option<usize>,
+        primary_name: &'static str,
+        secondary: Option<usize>,
+        secondary_name: &'static str,
+        spec: ReasoningSpec,
+        prompt_tokens: usize,
+        context_limit: usize,
+    ) -> Result<usize, ApiError> {
+        resolve_max_tokens_for_messages_with_ceiling(
+            primary,
+            primary_name,
+            secondary,
+            secondary_name,
+            spec,
+            prompt_tokens,
+            context_limit,
+            CEILING,
+        )
     }
 
     fn spec(thinking: bool, effort: Option<u8>) -> ReasoningSpec {
@@ -7504,7 +7483,7 @@ mod tests {
             resolve_max_tokens(
                 None,
                 "max_tokens",
-                Some(MODEL_MAX_OUTPUT_TOKENS + 1),
+                Some(CEILING + 1),
                 "max_tokens",
                 spec(true, Some(50)),
                 1,
@@ -7532,14 +7511,14 @@ mod tests {
             resolve_max_tokens_for_messages(
                 None,
                 "max_tokens",
-                Some(MODEL_MAX_OUTPUT_TOKENS + 1),
+                Some(CEILING + 1),
                 "max_tokens",
                 spec(true, Some(50)),
                 10,
                 1_048_576,
             )
             .unwrap(),
-            MODEL_MAX_OUTPUT_TOKENS
+            CEILING
         );
         assert_eq!(
             resolve_max_tokens_for_messages(
@@ -7554,14 +7533,5 @@ mod tests {
             .unwrap(),
             199_000
         );
-    }
-
-    #[test]
-    fn thinking_sampling_follows_the_labelled_v41_policy() {
-        assert_eq!(resolve_sampling(Some(0.6), Some(0.7), true), (1.0, 0.95));
-        assert_eq!(resolve_sampling(None, None, true), (1.0, 1.0));
-        assert_eq!(resolve_sampling(Some(0.0), Some(0.7), true), (0.0, 1.0));
-        assert_eq!(resolve_sampling(Some(1.0), Some(0.7), true), (1.0, 0.95));
-        assert_eq!(resolve_sampling(Some(0.6), Some(0.7), false), (0.6, 0.7));
     }
 }

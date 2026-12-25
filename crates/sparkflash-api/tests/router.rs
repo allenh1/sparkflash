@@ -29,6 +29,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use futures::StreamExt as _;
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
+use sparkflash_api::MockCodec;
 use sparkflash_api::device_chain::ClaimMode;
 use sparkflash_api::device_token::{
     DeviceEndpoint, DeviceToken, DeviceTokenClaim, DeviceTokenRequest, DeviceTokenSource,
@@ -64,11 +65,17 @@ fn engine_with(pieces: &[&str]) -> MockEngine {
 }
 
 fn app() -> Router {
-    router(AppState::new(Arc::new(engine_with(&["Hello", " world"]))).with_fixed_time(FIXED_TIME))
+    router(
+        AppState::new(
+            Arc::new(engine_with(&["Hello", " world"])),
+            Arc::new(MockCodec),
+        )
+        .with_fixed_time(FIXED_TIME),
+    )
 }
 
 fn app_with(engine: MockEngine) -> Router {
-    router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME))
+    router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME))
 }
 
 /// An engine that counts how many times generation was entered.
@@ -162,6 +169,16 @@ impl RecordingRequestEngine {
             inner: MockEngine::new(MODEL),
         }
     }
+
+    /// A recorder whose engine declares it applies min_p (the device path's Gumbel cut).
+    fn applying_min_p() -> Self {
+        let mut engine = Self::new();
+        engine.inner = MockEngine::new(MODEL).with_capabilities(Capabilities {
+            min_p: true,
+            ..Capabilities::ALL
+        });
+        engine
+    }
 }
 
 impl InferenceEngine for RecordingRequestEngine {
@@ -241,9 +258,9 @@ const EXPECTED_STREAM: &str = concat!(
     "\n\n",
     r#"data: {"id":"chatcmpl-dsv41-00000000","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-ai/DeepSeek-V4.1-Flash","choices":[{"index":0,"delta":{"content":" world"},"finish_reason":null}]}"#,
     "\n\n",
-    r#"data: {"id":"chatcmpl-dsv41-00000000","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-ai/DeepSeek-V4.1-Flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"x_deepseek_spark_stats":{"kv_cache":{"total_prompt_tokens":8,"global_kv_cached_tokens":0,"uma_hit_tokens":0,"nvme_restored_tokens":0,"swa_tail_hit":false,"encoder_swa_replay_tokens":0,"uncached_suffix_tokens":8,"decoder_swa_replay_tokens":8},"kv_cache_hit_rate":0.0,"engram_layers":[{"layer_id":1,"lookups_total":0,"tier1_drm_hits":0,"tier2_uma_hits":0,"tier3_nvme_misses":0,"hit_rate":0.0,"mean_prefetch_stall_us":0.0,"mean_gate_alpha":0.0},{"layer_id":14,"lookups_total":0,"tier1_drm_hits":0,"tier2_uma_hits":0,"tier3_nvme_misses":0,"hit_rate":0.0,"mean_prefetch_stall_us":0.0,"mean_gate_alpha":0.0}],"dspark_speculative":{"target_verify_steps":0,"draft_tokens_proposed":0,"draft_tokens_confidence_gated":0,"draft_tokens_accepted":0,"mean_tokens_per_verify_step":0.0,"acceptance_rate":0.0},"transport":{"fabric_mode":"","rocenante_oneshot_calls":0,"nccl_ring_calls":0,"rail0_rocep1s0f0_mb":0.0,"rail1_rocep2p1s0f0_mb":0.0,"l2_weight_prefetch_overlaps":0},"timing":{"ttft_ms":0.0,"prefill_tok_per_s":0.0,"decode_tok_per_s":0.0,"min_rank_uma_free_gib":0.0}}}"#,
+    r#"data: {"id":"chatcmpl-dsv41-00000000","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-ai/DeepSeek-V4.1-Flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"x_deepseek_spark_stats":{"kv_cache":{"total_prompt_tokens":21,"global_kv_cached_tokens":0,"uma_hit_tokens":0,"nvme_restored_tokens":0,"swa_tail_hit":false,"encoder_swa_replay_tokens":0,"uncached_suffix_tokens":21,"decoder_swa_replay_tokens":21},"kv_cache_hit_rate":0.0,"engram_layers":[{"layer_id":1,"lookups_total":0,"tier1_drm_hits":0,"tier2_uma_hits":0,"tier3_nvme_misses":0,"hit_rate":0.0,"mean_prefetch_stall_us":0.0,"mean_gate_alpha":0.0},{"layer_id":14,"lookups_total":0,"tier1_drm_hits":0,"tier2_uma_hits":0,"tier3_nvme_misses":0,"hit_rate":0.0,"mean_prefetch_stall_us":0.0,"mean_gate_alpha":0.0}],"dspark_speculative":{"target_verify_steps":0,"draft_tokens_proposed":0,"draft_tokens_confidence_gated":0,"draft_tokens_accepted":0,"mean_tokens_per_verify_step":0.0,"acceptance_rate":0.0},"transport":{"fabric_mode":"","rocenante_oneshot_calls":0,"nccl_ring_calls":0,"rail0_rocep1s0f0_mb":0.0,"rail1_rocep2p1s0f0_mb":0.0,"l2_weight_prefetch_overlaps":0},"timing":{"ttft_ms":0.0,"prefill_tok_per_s":0.0,"decode_tok_per_s":0.0,"min_rank_uma_free_gib":0.0}}}"#,
     "\n\n",
-    r#"data: {"id":"chatcmpl-dsv41-00000000","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-ai/DeepSeek-V4.1-Flash","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":0,"uma_cached_tokens":0,"nvme_cached_tokens":0,"image_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":8}}"#,
+    r#"data: {"id":"chatcmpl-dsv41-00000000","object":"chat.completion.chunk","created":1700000000,"model":"deepseek-ai/DeepSeek-V4.1-Flash","choices":[],"usage":{"prompt_tokens":21,"completion_tokens":2,"total_tokens":23,"prompt_tokens_details":{"cached_tokens":0,"uma_cached_tokens":0,"nvme_cached_tokens":0,"image_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0},"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":21}}"#,
     "\n\n",
     r#"data: [DONE]"#,
     "\n\n",
@@ -270,7 +287,7 @@ async fn an_idle_stream_is_kept_alive_with_comment_frames() {
     // Every event after the first waits 20 ms; a 5 ms keep-alive interval therefore has to fill
     // each engine gap with a comment frame.
     let engine = engine_with(&["Hello", " world"]).with_delay(Duration::from_millis(20));
-    let state = AppState::new(Arc::new(engine))
+    let state = AppState::new(Arc::new(engine), Arc::new(MockCodec))
         .with_fixed_time(FIXED_TIME)
         .with_sse_keep_alive(Some(Duration::from_millis(5)));
     let mut body = chat_body("hi");
@@ -306,7 +323,7 @@ async fn an_idle_stream_is_kept_alive_with_comment_frames() {
 #[tokio::test]
 async fn the_keep_alive_frames_can_be_turned_off() {
     let engine = engine_with(&["Hello", " world"]).with_delay(Duration::from_millis(20));
-    let state = AppState::new(Arc::new(engine))
+    let state = AppState::new(Arc::new(engine), Arc::new(MockCodec))
         .with_fixed_time(FIXED_TIME)
         .with_sse_keep_alive(None);
     let mut body = chat_body("hi");
@@ -376,26 +393,30 @@ async fn non_streaming_chat_completion_round_trip() {
     assert_eq!(body["choices"][0]["message"]["role"], "assistant");
     assert_eq!(body["choices"][0]["message"]["content"], "Hello world");
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
-    assert_eq!(body["usage"]["prompt_tokens"], 8);
+    assert_eq!(body["usage"]["prompt_tokens"], 21);
     assert_eq!(body["usage"]["completion_tokens"], 2);
-    assert_eq!(body["usage"]["total_tokens"], 10);
+    assert_eq!(body["usage"]["total_tokens"], 23);
     assert_eq!(body["usage"]["prompt_tokens_details"]["image_tokens"], 0);
     let stats = &body["x_deepseek_spark_stats"];
-    assert_eq!(stats["kv_cache"]["total_prompt_tokens"], 8);
-    assert_eq!(stats["kv_cache"]["uncached_suffix_tokens"], 8);
+    assert_eq!(stats["kv_cache"]["total_prompt_tokens"], 21);
+    assert_eq!(stats["kv_cache"]["uncached_suffix_tokens"], 21);
     assert_eq!(stats["engram_layers"].as_array().expect("layers").len(), 2);
 }
 
 #[tokio::test]
 async fn a_whole_context_prompt_fits_the_body_limit_and_a_larger_body_is_refused() {
-    // A whole-context prompt is several MB of JSON, past axum's 2 MB extractor default (this one is
-    // 3 MB and, by the mock's count, within the 1M-token context).
-    let long = "Record 1: item 7919 weighs 104 grams.\n".repeat(80_000);
-    let (status, _, bytes) = send(
-        app(),
-        json_request("/v1/chat/completions", &chat_body(&long)),
-    )
-    .await;
+    // A whole-context prompt is several MB of JSON, past axum's 2 MB extractor default. The body
+    // here is 3 MB of JSON whitespace around a short chat, so the mock codec's byte count stays
+    // within the context and only the body limit is under test.
+    let mut body = serde_json::to_vec(&chat_body("Hi")).expect("json body");
+    body.splice(1..1, std::iter::repeat_n(b' ', 3_000_000));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("request");
+    let (status, _, bytes) = send(app(), request).await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -499,7 +520,8 @@ async fn thinking_flags_are_accepted_and_validated() {
 async fn an_image_request_is_refused_with_the_missing_capability_and_never_reaches_the_engine() {
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     // Two shapes for the same route. The second is the regression: an Anthropic image block sent to
     // the chat route used to deserialise to `ContentPart::Other`, be dropped, and reach generation
     // with no image - HTTP 200 from the text tokens alone (critic finding on 8a1b99b).
@@ -532,8 +554,8 @@ async fn an_image_request_is_refused_with_the_missing_capability_and_never_reach
         let message = error["error"]["message"].as_str().expect("message");
         assert!(message.contains("vision"), "names the channel: {message}");
         assert!(
-            message.contains("263"),
-            "names the unwired tensors: {message}"
+            message.contains("no vision tower"),
+            "names the missing tower: {message}"
         );
     }
     assert_eq!(
@@ -547,7 +569,8 @@ async fn an_image_request_is_refused_with_the_missing_capability_and_never_reach
 async fn a_nested_responses_image_cannot_bypass_the_refusal() {
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let body = json!({
         "model": MODEL,
         "input": [{
@@ -574,11 +597,12 @@ async fn the_documented_screenshot_shapes_are_refused_without_entering_the_engin
     // Review round 3: the canonical OpenAI computer_call_output nests its image under output as
     // an object, not an array of content parts, and the documented screenshot type is
     // computer_screenshot; a file-reference screenshot has no URL at all. Each shape used to reach
-    // generation with no ImagePart recorded. The structural detector in prompt.rs refuses all of
+    // generation with no ImagePart recorded. The structural detector in image_carrier.rs refuses all of
     // them, plus a case-variant type and a carrier at an arbitrary depth.
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let bodies = [
         // The documented object output.
         json!({
@@ -645,8 +669,8 @@ async fn the_documented_screenshot_shapes_are_refused_without_entering_the_engin
         assert_eq!(error["error"]["param"], Value::Null, "body: {body}");
         let message = error["error"]["message"].as_str().expect("message");
         assert!(
-            message.contains("vision") && message.contains("263"),
-            "names the channel and the tensors: {message}"
+            message.contains("vision") && message.contains("no vision tower"),
+            "names the channel and the missing tower: {message}"
         );
     }
     assert_eq!(
@@ -662,7 +686,8 @@ async fn every_route_refuses_an_untyped_image_carrier_with_the_same_typed_error(
     // carrier the typed parsers missed is refused on all four routes with the capability error.
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let bodies = [
         (
             "/v1/chat/completions",
@@ -717,7 +742,7 @@ async fn every_route_refuses_an_untyped_image_carrier_with_the_same_typed_error(
 #[tokio::test]
 async fn a_text_only_body_that_mentions_images_is_still_served() {
     // The detector looks for carriers, not words: prose about an image, and even a data: URL in a
-    // text field, is text (D27's fail-open rule for genuinely non-image content).
+    // text field, is text (the fail-open rule for genuinely non-image content).
     let body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": [{
@@ -734,9 +759,51 @@ async fn a_text_only_body_that_mentions_images_is_still_served() {
 }
 
 #[tokio::test]
-async fn a_non_image_unknown_chat_part_is_still_accepted_and_ignored() {
-    // The ContentPart::Other catch-all stays fail-open for genuinely non-image parts (D27): an
-    // audio part must not be mistaken for an image, so this request is served rather than refused.
+async fn an_audio_or_video_part_is_refused_by_name_on_every_route() {
+    // The engine serves text and images: a video or audio part is refused by its type and path
+    // (doc 11 V2) rather than answered from the text beside it.
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}});
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"}, audio.clone(),
+            ]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": MODEL, "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "hi"}, {"type": "input_video"},
+            ]}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"}, {"type": "audio"},
+            ]}]}),
+        ),
+    ] {
+        let (status, _, bytes) = send(app(), json_request(path, &body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        let error = body_json(&bytes);
+        let message = error["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            ["input_audio", "input_video", "\"audio\""]
+                .iter()
+                .any(|part| message.contains(part)),
+            "{path}: {message}"
+        );
+        assert!(message.contains("content[1]"), "{path}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn the_media_opt_out_serves_the_rest_of_the_request() {
+    // SPARKFLASH_IGNORE_UNAPPLIED_OPTIONS=1 installs the ignoring policy: the part is removed
+    // and the text is served.
     let body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": [
@@ -744,8 +811,35 @@ async fn a_non_image_unknown_chat_part_is_still_accepted_and_ignored() {
             {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
         ]}],
     });
+    let app = router(
+        AppState::new(
+            Arc::new(engine_with(&["Hello", " world"])),
+            Arc::new(MockCodec),
+        )
+        .with_fixed_time(FIXED_TIME)
+        .with_media(sparkflash_api::media::MediaPolicy::ignoring()),
+    );
+    let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body_json(&bytes)["choices"][0]["message"]["content"],
+        "Hello world"
+    );
+}
+
+#[tokio::test]
+async fn a_non_media_unknown_chat_part_is_still_accepted_and_ignored() {
+    // The ContentPart::Other catch-all stays fail-open for a part that is neither an image nor
+    // a medium the router refuses.
+    let body = json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"},
+            {"type": "x_annotation", "x_annotation": {"note": "client metadata"}},
+        ]}],
+    });
     let (status, _, bytes) = send(app(), json_request("/v1/chat/completions", &body)).await;
-    assert_eq!(status, StatusCode::OK, "a non-image part is not refused");
+    assert_eq!(status, StatusCode::OK, "a non-media part is not refused");
     assert_eq!(
         body_json(&bytes)["choices"][0]["message"]["content"],
         "Hello world"
@@ -755,7 +849,7 @@ async fn a_non_image_unknown_chat_part_is_still_accepted_and_ignored() {
 #[tokio::test]
 async fn every_route_refuses_an_image_request_with_the_same_typed_error() {
     // The image can arrive as a chat content part, an Anthropic image block on the chat route, a
-    // completion prompt tag, a Responses input_image or an Anthropic image block. Each route must
+    // completion body carrier, a Responses input_image or an Anthropic image block. Each route must
     // refuse it at the same seam, with the same typed error, before generation - otherwise one of
     // them would silently fall back to text.
     let bodies = [
@@ -781,7 +875,7 @@ async fn every_route_refuses_an_image_request_with_the_same_typed_error() {
         ),
         (
             "/v1/completions",
-            json!({"model": MODEL, "prompt": "look <image>AAAA</image>"}),
+            json!({"model": MODEL, "prompt": "look", "image_url": "data:image/png;base64,aGVsbG8="}),
         ),
         (
             "/v1/responses",
@@ -843,7 +937,17 @@ async fn malformed_image_data_url_is_a_400() {
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,!!!!"}},
         ]}],
     });
-    let (status, _, bytes) = send(app(), json_request("/v1/chat/completions", &body)).await;
+    // An engine that serves vision reads the part, so the malformed URL is the refusal; a
+    // text-only engine refuses any image before reading it.
+    let vision = engine_with(&["Hello"]).with_capabilities(sparkflash_api::engine::Capabilities {
+        vision: true,
+        ..sparkflash_api::engine::Capabilities::ALL
+    });
+    let (status, _, bytes) = send(
+        app_with(vision),
+        json_request("/v1/chat/completions", &body),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error = body_json(&bytes);
     assert_eq!(error["error"]["code"], 400);
@@ -1064,7 +1168,7 @@ async fn models_reports_the_settings_with_their_defaults_and_help() {
 
     // With the process's own knobs resolved, every one carries its value, the default it may
     // have departed from, and the sentence that says what moving it costs.
-    let state = AppState::new(Arc::new(MockEngine::new(MODEL)))
+    let state = AppState::new(Arc::new(MockEngine::new(MODEL)), Arc::new(MockCodec))
         .with_fixed_time(FIXED_TIME)
         .with_settings(sparkflash_model::settings::resolve(&Default::default()));
     let (status, _, bytes) = send(router(state), get_request("/v1/models")).await;
@@ -1095,10 +1199,8 @@ async fn models_round_trip() {
     let body = body_json(&bytes);
     assert_eq!(body["object"], "list");
     assert_eq!(body["data"][0]["id"], MODEL);
-    assert_eq!(
-        body["data"][0]["context_length"],
-        sparkflash_api::engine::max_seq_len()
-    );
+    let state = AppState::new(Arc::new(MockEngine::new(MODEL)), Arc::new(MockCodec));
+    assert_eq!(body["data"][0]["context_length"], state.max_seq_len());
     assert_eq!(
         body["data"][0]["capabilities"]["reasoning_effort"]["max"],
         100
@@ -1137,7 +1239,7 @@ async fn models_reports_the_engines_own_capabilities() {
 
     // And an engine that declares every text channel is advertised with every text channel.
     // `Capabilities::ALL` leaves vision out, so it does not advertise multimodal/image_url: only an
-    // engine with the vision tower loaded declares that (D59; tests/vision_chat.rs).
+    // engine with the vision tower loaded declares that (D59: the vision path; tests/vision_chat.rs).
     let seeing = MockEngine::new(MODEL).with_capabilities(Capabilities::ALL);
     assert_eq!(seeing.capabilities(), Capabilities::ALL);
     let (status, _, bytes) = send(app_with(seeing), get_request("/v1/models")).await;
@@ -1166,11 +1268,12 @@ async fn models_reports_the_engines_own_capabilities() {
 #[tokio::test]
 async fn models_card_reports_the_served_checkpoint_rather_than_the_requested_id() {
     // A finetune served under the released model's id would otherwise be indistinguishable from
-    // the released weights (DECISIONS.md D38): `root` names the checkpoint that answered.
+    // the released weights (D38: vLLM parity only on the same weights): `root` names the checkpoint that answered.
     let checkpoint = "/models/models--example--DeepSeek-V4.1-Flash-finetune/snapshots/0000";
-    let state = AppState::new(Arc::new(
-        MockEngine::new(MODEL).with_capabilities(Capabilities::ALL),
-    ))
+    let state = AppState::new(
+        Arc::new(MockEngine::new(MODEL).with_capabilities(Capabilities::ALL)),
+        Arc::new(MockCodec),
+    )
     .with_fixed_time(FIXED_TIME)
     .with_served_checkpoint(Some(checkpoint.to_owned()))
     .with_build_id(Some("03317f96".to_owned()));
@@ -1204,9 +1307,12 @@ async fn a_model_id_carries_a_context_suffix_and_a_configured_alias() {
     // spelling unchanged; the suffix decorates the id rather than replacing it. A client
     // configured for another provider also sends its own model name, which an alias covers.
     let aliased = router(
-        AppState::new(Arc::new(engine_with(&["Hello", " world"])))
-            .with_fixed_time(FIXED_TIME)
-            .with_model_aliases(["deepseek-flash"]),
+        AppState::new(
+            Arc::new(engine_with(&["Hello", " world"])),
+            Arc::new(MockCodec),
+        )
+        .with_fixed_time(FIXED_TIME)
+        .with_model_aliases(["deepseek-flash"]),
     );
     for model in ["deepseek-flash", "deepseek-flash[1m]", "DEEPSEEK-FLASH[1m]"] {
         let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
@@ -1226,6 +1332,12 @@ async fn a_model_id_carries_a_context_suffix_and_a_configured_alias() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _, bytes) = send(aliased.clone(), get_request("/v1/models")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body_json(&bytes)["data"][0]["aliases"],
+        json!(["deepseek-flash"])
+    );
     // The served id keeps its own suffix handling without an alias.
     let body =
         json!({"model": format!("{MODEL}[1m]"), "messages": [{"role": "user", "content": "hi"}]});
@@ -1376,7 +1488,7 @@ async fn streaming_chat_request_is_counted_in_metrics() {
     assert_eq!(status, StatusCode::OK);
     let text = String::from_utf8(metrics).expect("utf8");
     assert!(text.contains("sparkflash_requests_total 1"), "{text}");
-    assert!(text.contains("sparkflash_prompt_tokens_total 8"), "{text}");
+    assert!(text.contains("sparkflash_prompt_tokens_total 21"), "{text}");
 }
 
 #[tokio::test]
@@ -1627,7 +1739,8 @@ async fn five_independent_bypass_attacks_are_all_refused() {
     // five shapes exhaust the space.
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
 
     // 1. A carrier four containers deep, under an item type that does not exist.
     let nested = json!({
@@ -1700,7 +1813,8 @@ async fn schema_name_maps_do_not_trip_the_refusal_but_data_carriers_still_do() {
     // that carries image_url - is still refused fail-closed with generate not entered.
     let engine = RecordingMockEngine::new();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
 
     let tool_schema = json!({
         "model": MODEL,
@@ -1840,7 +1954,9 @@ async fn schema_name_maps_do_not_trip_the_refusal_but_data_carriers_still_do() {
     ] {
         let engine2 = RecordingEngine::default();
         let calls2 = Arc::clone(&engine2.calls);
-        let app2 = router(AppState::new(Arc::new(engine2)).with_fixed_time(FIXED_TIME));
+        let app2 = router(
+            AppState::new(Arc::new(engine2), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME),
+        );
         let (status, _, bytes) = send(app2, json_request("/v1/chat/completions", &body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert_eq!(
@@ -2331,7 +2447,7 @@ async fn an_unstated_vocabulary_cannot_serve_the_whole_vocabulary() {
 #[tokio::test]
 async fn the_logprob_cap_can_be_lifted_like_max_logprobs() {
     let app = router(
-        AppState::new(Arc::new(logprob_engine()))
+        AppState::new(Arc::new(logprob_engine()), Arc::new(MockCodec))
             .with_fixed_time(FIXED_TIME)
             .with_max_logprobs(usize::MAX),
     );
@@ -2430,7 +2546,8 @@ async fn readyz_reports_serving_then_draining_while_health_stays_up() {
     // drain starts, while liveness (/health) stays 200 because the process still finishes its
     // in-flight requests. The route is public (a probe has no bearer key) and answers from a flag,
     // never from the engine.
-    let state = AppState::new(Arc::new(engine_with(&["Hello"]))).with_fixed_time(FIXED_TIME);
+    let state = AppState::new(Arc::new(engine_with(&["Hello"])), Arc::new(MockCodec))
+        .with_fixed_time(FIXED_TIME);
     let app = router(state.clone());
     let (status, _, bytes) = send(app.clone(), get_request("/readyz")).await;
     assert_eq!(status, StatusCode::OK, "serving before the drain signal");
@@ -2458,8 +2575,11 @@ async fn an_engine_that_cannot_serve_turns_health_and_readyz_503_with_its_reason
     // A loop that failed or stopped making progress is the death vLLM's probe reports as a 503:
     // both probes say so, with the engine's reason, and the scraper keeps working.
     let reason = "the device loop has made no progress for 130 s";
-    let state = AppState::new(Arc::new(engine_with(&["Hello"]).with_unhealthy(reason)))
-        .with_fixed_time(FIXED_TIME);
+    let state = AppState::new(
+        Arc::new(engine_with(&["Hello"]).with_unhealthy(reason)),
+        Arc::new(MockCodec),
+    )
+    .with_fixed_time(FIXED_TIME);
     let app = router(state);
     for uri in ["/health", "/readyz"] {
         let (status, headers, bytes) = send(app.clone(), get_request(uri)).await;
@@ -2573,7 +2693,8 @@ async fn top_p_zero_is_accepted_as_the_documented_extension() {
 async fn sampling_parameters_reach_the_engine_request() {
     let engine = RecordingRequestEngine::new();
     let requests = engine.requests.clone();
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let body = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": "hi"}],
@@ -2610,12 +2731,184 @@ async fn sampling_parameters_reach_the_engine_request() {
     );
 }
 
+/// A thinking request takes the served card's recipe only when the installed policy states one
+/// (doc 11 G3): DeepSeek's raises (0.6, 0.7) to (1.0, 0.95); a model without one is served as
+/// named.
+#[tokio::test]
+async fn the_recipe_comes_from_the_installed_policy() {
+    let recipe = sparkflash_model::SamplingPolicy {
+        stated: sparkflash_model::StatedSampling::default(),
+        thinking: Some(sparkflash_model::ThinkingRecipe {
+            temperature: 1.0,
+            top_p_floor: 0.95,
+            honour_greedy: true,
+        }),
+    };
+    for (policy, expected) in [
+        (recipe, (1.0, 0.95)),
+        (sparkflash_model::SamplingPolicy::default(), (0.6, 0.7)),
+    ] {
+        let engine = RecordingRequestEngine::new();
+        let requests = engine.requests.clone();
+        let app = router(
+            AppState::new(Arc::new(engine), Arc::new(MockCodec))
+                .with_fixed_time(FIXED_TIME)
+                .with_sampling(Arc::new(policy)),
+        );
+        let body = json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 4,
+            "temperature": 0.6,
+            "top_p": 0.7,
+            "enable_thinking": true
+        });
+        let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let recorded = requests.lock().expect("the recorder is not poisoned");
+        assert!(recorded[0].thinking, "the request asked for thinking");
+        assert_eq!((recorded[0].temperature, recorded[0].top_p), expected);
+    }
+}
+
+/// A checkpoint's stated defaults fill the members a request leaves out, on every endpoint that
+/// samples (the request, then generation_config, then DeepSeek's defaults, D174), and a named member still wins.
+#[tokio::test]
+async fn stated_defaults_fill_unnamed_members_on_every_endpoint() {
+    let policy = Arc::new(sparkflash_model::SamplingPolicy {
+        stated: sparkflash_model::StatedSampling {
+            top_p: Some(0.95),
+            top_k: Some(20),
+            ..sparkflash_model::StatedSampling::default()
+        },
+        thinking: None,
+    });
+    let chat =
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4});
+    let completions = json!({"model": MODEL, "prompt": "hi", "max_tokens": 4});
+    let responses = json!({"model": MODEL, "input": "hi", "max_output_tokens": 4});
+    let messages =
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4});
+    for (path, body) in [
+        ("/v1/chat/completions", chat.clone()),
+        ("/v1/completions", completions),
+        ("/v1/responses", responses),
+        ("/v1/messages", messages),
+    ] {
+        let engine = RecordingRequestEngine::new();
+        let requests = engine.requests.clone();
+        let app = router(
+            AppState::new(Arc::new(engine), Arc::new(MockCodec))
+                .with_fixed_time(FIXED_TIME)
+                .with_sampling(Arc::clone(&policy)),
+        );
+        let (status, _, bytes) = send(app, json_request(path, &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let recorded = requests.lock().expect("the recorder is not poisoned");
+        assert_eq!(
+            (
+                recorded[0].temperature,
+                recorded[0].top_p,
+                recorded[0].top_k
+            ),
+            (1.0, 0.95, 20),
+            "{path}"
+        );
+    }
+    let engine = RecordingRequestEngine::new();
+    let requests = engine.requests.clone();
+    let app = router(
+        AppState::new(Arc::new(engine), Arc::new(MockCodec))
+            .with_fixed_time(FIXED_TIME)
+            .with_sampling(policy),
+    );
+    let mut named = chat;
+    named["top_p"] = json!(0.5);
+    let (status, _, _) = send(app, json_request("/v1/chat/completions", &named)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        requests
+            .lock()
+            .expect("the recorder")
+            .first()
+            .map(|r| r.top_p),
+        Some(0.5)
+    );
+}
+
+/// An engine that declares min_p receives the request's value on chat and completions, and a
+/// stated default fills a request that names none (D193: vLLM v1's min_p order).
+#[tokio::test]
+async fn min_p_reaches_an_engine_that_applies_it() {
+    let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 4, "min_p": 0.05});
+    let completions = json!({"model": MODEL, "prompt": "hi", "max_tokens": 4, "min_p": 0.05});
+    for (path, body) in [
+        ("/v1/chat/completions", chat.clone()),
+        ("/v1/completions", completions),
+    ] {
+        let engine = RecordingRequestEngine::applying_min_p();
+        let requests = engine.requests.clone();
+        let served = router(
+            AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME),
+        );
+        let (status, _, bytes) = send(served, json_request(path, &body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            requests.lock().expect("the recorder")[0].min_p,
+            0.05,
+            "{path}"
+        );
+    }
+    let policy = Arc::new(sparkflash_model::SamplingPolicy {
+        stated: sparkflash_model::StatedSampling {
+            min_p: Some(0.1),
+            ..sparkflash_model::StatedSampling::default()
+        },
+        thinking: None,
+    });
+    let mut unnamed = chat;
+    unnamed.as_object_mut().expect("an object").remove("min_p");
+    let engine = RecordingRequestEngine::applying_min_p();
+    let requests = engine.requests.clone();
+    let served = router(
+        AppState::new(Arc::new(engine), Arc::new(MockCodec))
+            .with_fixed_time(FIXED_TIME)
+            .with_sampling(policy),
+    );
+    let (status, _, _) = send(served, json_request("/v1/chat/completions", &unnamed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(requests.lock().expect("the recorder")[0].min_p, 0.1);
+    // An engine without the capability still refuses a named min_p, typed.
+    let mut body = chat_body("hi");
+    body["min_p"] = json!(0.05);
+    let (status, _, bytes) = send(app(), json_request("/v1/chat/completions", &body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(&bytes)["error"]["param"], "min_p");
+}
+
 /// The completions endpoint maps and validates the same five sampling parameters.
 #[tokio::test]
 async fn completions_sampling_parameters_reach_the_engine_request() {
     let engine = RecordingRequestEngine::new();
     let requests = engine.requests.clone();
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let body = json!({
         "model": MODEL,
         "prompt": "hi",
@@ -2648,7 +2941,10 @@ async fn completions_sampling_parameters_reach_the_engine_request() {
 
     // The same endpoint refuses an out-of-range value with the vLLM message.
     let (status, _, bytes) = send(
-        router(AppState::new(Arc::new(RecordingRequestEngine::new())).with_fixed_time(FIXED_TIME)),
+        router(
+            AppState::new(Arc::new(RecordingRequestEngine::new()), Arc::new(MockCodec))
+                .with_fixed_time(FIXED_TIME),
+        ),
         json_request(
             "/v1/completions",
             &json!({"model": MODEL, "prompt": "hi", "top_k": -3}),
@@ -3086,7 +3382,7 @@ async fn streamed_dsml_tool_call_fragments_survive_keep_alive_comments() {
     let answer = dsml_stream_answer();
     let pieces = chunked(&answer, 9);
     let engine = engine_with(&stream_pieces(&pieces)).with_delay(Duration::from_millis(20));
-    let state = AppState::new(Arc::new(engine))
+    let state = AppState::new(Arc::new(engine), Arc::new(MockCodec))
         .with_fixed_time(FIXED_TIME)
         .with_sse_keep_alive(Some(Duration::from_millis(5)));
     let (status, _, bytes) = send(
@@ -3201,9 +3497,12 @@ impl InferenceEngine for SharedSamplingEngine {
 
 fn keyed_app(key: &str) -> Router {
     router(
-        AppState::new(Arc::new(engine_with(&["Hello", " world"])))
-            .with_fixed_time(FIXED_TIME)
-            .with_api_key(Some(key.to_owned())),
+        AppState::new(
+            Arc::new(engine_with(&["Hello", " world"])),
+            Arc::new(MockCodec),
+        )
+        .with_fixed_time(FIXED_TIME)
+        .with_api_key(Some(key.to_owned())),
     )
 }
 
@@ -3275,7 +3574,8 @@ async fn chat_n_two_choices_buffered_counts_the_prompt_once() {
 async fn chat_n_choices_carry_per_choice_ids_and_seeds() {
     let engine = RecordingRequestEngine::new();
     let requests = Arc::clone(&engine.requests);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let mut body = chat_body("hi");
     body["n"] = json!(3);
     body["seed"] = json!(7);
@@ -3302,7 +3602,8 @@ async fn chat_n_choices_carry_per_choice_ids_and_seeds() {
     // n == 1 keeps the response id and the request's own seed, byte-compatible with pre-task-20.
     let single = RecordingRequestEngine::new();
     let single_requests = Arc::clone(&single.requests);
-    let app = router(AppState::new(Arc::new(single)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(single), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let mut body = chat_body("hi");
     body["seed"] = json!(11);
     let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
@@ -3358,7 +3659,7 @@ impl InferenceEngine for SeedEchoEngine {
 }
 
 fn seed_echo_app(start: u64) -> Router {
-    let state = AppState::new(Arc::new(SeedEchoEngine::new()))
+    let state = AppState::new(Arc::new(SeedEchoEngine::new()), Arc::new(MockCodec))
         .with_fixed_time(FIXED_TIME)
         .with_choice_seeds(Arc::new(SequentialChoiceSeeds::starting_at(start)));
     router(state)
@@ -3531,7 +3832,8 @@ async fn seeded_n_choices_stay_reproducible_and_distinct() {
 async fn chat_n_zero_is_refused_before_generation() {
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let mut body = chat_body("hi");
     body["n"] = json!(0);
     let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
@@ -3556,7 +3858,8 @@ async fn chat_n_above_one_is_refused_on_an_engine_with_shared_sampling() {
         inner: MockEngine::new(MODEL),
     };
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let mut body = chat_body("hi");
     body["n"] = json!(2);
     let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
@@ -3760,7 +4063,8 @@ async fn completions_n_two_streams_choices_and_one_prompt_usage() {
 async fn completions_n_zero_is_refused_before_generation() {
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let body = json!({"model": MODEL, "prompt": "aa", "n": 0});
     let (status, _, bytes) = send(app, json_request("/v1/completions", &body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -3795,7 +4099,9 @@ async fn response_format_text_is_a_no_op_and_json_modes_are_refused_typed() {
         body["response_format"] = response_format.clone();
         let engine = RecordingEngine::default();
         let calls = Arc::clone(&engine.calls);
-        let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+        let app = router(
+            AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME),
+        );
         let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{}", response_format);
         let error = body_json(&bytes);
@@ -3820,7 +4126,8 @@ async fn response_format_text_is_a_no_op_and_json_modes_are_refused_typed() {
 async fn response_format_malformed_json_schema_is_an_invalid_body() {
     let engine = RecordingEngine::default();
     let calls = Arc::clone(&engine.calls);
-    let app = router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME));
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::new(MockCodec)).with_fixed_time(FIXED_TIME));
     let mut body = chat_body("hi");
     body["response_format"] = json!({"type": "json_schema"});
     let (status, _, bytes) = send(app, json_request("/v1/chat/completions", &body)).await;
@@ -3964,7 +4271,7 @@ fn device_app(claimed: bool) -> (Router, Arc<AtomicUsize>, Arc<AtomicUsize>, Dev
     let source_calls = source.calls();
     let last = Arc::clone(&source.last);
     let app = router(
-        AppState::new(Arc::new(engine))
+        AppState::new(Arc::new(engine), Arc::new(MockCodec))
             .with_fixed_time(FIXED_TIME)
             .with_device_token_source(Some(source)),
     );
@@ -4102,7 +4409,11 @@ async fn device_claimed_chat_serves_the_envelope_body() {
         .clone()
         .expect("device source was called");
     assert_eq!(captured.endpoint, DeviceEndpoint::ChatCompletions);
-    assert_eq!(captured.prompt_token_ids, None);
+    // The served codec always renders the prompt, so the source is handed its ids.
+    assert_eq!(
+        captured.prompt_token_ids,
+        sparkflash_model::PromptCodec::encode_chat(&MockCodec, &chat_body("hi")).ok()
+    );
 }
 
 #[tokio::test]
@@ -4112,15 +4423,14 @@ async fn device_claimed_chat_with_tokenizer_seam_captures_prompt_token_ids() {
     let source = Arc::new(TestDeviceTokenSource::new(true));
     let last = Arc::clone(&source.last);
     let seam = Arc::new(
-        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(
-            &sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path(),
+        sparkflash_engine::encoding::TokenizerSeam::from_path(
+            &sparkflash_engine::encoding::reference_tokenizer_path(),
         )
         .expect("load reference tokenizer seam"),
     );
     let app = router(
-        AppState::new(Arc::new(engine))
+        AppState::new(Arc::new(engine), seam)
             .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(seam)
             .with_device_token_source(Some(source)),
     );
     let (status, _headers, bytes) =
@@ -4151,16 +4461,13 @@ async fn responses_and_messages_tokenize_with_the_checkpoint_tokenizer() {
     let engine = RecordingRequestEngine::new();
     let requests = Arc::clone(&engine.requests);
     let seam: Arc<dyn sparkflash_model::PromptCodec> = Arc::new(
-        sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(
-            &sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path(),
+        sparkflash_engine::encoding::TokenizerSeam::from_path(
+            &sparkflash_engine::encoding::reference_tokenizer_path(),
         )
         .expect("load reference tokenizer seam"),
     );
-    let app = router(
-        AppState::new(Arc::new(engine))
-            .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(Arc::clone(&seam)),
-    );
+    let app =
+        router(AppState::new(Arc::new(engine), Arc::clone(&seam)).with_fixed_time(FIXED_TIME));
     let bodies = [
         (
             "/v1/responses",
@@ -4311,9 +4618,12 @@ fn request_with_origin(uri: &str, body: &Value, origin: &str) -> Request<Body> {
 
 fn app_with_key() -> Router {
     router(
-        AppState::new(Arc::new(engine_with(&["Hello", " world"])))
-            .with_fixed_time(FIXED_TIME)
-            .with_api_key(Some("s3cret".to_owned())),
+        AppState::new(
+            Arc::new(engine_with(&["Hello", " world"])),
+            Arc::new(MockCodec),
+        )
+        .with_fixed_time(FIXED_TIME)
+        .with_api_key(Some("s3cret".to_owned())),
     )
 }
 
@@ -4379,7 +4689,7 @@ async fn cors_preflight_is_answered_before_the_bearer_middleware() {
 async fn a_cors_origin_list_echoes_only_the_allowed_origin() {
     let app = || {
         router(
-            AppState::new(Arc::new(engine_with(&["Hello"])))
+            AppState::new(Arc::new(engine_with(&["Hello"])), Arc::new(MockCodec))
                 .with_fixed_time(FIXED_TIME)
                 .with_cors(Some(CorsConfig::allow_list(vec![
                     "https://allowed.example".to_owned(),
@@ -4421,7 +4731,7 @@ async fn a_cors_origin_list_echoes_only_the_allowed_origin() {
 #[tokio::test]
 async fn cors_can_be_turned_off_for_a_proxy_owned_policy() {
     let app = router(
-        AppState::new(Arc::new(engine_with(&["Hello"])))
+        AppState::new(Arc::new(engine_with(&["Hello"])), Arc::new(MockCodec))
             .with_fixed_time(FIXED_TIME)
             .with_cors(None),
     );
@@ -4697,7 +5007,7 @@ async fn continuous_usage_stats_put_the_running_usage_on_every_chunk() {
         frames.iter().all(|frame| frame["usage"].is_object()),
         "every chunk carries usage: {frames:?}"
     );
-    assert_eq!(frames[0]["usage"]["prompt_tokens"], 8);
+    assert_eq!(frames[0]["usage"]["prompt_tokens"], 21);
     assert_eq!(frames[0]["usage"]["completion_tokens"], 0);
     // The choice chunks grow the completion count; the final choices=[] chunk repeats the total.
     let completions: Vec<u64> = frames
@@ -4711,7 +5021,7 @@ async fn continuous_usage_stats_put_the_running_usage_on_every_chunk() {
         "the engine's total closes the stream"
     );
     assert!(completions.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert_eq!(frames[frames.len() - 1]["usage"]["total_tokens"], 10);
+    assert_eq!(frames[frames.len() - 1]["usage"]["total_tokens"], 23);
 }
 
 #[tokio::test]

@@ -53,14 +53,16 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sparkflash_comm::control::Tp4ControlHub;
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
+use sparkflash_model::state::{Resumed, StateImage, StateStore, state_ids};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
 use crate::group::{GroupWire, TickGroup, watched_hub};
+use crate::keep::{BUSY_BUDGET, IDLE_BUDGET, Keep, KeepCounts, SlotSource, worth_taking};
 use crate::ledger::{Ledger, Mode, Strategy};
 use crate::runtime::Part;
 use crate::runtime::{Runtime, RuntimeSlot, StepMode};
@@ -252,6 +254,12 @@ struct Request {
     done: bool,
     /// The request's sampler, applied to the sequence when its prompt is started.
     sampling: Sampling,
+    /// A state of a beginning of the prompt, taken up from the state store for the lane the
+    /// prompt is placed on.
+    state: Option<StateImage>,
+    /// A position of the prompt the lane's state is handed to the state store at as the
+    /// prompt passes ([sparkflash_model::state::Resumed::fork]): a part ends there.
+    fork: Option<usize>,
 }
 
 impl Request {
@@ -399,7 +407,7 @@ fn release_lane<W: Walk>(
     group: Option<&TickGroup>,
     runtime: &Runtime<W>,
     lane: usize,
-    slot: &mut RuntimeSlot<W>,
+    slot: &mut Option<RuntimeSlot<W>>,
 ) -> bool {
     if let Some(group) = group {
         if let Err(error) = group.release(lane) {
@@ -479,6 +487,8 @@ pub struct TickEngine<W: Walk> {
     last_ms: u64,
     share_clock: ShareClock,
     next_id: u64,
+    /// The state store this engine records to, spills to and resumes from, when it has one.
+    keep: Option<Keep>,
 }
 
 /// One tick of the engine as crate::tick::tick_prefill sees it: the engine, the tick's time and
@@ -509,8 +519,10 @@ impl<W: Walk> TogetherHost for Ticking<'_, W> {
             return None;
         };
         let left = self.engine.left(index);
+        // A prompt with a fork ahead stops there first, in a part of its own.
         (!request.done
             && request.images.is_empty()
+            && request.fork.is_none()
             && whole_chunk_fits(
                 left,
                 budget,
@@ -618,7 +630,158 @@ impl<W: Walk> TickEngine<W> {
             last_ms: 0,
             share_clock: ShareClock::default(),
             next_id: 0,
+            keep: None,
         })
+    }
+
+    /// The same engine with `store` for its sequences' states: a request's end records its
+    /// state, a lane given to another conversation spills it, and a prompt that goes on from
+    /// a state the engine no longer holds takes it up ([sparkflash_model::state]).
+    ///
+    /// # Errors
+    /// An engine that cannot keep its promise to the store, refused rather than served
+    /// without it: a group's rank 0 (a state is one rank's rows), an arm that does not hand
+    /// its state out, a prompt path that skips layers, or a shape the store refuses.
+    pub fn with_store(mut self, store: Arc<dyn StateStore>) -> Result<Self, BackendError> {
+        let refuse = |why: String| {
+            BackendError::new(
+                "state",
+                format!(
+                    "{} was asked for and this engine cannot use it: {why}. Serve without the \
+                     state store, or with an arm that takes one",
+                    store.describe()
+                ),
+            )
+        };
+        if self.group.is_some() {
+            return Err(refuse(
+                "it is rank 0 of a group, and a sequence's state is split over the ranks".into(),
+            ));
+        }
+        if self.config.decoder_skip {
+            return Err(refuse(
+                "its prompts skip the decoder layers below their last rows, so a lane does not \
+                 hold a position's whole state"
+                    .into(),
+            ));
+        }
+        let shape = self
+            .slots
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|slot| self.runtime.state_shape(slot))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{} does not hand its sequence state out or take one back",
+                    std::any::type_name::<W>()
+                ))
+            })?;
+        self.keep = Some(Keep::new(store, shape, self.slots.len())?);
+        Ok(self)
+    }
+
+    /// The engine's state store, when it has one.
+    #[must_use]
+    pub fn store(&self) -> Option<&Arc<dyn StateStore>> {
+        self.keep.as_ref().map(Keep::store)
+    }
+
+    /// What the engine has recorded, spilled and resumed.
+    #[must_use]
+    pub fn kept_counts(&self) -> KeepCounts {
+        self.keep.as_ref().map(Keep::counts).unwrap_or_default()
+    }
+
+    /// Hands request `id`, admitted and not yet placed, the state of a beginning of its prompt:
+    /// the lane it is placed on takes the state up when that is ahead of what the lane holds.
+    pub fn offer(&mut self, id: RequestId, state: StateImage) {
+        if let Some(request) = self
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.phase == Phase::Waiting)
+        {
+            request.state = Some(state);
+        }
+    }
+
+    /// Asks request `id`, admitted and not yet placed, to leave its state in the state store
+    /// at position `at` of its prompt, the fork the store named
+    /// ([sparkflash_model::state::Resumed::fork]): a part of the prompt ends there, the
+    /// recurrent state is handed over, and the prompt goes on. Nothing is asked of an engine
+    /// with no store, or of a lane that starts the prompt at or past `at`.
+    pub fn fork_at(&mut self, id: RequestId, at: usize) {
+        if let Some(request) = self
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.phase == Phase::Waiting)
+        {
+            request.fork = Some(at);
+        }
+    }
+
+    /// How many leading ids of `tokens`, a prompt with `images`, would not be forwarded as the
+    /// lanes stand: where it resumes on the lane it would be placed on, of the ones that are
+    /// free or serve `own`. A lane it is not placed on counts for nothing, whatever it holds.
+    #[must_use]
+    pub fn held(&self, tokens: &[u32], images: &[VisionImage], own: Option<RequestId>) -> usize {
+        let free = (0..self.lanes.len()).filter(|&lane| {
+            let seq = self.lanes[lane].seq;
+            seq.is_none() || seq == own
+        });
+        self.pick(free, tokens, images)
+            .and_then(|picked| self.slots[picked.lane].as_ref())
+            .map_or(0, |slot| self.runtime.held_of(slot, tokens, images))
+    }
+
+    /// The one of `lanes` a prompt of `tokens` with `images` is placed on ([pick_lane]).
+    fn pick(
+        &self,
+        lanes: impl Iterator<Item = usize>,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Option<LaneCandidate> {
+        pick_lane(lanes.map(|lane| {
+            let held = &self.lanes[lane];
+            let raw_shared = if self.config.reuse {
+                common_prefix(&held.resident, &held.spans, tokens, images)
+            } else {
+                0
+            };
+            LaneCandidate {
+                lane,
+                shared: reusable_shared(
+                    raw_shared,
+                    held.resident.len(),
+                    self.config.prefix_reuse_min_rows,
+                ),
+                used: held.used,
+            }
+        }))
+    }
+
+    /// Whether a recording waits for [Self::pump], and whether the store has room for more.
+    #[must_use]
+    pub fn keeping(&self) -> Option<bool> {
+        self.keep.as_ref().and_then(Keep::pending)
+    }
+
+    /// Hands the state store a little of a recording in progress: more while the engine has
+    /// nothing else to do than while a request waits on its next tick.
+    pub fn pump(&mut self) {
+        let budget = if self.busy() {
+            BUSY_BUDGET
+        } else {
+            IDLE_BUDGET
+        };
+        if let Some(keep) = self.keep.as_mut()
+            && let Some(lane) = keep.pumped()
+        {
+            let runtime = &self.runtime;
+            let mut source = self.slots[lane]
+                .as_mut()
+                .map(|slot| SlotSource { runtime, slot });
+            keep.pump(lane, source.as_mut(), budget);
+        }
     }
 
     /// The same engine with config (a gate's fixed workload, or DeepSeek's defaults).
@@ -851,6 +1014,8 @@ impl<W: Walk> TickEngine<W> {
                 prompt_len: tokens.len(),
                 ..sampling
             },
+            state: None,
+            fork: None,
         });
         self.admissions.push_back(id);
         Ok(id)
@@ -898,6 +1063,15 @@ impl<W: Walk> TickEngine<W> {
         self.lanes[lane].used = self.tick;
         if !self.free.contains(&lane) {
             self.free.push(lane);
+        }
+        if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
+            keep.parked(
+                lane,
+                &mut SlotSource {
+                    runtime: &self.runtime,
+                    slot,
+                },
+            );
         }
     }
 
@@ -1101,32 +1275,36 @@ impl<W: Walk> TickEngine<W> {
             let target = self.requests[index].target();
             let wanted = self.requests[index].tokens[..target].to_vec();
             let new_images = self.requests[index].images.clone();
-            let candidate = {
-                let lanes = &self.lanes;
-                let config = &self.config;
-                pick_lane(self.free.iter().copied().map(|lane| {
-                    let held = &lanes[lane];
-                    let raw_shared = if config.reuse {
-                        common_prefix(&held.resident, &held.spans, &wanted, &[])
-                    } else {
-                        0
-                    };
-                    LaneCandidate {
-                        lane,
-                        shared: reusable_shared(
-                            raw_shared,
-                            held.resident.len(),
-                            config.prefix_reuse_min_rows,
-                        ),
-                        used: held.used,
-                    }
-                }))
-            };
-            let Some(candidate) = candidate else {
+            let Some(candidate) = self.pick(self.free.iter().copied(), &wanted, &new_images) else {
                 // Every lane serves a request: the rest wait.
                 return;
             };
             let lane = candidate.lane;
+            // A state from the store is taken when it is ahead of what the lane would resume
+            // from by itself. Either way the lane is about to lose what it holds past the
+            // resume, and that is spilled first.
+            let held = self.slots[lane]
+                .as_ref()
+                .map_or(0, |slot| self.runtime.held_of(slot, &wanted, &new_images));
+            let state = self.requests[index]
+                .state
+                .take()
+                .filter(|state| worth_taking(state, target, held));
+            if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
+                keep.overwriting(
+                    lane,
+                    &mut SlotSource {
+                        runtime: &self.runtime,
+                        slot,
+                    },
+                    if state.is_some() { 0 } else { held },
+                );
+            }
+            if state.is_some() {
+                // The lane holds nothing the state keeps, so the room asked for is the whole
+                // prompt's.
+                self.forget_lane(lane);
+            }
             if !self.ensure_room(lane, &wanted) {
                 self.fail(
                     index,
@@ -1137,6 +1315,42 @@ impl<W: Walk> TickEngine<W> {
                     events,
                 );
                 continue;
+            }
+            let Some(slot) = self.slots[lane].as_mut() else {
+                self.fail(
+                    index,
+                    BackendError::new("tick", "a free lane has no slot"),
+                    events,
+                );
+                continue;
+            };
+            if let Some(state) = state {
+                let ids = &wanted[..state.position];
+                let taken = self.runtime.import_slot(slot, ids, &new_images, &state);
+                match &taken {
+                    Ok(()) => {
+                        self.lanes[lane].resident.extend_from_slice(ids);
+                        if let Some(keep) = self.keep.as_mut() {
+                            keep.took(lane, &slot.named(ids.len()));
+                        }
+                    }
+                    Err(error) => {
+                        // The prompt is served from its first row instead: a state that
+                        // cannot be taken costs the hit and nothing else.
+                        eprintln!(
+                            "sparkflash state: lane {lane} could not take a state of {} \
+                             positions: {error}",
+                            state.position
+                        );
+                        if let Err(error) = self.runtime.release_slot(&mut self.slots[lane]) {
+                            self.fail(index, error, events);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(keep) = self.keep.as_mut() {
+                    keep.resumed(taken.is_ok());
+                }
             }
             let Some(slot) = self.slots[lane].as_mut() else {
                 self.fail(
@@ -1208,13 +1422,24 @@ impl<W: Walk> TickEngine<W> {
                 false,
                 self.config.chunk_min,
             );
+            // The fork is kept when the lane starts below it and can hand its state out there;
+            // rank 0 of a group has no store.
+            let forks = self.keep.as_ref().is_some_and(Keep::forks);
+            self.requests[index].fork = self.requests[index].fork.take().filter(|at| {
+                forks
+                    && self.slots[lane]
+                        .as_mut()
+                        .is_some_and(|slot| self.runtime.mark_waypoint(slot, *at))
+            });
             self.requests[index].phase = Phase::Prefill { target, bulk };
             self.free.retain(|free| *free != lane);
             let id = self.requests[index].id;
             self.lanes[lane].seq = Some(id);
             self.lanes[lane].used = now;
-            self.lanes[lane].resident.truncate(start);
-            self.lanes[lane].spans.retain(|span| span.start < start);
+            // The lane may hold a reply past the prompt it last served.
+            self.lanes[lane].resident = wanted[..start].to_vec();
+            // The images it goes on from are fed again, so the prompt's own are all of them.
+            self.lanes[lane].spans = new_images.iter().map(|image| image.span).collect();
             self.record(
                 now,
                 Decision::Place {
@@ -1256,8 +1481,19 @@ impl<W: Walk> TickEngine<W> {
             let Some(slot) = self.slots[victim].as_mut() else {
                 return false;
             };
+            if let Some(keep) = self.keep.as_mut() {
+                keep.overwriting(
+                    victim,
+                    &mut SlotSource {
+                        runtime: &self.runtime,
+                        slot,
+                    },
+                    0,
+                );
+            }
             // Every rank gives up the same lane before rank 0's own half does: a worker that
             // kept it would hold a lane rank 0 is about to reuse for a different prompt.
+            let slot = &mut self.slots[victim];
             if !release_lane(self.group.as_ref(), &self.runtime, victim, slot) {
                 return false;
             }
@@ -1267,14 +1503,27 @@ impl<W: Walk> TickEngine<W> {
         }
     }
 
+    /// Forgets what a free lane holds, so a state can be written into it whole. The sequence
+    /// itself is cleared where the state is written ([Runtime::import_slot]), in place as a
+    /// prompt from the start clears it: a release would open a second sequence beside this
+    /// one, and an arm's sequence holds gigabytes of buffers of its own.
+    fn forget_lane(&mut self, lane: usize) {
+        self.lanes[lane].resident.clear();
+        self.lanes[lane].spans.clear();
+        self.lanes[lane].skip_end = 0;
+    }
+
     fn fail(&mut self, index: usize, error: BackendError, events: &mut Vec<TickEvent>) {
         let id = self.requests[index].id;
-        if let Some(lane) = self.requests[index].lane
-            && let Some(slot) = self.slots[lane].as_mut()
-        {
+        if let Some(lane) = self.requests[index].lane {
+            if let Some(keep) = self.keep.as_mut() {
+                keep.lost_lane(lane);
+            }
             // The prompt failed before any of its rows ran, so its request frame may never have
             // gone out; a release still keeps the lane the same on every rank (fresh on rank 0,
-            // fresh on a worker that held an older sequence).
+            // fresh on a worker that held an older sequence). A lane whose sequence could not be
+            // opened is opened here.
+            let slot = &mut self.slots[lane];
             release_lane(self.group.as_ref(), &self.runtime, lane, slot);
             self.lanes[lane].resident.clear();
             self.lanes[lane].spans.clear();
@@ -1305,6 +1554,7 @@ impl<W: Walk> TickEngine<W> {
             return 0;
         };
         let id = self.requests[index].id;
+        let fork = self.requests[index].fork;
         let mut ran = 0usize;
         let decoding = self.decoding();
         if bulk {
@@ -1331,7 +1581,9 @@ impl<W: Walk> TickEngine<W> {
             // The tick's chunks compute what they would one after the other, so they run that
             // way here; an arm that interleaves them does it inside its own pass.
             for (p, rows) in chunks {
-                let rows = rows.min(target - p);
+                // A part ends at the fork, where the lane's state is handed out.
+                let stop = fork.filter(|at| p < *at).unwrap_or(target);
+                let rows = rows.min(stop - p);
                 self.record(
                     now,
                     Decision::Prefill {
@@ -1372,6 +1624,12 @@ impl<W: Walk> TickEngine<W> {
                             self.finish_prompt(index, step, events);
                             break;
                         }
+                        if fork == Some(p + rows) {
+                            // The chunks planned past the fork began where this one would
+                            // have ended: the next tick plans them from here.
+                            self.leave_fork(index, lane, p + rows);
+                            break;
+                        }
                     }
                     Err(error) => {
                         // The frame went out before the rows ran: the worker is inside the same
@@ -1397,7 +1655,8 @@ impl<W: Walk> TickEngine<W> {
                 if p == target {
                     break;
                 }
-                let n = self.config.rows_max.min(target - p);
+                let stop = fork.filter(|at| p < *at).unwrap_or(target);
+                let n = self.config.rows_max.min(stop - p);
                 self.record(
                     now,
                     Decision::Prefill {
@@ -1427,11 +1686,16 @@ impl<W: Walk> TickEngine<W> {
                 }
                 match part {
                     Ok(part) => {
+                        let tokens = &self.requests[index].tokens[p..p + n];
+                        self.lanes[lane].resident.extend_from_slice(tokens);
                         p += n;
                         ran += n;
                         if let Part::Done(step) = part {
                             self.finish_prompt(index, step, events);
                             break;
+                        }
+                        if fork == Some(p) {
+                            self.leave_fork(index, lane, p);
                         }
                     }
                     Err(error) => {
@@ -1445,6 +1709,22 @@ impl<W: Walk> TickEngine<W> {
             }
         }
         ran
+    }
+
+    /// The prompt of request `index` stands at its fork, `at`, on `lane`: the lane's state
+    /// there is handed to the store, and the request has no fork ahead any more.
+    fn leave_fork(&mut self, index: usize, lane: usize, at: usize) {
+        self.requests[index].fork = None;
+        if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
+            keep.fork(
+                lane,
+                &mut SlotSource {
+                    runtime: &self.runtime,
+                    slot,
+                },
+                at,
+            );
+        }
     }
 
     /// The chunks a bulk tick may run at once: [TickConfig::ways] with a bulk path, and one for
@@ -1796,6 +2076,9 @@ pub struct TickServe<W: Walk> {
     thread: Mutex<Option<JoinHandle<()>>>,
     stats: Vec<Arc<Mutex<Record>>>,
     capacity: usize,
+    /// The engine's state store, for the request threads: a prompt asks it for a state before
+    /// it is admitted, so the wait on the store is never the engine thread's.
+    store: Option<Arc<dyn StateStore>>,
     marker: PhantomData<fn() -> W>,
 }
 
@@ -1816,6 +2099,16 @@ enum Work {
         tokens: Vec<u32>,
         images: Vec<VisionImage>,
         sampling: Sampling,
+        /// The state of a beginning of the prompt, from the state store.
+        state: Option<StateImage>,
+        /// The position the store asks for a state at as the prompt passes.
+        fork: Option<usize>,
+    },
+    /// Answer how many leading ids of a prompt the engine would not forward as it stands.
+    Held {
+        tokens: Vec<u32>,
+        images: Vec<VisionImage>,
+        answer: Sender<usize>,
     },
     /// Consume one token of a request whose prompt is in.
     Decode { token: u32 },
@@ -1836,6 +2129,14 @@ struct ServeJob {
 
 /// The wait for a batch to fill, as the fused engine's thread waits (FILL_WINDOW).
 const TICK_FILL_WINDOW: Duration = Duration::from_micros(300);
+
+/// The wait for the state store to make room for a recording's next page while the engine has
+/// nothing else to do.
+const KEEP_WAIT: Duration = Duration::from_millis(2);
+
+/// The fewest positions a prompt forwards for its time to count as the engine's prompt rate:
+/// a short one is its first token's wait more than its rows'.
+const RATE_POSITIONS: usize = 1_024;
 
 impl<W> TickServe<W>
 where
@@ -1873,6 +2174,28 @@ where
 
     /// [Self::start] with the engine already built: the serving thread and its handle table.
     fn start_engine(engine: TickEngine<W>, capacity: usize) -> Result<Arc<Self>, BackendError> {
+        // A store the process was given is every engine's: one that cannot use it refuses to
+        // start, rather than serve without what was asked for.
+        let engine = match sparkflash_model::state::installed() {
+            Some(store) => engine.with_store(store)?,
+            None => engine,
+        };
+        Self::start_ready(engine, capacity)
+    }
+
+    /// Starts the serving thread of an engine as it was built, with the store it was given
+    /// ([TickEngine::with_store]) and no other.
+    ///
+    /// # Errors
+    /// An incomplete boot ledger, or a thread that cannot start.
+    pub fn start_ready(engine: TickEngine<W>, capacity: usize) -> Result<Arc<Self>, BackendError> {
+        let store = engine.store().cloned();
+        if let Some(store) = &store {
+            eprintln!(
+                "sparkflash serve: sequence states in the {}",
+                store.describe()
+            );
+        }
         let ledger = engine
             .ledger()
             .map_err(|why| BackendError::new("tick", why))?;
@@ -1893,6 +2216,7 @@ where
             thread: Mutex::new(Some(thread)),
             stats,
             capacity,
+            store,
             marker: PhantomData,
         }))
     }
@@ -1921,6 +2245,7 @@ where
             fresh: true,
             fed: Vec::new(),
             kept: Kept::default(),
+            stored: None,
             run: VecDeque::new(),
             next: None,
         })
@@ -1961,6 +2286,9 @@ pub struct TickSession<W: Walk> {
     fed: Vec<u32>,
     /// What the request held after this handle's last job.
     kept: Kept,
+    /// The positions the last prompt took from the state store, past what the lane held itself.
+    /// `None` when the engine has no store that resumes.
+    stored: Option<usize>,
     /// The rest of the last decode's run, answered here while the caller feeds the token each
     /// answer chose.
     run: VecDeque<StepOutput>,
@@ -2006,6 +2334,31 @@ impl<W: Walk> TickSession<W> {
             work,
             reply,
         });
+    }
+
+    /// The state of a beginning of `tokens` from the engine's state store, when it holds one
+    /// ahead of what the engine holds itself, and the positions the engine holds itself when
+    /// the store was asked. The wait on the store is this thread's, the request's own, and no
+    /// other request's.
+    fn pooled(&self, tokens: &[u32], images: &[VisionImage]) -> (Resumed, Option<usize>) {
+        let Some(store) = self.serve.store.as_ref() else {
+            return (Resumed::NOTHING, None);
+        };
+        let uses = store.uses();
+        if !(uses.resume || uses.fork) {
+            return (Resumed::NOTHING, None);
+        }
+        let (answer, held) = channel();
+        self.post(Work::Held {
+            tokens: tokens.to_vec(),
+            images: images.to_vec(),
+            answer,
+        });
+        let Ok(held) = held.recv() else {
+            return (Resumed::NOTHING, None);
+        };
+        let named = state_ids(tokens, images.iter().map(|image| image.span));
+        (store.resume(&named, held), Some(held))
     }
 
     fn prefix(&self, length: Option<usize>) -> Option<&[u32]> {
@@ -2061,17 +2414,44 @@ where
         }
         self.fresh = false;
         self.drop_run();
+        let (Resumed { state, fork }, held) = self.pooled(tokens, images);
+        // What the store's state adds to what the lane already held: the request's pool hit.
+        let stored = held.map(|held| {
+            state
+                .as_ref()
+                .map_or(0, |state| state.position.saturating_sub(held))
+        });
+        self.stored = None;
+        // What this prompt forwards itself, when the engine could say what it held.
+        let forwarded = held.map(|held| {
+            let kept = state
+                .as_ref()
+                .map_or(held, |state| state.position.max(held));
+            tokens.len().saturating_sub(kept)
+        });
+        let started = Instant::now();
         let answer = self
             .ask(Work::Prefill {
                 tokens: tokens.to_vec(),
                 images: images.to_vec(),
                 sampling: self.sampling,
+                state,
+                fork,
             })
             .and_then(first);
+        // A long prompt measures the engine's prompt rate, which the store weighs the wait
+        // for a state against.
+        if let (Ok(_), Some(store), Some(forwarded)) =
+            (&answer, self.serve.store.as_ref(), forwarded)
+            && forwarded >= RATE_POSITIONS
+        {
+            store.note_forward_rate(forwarded as f64 / started.elapsed().as_secs_f64());
+        }
         if let Ok(step) = &answer {
             self.fed.clear();
             self.fed.extend_from_slice(tokens);
             self.next = step.next_token;
+            self.stored = stored;
         }
         answer
     }
@@ -2123,8 +2503,27 @@ where
         &self.kept.images
     }
 
+    fn stored_spelling(&self, prompt: &[u32]) -> Option<Vec<u32>> {
+        let store = self.serve.store.as_ref()?;
+        if !store.uses().resume {
+            return None;
+        }
+        let (answer, held) = channel();
+        self.post(Work::Held {
+            tokens: prompt.to_vec(),
+            images: Vec::new(),
+            answer,
+        });
+        store.spelling(prompt, held.recv().ok()?)
+    }
+
     fn cached_tokens(&self) -> usize {
         self.kept.cached
+    }
+
+    fn stored_tokens(&self) -> Option<usize> {
+        // Never more than the hit the lane reports: a state the walk did not take up is no hit.
+        self.stored.map(|stored| stored.min(self.kept.cached))
     }
 
     fn park(&mut self) {
@@ -2160,8 +2559,17 @@ fn serve<W>(
     let mut requests: Vec<Option<RequestId>> = vec![None; capacity];
     let mut waiting: HashMap<RequestId, Reply> = HashMap::new();
     loop {
-        let first = if engine.busy() {
-            match inbox.recv_timeout(TICK_FILL_WINDOW) {
+        // A recording in progress keeps the loop turning: at once while the store has room
+        // for its next page, and after a short wait while it has none.
+        let keeping = engine.keeping();
+        let wait = match (engine.busy(), keeping) {
+            (true, _) => Some(TICK_FILL_WINDOW),
+            (false, Some(true)) => Some(Duration::ZERO),
+            (false, Some(false)) => Some(KEEP_WAIT),
+            (false, None) => None,
+        };
+        let first = if let Some(wait) = wait {
+            match inbox.recv_timeout(wait) {
                 Ok(job) => Some(job),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -2180,10 +2588,19 @@ fn serve<W>(
         for job in jobs {
             match job.work {
                 Work::Shutdown => return,
+                Work::Held {
+                    tokens,
+                    images,
+                    answer,
+                } => {
+                    let _ = answer.send(engine.held(&tokens, &images, requests[job.handle]));
+                }
                 Work::Prefill {
                     tokens,
                     images,
                     sampling,
+                    state,
+                    fork,
                 } => {
                     // A prompt on a handle ends the handle's last request, as a park does. Its
                     // lane keeps the history, so the prompt may continue it; left open, the old
@@ -2194,6 +2611,12 @@ fn serve<W>(
                     }
                     match engine.admit(&tokens, &images, sampling) {
                         Ok(id) => {
+                            if let Some(state) = state {
+                                engine.offer(id, state);
+                            }
+                            if let Some(at) = fork {
+                                engine.fork_at(id, at);
+                            }
                             requests[job.handle] = Some(id);
                             waiting.insert(id, job.reply);
                         }
@@ -2233,6 +2656,9 @@ fn serve<W>(
                     let _ = job.reply.send(Ok(Vec::new()));
                 }
             }
+        }
+        if keeping.is_some() {
+            engine.pump();
         }
         if !engine.busy() {
             continue;

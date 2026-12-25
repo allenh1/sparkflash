@@ -86,6 +86,42 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide
     shared_prefill_wide_body<false, true>(w, a, out, cols, inner, tokens);
 }
 
+// The low-rank hyper-connection's up projection fused with its typed mix (the wide tile's kMix):
+// w the up weight with a column's four streams' rows interleaved, a the bottleneck rows, normed
+// the streams' normed rows [tokens][4][cols / 4], out the mix [tokens][cols / 4]. The sums are
+// the two above's; the mix is token_hyper_mix's typed bits.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_mix(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
+    const float *__restrict__ normed) {
+    shared_prefill_wide_body<true, false, true>(w, a, out, cols, inner, tokens, normed);
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_bf16a_mix(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
+    const float *__restrict__ normed) {
+    shared_prefill_wide_body<false, false, true>(w, a, out, cols, inner, tokens, normed);
+}
+
+// The two the low-rank mix runs over its streams' normed rows stored as BF16 words: the mix's
+// up projection reading them in its store, and a projection over them (the bottleneck's down
+// and the injection weights on the wide tile), the f32 rows' bits in half the bytes.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_bf16a_mix16(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
+    const __nv_bfloat16 *__restrict__ normed) {
+    shared_prefill_wide_body<false, false, true, false, true>(
+        w, a, out, cols, inner, tokens, reinterpret_cast<const float *>(normed));
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_a16(
+    const __nv_bfloat16 *__restrict__ w, const __nv_bfloat16 *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
+    shared_prefill_wide_body<false, false, false, true>(w, reinterpret_cast<const float *>(a), out,
+                                                        cols, inner, tokens);
+}
+
 extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
@@ -171,7 +207,9 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_q8_mma_he
 // reads them from there. Each warp loading them itself through L1 moved eight times the weight
 // bytes from L2 as the activations from DRAM: 3.16 ms against 1.12 for a 4,096-row chunk of the
 // 24-row mixer over 16,384 columns, the DRAM rate. A lane's sums are the same chain either way.
-template <uint32_t JT>
+//
+// kA16 reads the rows as BF16 words, widened: the same products of the same f32 values.
+template <uint32_t JT, bool kA16 = false>
 __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restrict__ w,
                                                 const float *__restrict__ x,
                                                 float *__restrict__ out, uint32_t outs,
@@ -184,8 +222,11 @@ __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restric
     // A warp past the rows still stages its share of every round.
     const bool live = row0 < rows;
     const bool second = row0 + 1u < rows;
-    const float *x0 = x + (uint64_t)(live ? row0 : 0u) * columns;
-    const float *x1 = second ? x0 + columns : x0;
+    const uint64_t first = (uint64_t)(live ? row0 : 0u) * columns;
+    const uint64_t other = second ? first + columns : first;
+    const float *x0 = x + first;
+    const float *x1 = x + other;
+    const __nv_bfloat16 *x16 = reinterpret_cast<const __nv_bfloat16 *>(x);
     float acc[2][J];
 #pragma unroll
     for (uint32_t j = 0; j < J; ++j) acc[0][j] = acc[1][j] = 0.0f;
@@ -213,12 +254,30 @@ __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restric
         if (k0 + 256u < columns) fetch(k0 + 256u);
         const uint32_t k = k0 + lane * 8u;
         if (!live || k >= columns) continue;
-        const float4 a0 = *reinterpret_cast<const float4 *>(x0 + k);
-        const float4 a1 = *reinterpret_cast<const float4 *>(x0 + k + 4u);
-        const float4 b0 = *reinterpret_cast<const float4 *>(x1 + k);
-        const float4 b1 = *reinterpret_cast<const float4 *>(x1 + k + 4u);
-        const float xa[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-        const float xb[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+        float xa[8];
+        float xb[8];
+        if constexpr (kA16) {
+            const uint4 a = *reinterpret_cast<const uint4 *>(x16 + first + k);
+            const uint4 b = *reinterpret_cast<const uint4 *>(x16 + other + k);
+            const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
+            const uint32_t bw[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (uint32_t p = 0; p < 4u; ++p) {
+                xa[2u * p] = __uint_as_float(aw[p] << 16);
+                xa[2u * p + 1u] = __uint_as_float(aw[p] & 0xFFFF0000u);
+                xb[2u * p] = __uint_as_float(bw[p] << 16);
+                xb[2u * p + 1u] = __uint_as_float(bw[p] & 0xFFFF0000u);
+            }
+        } else {
+            const float4 a0 = *reinterpret_cast<const float4 *>(x0 + k);
+            const float4 a1 = *reinterpret_cast<const float4 *>(x0 + k + 4u);
+            const float4 b0 = *reinterpret_cast<const float4 *>(x1 + k);
+            const float4 b1 = *reinterpret_cast<const float4 *>(x1 + k + 4u);
+            xa[0] = a0.x; xa[1] = a0.y; xa[2] = a0.z; xa[3] = a0.w;
+            xa[4] = a1.x; xa[5] = a1.y; xa[6] = a1.z; xa[7] = a1.w;
+            xb[0] = b0.x; xb[1] = b0.y; xb[2] = b0.z; xb[3] = b0.w;
+            xb[4] = b1.x; xb[5] = b1.y; xb[6] = b1.z; xb[7] = b1.w;
+        }
 #pragma unroll
         for (uint32_t j = 0; j < J; ++j) {
             if (j >= outs) break;
@@ -269,6 +328,20 @@ BLOCK_SKINNY_ENTRY(1)
 BLOCK_SKINNY_ENTRY(2)
 BLOCK_SKINNY_ENTRY(3)
 BLOCK_SKINNY_ENTRY(4)
+
+// The skinny entries over rows stored as BF16 words.
+#define BLOCK_SKINNY_A16_ENTRY(JT)                                                                 \
+    extern "C" __global__ __launch_bounds__(256) void block_prefill_skinny_bf16_a16_##JT(          \
+        const __nv_bfloat16 *__restrict__ w, const __nv_bfloat16 *__restrict__ x,                  \
+        float *__restrict__ out, uint32_t outs, uint32_t columns, uint32_t rows,                   \
+        uint32_t held) {                                                                           \
+        block_skinny_body<JT, true>(w, reinterpret_cast<const float *>(x), out, outs, columns,     \
+                                    rows, held != 0u);                                             \
+    }
+BLOCK_SKINNY_A16_ENTRY(1)
+BLOCK_SKINNY_A16_ENTRY(2)
+BLOCK_SKINNY_A16_ENTRY(3)
+BLOCK_SKINNY_A16_ENTRY(4)
 
 // ---- Exact projections ----
 

@@ -17,7 +17,7 @@
 //! # What this module is for
 //!
 //! The layer port's twentieth stage (`LayerStages::moe_routed`, see
-//! `crates/sparkflash-deepseek-forward/src/layer_device.rs`) refused with "the five device MoE launches exist;
+//! `crates/sparkflash-forward/src/layer_device.rs`) refused with "the five device MoE launches exist;
 //! the host combine of their outputs is the step". The five launches
 //! (`routed_gate_up_sm121` twice, `swiglu_mxfp8_quant_weighted_sm121`,
 //! `b12x_mxfp4_moe_stored_sm121` and the router) all run on the device, but they are only half of
@@ -157,7 +157,11 @@ include!(concat!(env!("OUT_DIR"), "/routed_device_geometries.rs"));
 /// from the source so a call site cannot drift from the kernel again: the k3 entry gained the
 /// plan input and the drafter still passed twelve arguments, which the driver's spare zero turned
 /// into a valid in-block call.
-pub const OPT_MOE_GATE_UP_DEDUP_ARGS: usize = 13;
+pub const OPT_MOE_GATE_UP_DEDUP_ARGS: usize = 15;
+
+/// The parameters `opt_moe_down_dedup_sm121` declares (`OPT_MOE_DOWN_TILES_ENTRY`);
+/// `tests/moe_kernel_abi.rs` holds it to the source.
+pub const OPT_MOE_DOWN_DEDUP_ARGS: usize = 6;
 
 /// The parameters `opt_moe_plan_sm121` declares; `tests/moe_kernel_abi.rs` holds it to the source.
 pub const OPT_MOE_PLAN_ARGS: usize = 5;
@@ -1529,13 +1533,35 @@ pub struct MoeRoutedDevice {
     /// An f32 [tokens][5120] row the opt combine adds after the routed slots (the rank's shared
     /// expert partial), or 0 for none.
     addend: std::cell::Cell<u64>,
+    /// True when the router's stage 2 already built the hoisted OptMoePlan in `gate_out`.
+    plan_ready: std::cell::Cell<bool>,
     /// The plan's accumulator: [PLAN_STATS_BYTES] (an eight-word reserved pair, then each row-count
     /// band's `(sum of the plan's counts, number of launches)` pair), or 0 when the profile has
     /// `diagnostics.moe_plan_stats` off. [MoeRoutedDevice::read_plan_stats] reads it at drain.
     plan_stats: Deviceptr,
     /// The build switches the profile selected (see [MoeRoutedOptions]).
     options: MoeRoutedOptions,
+    /// The dedup kernels' scale records ([Self::build_scale_records]), or `None` to read the raw
+    /// scale planes.
+    records: Option<ScaleRecords>,
     device_bytes: usize,
+}
+
+/// Row records of every routed expert's scale planes (decode-math Proposal 1): a record table of
+/// the pointer table's shape, whose even word per (layer, matrix, expert) is that slice's record
+/// (null on a layer without routed experts), and the one allocation the records live in.
+#[derive(Debug, Clone, Copy)]
+pub struct ScaleRecords {
+    /// The record table, `table_words` words like the pointer table.
+    pub table: Deviceptr,
+    /// The records.
+    pub arena: Deviceptr,
+    /// The records' bytes.
+    pub bytes: usize,
+    /// Rows stored raw (their codes span more than four values) and rows in all.
+    pub escaped_rows: u64,
+    /// Every row the records cover.
+    pub rows: u64,
 }
 
 /// A device recreating in one process must not leave the process pointer on its predecessor's
@@ -1564,18 +1590,45 @@ pub struct OptMoeKernels {
     /// `opt_moe_gate_up_dedup_sm121`, `opt_moe_down_dedup_sm121`, `opt_moe_combine_sm121`: the
     /// multi-token path that reads each distinct expert once (bit-identical to the two above).
     pub dedup: [(Module, Kernel); 3],
+    /// `opt_moe_gate_up_dedup_mma_sm121`, `opt_moe_down_dedup_mma_sm121`: SM121 kind::mxf8f6f4
+    /// tensor-core forms of the multi-token dedup kernels (`None` on legacy test cubins).
+    pub dedup_mma: Option<[(Module, Kernel); 2]>,
+    /// `opt_moe_scale_records_sm121`: builds and checks the dedup kernels' scale records at load
+    /// (`None` on cubins without it).
+    pub records: Option<(Module, Kernel)>,
     /// `opt_moe_plan_sm121`: the stage's grouping, built once for the dedup launch instead of in
     /// every dedup block (issue #20 WS1a). `diagnostics.moe_plan_in_cta` keeps the in-block build,
     /// which is the A/B arm and produces the same plan from the same two functions.
     pub plan: (Module, Kernel),
 }
 
+/// Returns `(use_gate_up_mma, use_down_mma)` for `SPARKFLASH_MOE_DEDUP_MMA` (opt-in; SIMT dedup
+/// stays default on 384-expert decode where mean members per expert <= 3 is DRAM-bound).
+pub fn moe_dedup_mma_flags() -> (bool, bool) {
+    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("SPARKFLASH_MOE_DEDUP_MMA").ok().as_deref() {
+            Some("1" | "on" | "true" | "all") => (true, true),
+            Some("gu") => (true, false),
+            Some("down") => (false, true),
+            _ => (false, false),
+        },
+    )
+}
+
 impl OptMoeKernels {
-    /// Loads the six symbols from the opt cubin (unpinned).
+    /// Loads the routed opt symbols from the opt cubin (unpinned).
     ///
     /// # Errors
     /// The driver's load error.
     pub fn load(cuda: &Cuda, cubin: &[u8]) -> Result<Self, String> {
+        let dedup_mma = cuda
+            .load_named(cubin, "opt_moe_gate_up_dedup_mma_sm121")
+            .and_then(|gu| {
+                cuda.load_named(cubin, "opt_moe_down_dedup_mma_sm121")
+                    .map(|down| [gu, down])
+            })
+            .ok();
         Ok(Self {
             gate_up: cuda.load_named(cubin, "opt_moe_gate_up_sm121")?,
             down: cuda.load_named(cubin, "opt_moe_down_combine_sm121")?,
@@ -1584,6 +1637,8 @@ impl OptMoeKernels {
                 cuda.load_named(cubin, "opt_moe_down_dedup_sm121")?,
                 cuda.load_named(cubin, "opt_moe_combine_sm121")?,
             ],
+            dedup_mma,
+            records: cuda.load_named(cubin, "opt_moe_scale_records_sm121").ok(),
             plan: cuda.load_named(cubin, "opt_moe_plan_sm121")?,
         })
     }
@@ -1824,8 +1879,10 @@ impl MoeRoutedDevice {
                 kernels,
                 opt: None,
                 addend: std::cell::Cell::new(0),
+                plan_ready: std::cell::Cell::new(false),
                 plan_stats: stats_ptr,
                 options,
+                records: None,
                 device_bytes: allocated,
             })
         })();
@@ -1844,9 +1901,164 @@ impl MoeRoutedDevice {
         self.opt = opt;
     }
 
+    /// Builds the dedup kernels' scale records from the raw planes `table` addresses (the table
+    /// [Self::open] uploaded) and checks every code read back through the kernels' reader against
+    /// the raw plane. Every later dedup launch reads its scale codes through them.
+    ///
+    /// # Errors
+    /// Refuses without the opt kernels or a cubin with `opt_moe_scale_records_sm121`, a second
+    /// build, any code that reads back different from the raw plane, and any driver failure.
+    pub fn build_scale_records(
+        &mut self,
+        cuda: &Cuda,
+        table: &ExpertPointerTable,
+    ) -> Result<&ScaleRecords, String> {
+        const THREADS: usize = 128;
+        const ALIGN: usize = 256;
+        if self.records.is_some() {
+            return Err("moe_routed device: the scale records are built twice".to_owned());
+        }
+        let kernel = self
+            .opt
+            .as_ref()
+            .and_then(|opt| opt.records)
+            .ok_or_else(|| {
+                "moe_routed device: scale records need the opt routed kernels with \
+                 opt_moe_scale_records_sm121; the staged cubin has none"
+                    .to_owned()
+            })?
+            .1;
+        let geometry = self.plan.geometry();
+        let experts = geometry.experts;
+        let layers = self.plan.layers();
+        if table.layers() != layers || table.experts() != experts {
+            return Err(
+                "moe_routed device: the scale records' table is not this device's".to_owned(),
+            );
+        }
+        // (rows, codes a row) of each matrix: gate and up have a row per local intermediate column
+        // and a code per 32 of the hidden width; down the transpose.
+        let shape = |matrix: RoutedMatrix| match matrix {
+            RoutedMatrix::Gate | RoutedMatrix::Up => {
+                (geometry.local_inter(), geometry.dim / QUANT_BLOCK)
+            }
+            RoutedMatrix::Down => (geometry.dim, geometry.local_inter() / QUANT_BLOCK),
+        };
+        let stride = |matrix: RoutedMatrix| {
+            let (rows, row_len) = shape(matrix);
+            (rows * row_len.div_ceil(4) + rows).next_multiple_of(ALIGN)
+        };
+        let present: Vec<usize> = (0..layers)
+            .filter(|&layer| table.entry(layer, RoutedMatrix::Gate, 0).1 != 0)
+            .collect();
+        // Gate and up scale rows are 160 bytes wide (4x compression, -14% kernel time); down scale
+        // rows are only 18 bytes wide (1 cache sector), where raw coalesced loads are both faster
+        // and save ~470 MB/rank of VRAM.
+        const RECORD_MATRICES: [RoutedMatrix; 2] = [RoutedMatrix::Gate, RoutedMatrix::Up];
+        let per_layer: usize = RECORD_MATRICES.iter().map(|&m| stride(m) * experts).sum();
+        let bytes = per_layer * present.len();
+        let table_bytes = table.words().len() * 8;
+        let mut allocated = 0usize;
+        let arena = cuda.alloc(bytes, &mut allocated).map_err(|error| {
+            format!("moe_routed device: scale records ({bytes} bytes): {error}")
+        })?;
+        let rec_table = cuda
+            .alloc(table_bytes, &mut allocated)
+            .map_err(|error| format!("moe_routed device: scale record table: {error}"))?;
+        let counts = cuda
+            .alloc(16, &mut allocated)
+            .map_err(|error| format!("moe_routed device: scale record counts: {error}"))?;
+        let fail = |error: String| {
+            cuda.free_buffers(&[&arena, &rec_table, &counts]);
+            error
+        };
+        let launch_all = |check: u64| -> Result<(), String> {
+            let mut offset = 0usize;
+            for &layer in &present {
+                for matrix in RECORD_MATRICES {
+                    let (rows, row_len) = shape(matrix);
+                    let words = self.plan.table_word_offset(layer, matrix) * 8;
+                    cuda.launch(
+                        kernel,
+                        (rows.div_ceil(THREADS) as u32, experts as u32, 1),
+                        (THREADS as u32, 1, 1),
+                        &[
+                            self.table.offset(words).0,
+                            experts as u64,
+                            rows as u64,
+                            row_len as u64,
+                            arena.offset(offset).0,
+                            stride(matrix) as u64,
+                            rec_table.offset(words).0,
+                            counts.0,
+                            check,
+                        ],
+                    )
+                    .map_err(|error| {
+                        format!("moe_routed device: scale records layer {layer}: {error}")
+                    })?;
+                    offset += stride(matrix) * experts;
+                }
+            }
+            Ok(())
+        };
+        let run = || -> Result<[u64; 2], String> {
+            cuda.copy_htod(&rec_table, &vec![0u8; table_bytes])
+                .map_err(|error| format!("moe_routed device: scale record table clear: {error}"))?;
+            cuda.copy_htod(&counts, &[0u8; 16]).map_err(|error| {
+                format!("moe_routed device: scale record counts clear: {error}")
+            })?;
+            launch_all(0)?;
+            cuda.synchronize()?;
+            launch_all(1)?;
+            cuda.synchronize()?;
+            let mut raw = [0u8; 16];
+            cuda.copy_dtoh(&mut raw, &counts)
+                .map_err(|error| format!("moe_routed device: scale record counts read: {error}"))?;
+            Ok([
+                u64::from_le_bytes(raw[..8].try_into().expect("eight bytes")),
+                u64::from_le_bytes(raw[8..].try_into().expect("eight bytes")),
+            ])
+        };
+        let [escaped_rows, differ] = run().map_err(fail)?;
+        if differ != 0 {
+            return Err(fail(format!(
+                "moe_routed device: {differ} scale codes read back from the records differ from the raw planes"
+            )));
+        }
+        let rows: u64 = RECORD_MATRICES
+            .iter()
+            .map(|&m| (shape(m).0 * experts * present.len()) as u64)
+            .sum();
+        self.device_bytes += allocated;
+        Ok(self.records.insert(ScaleRecords {
+            table: rec_table,
+            arena,
+            bytes,
+            escaped_rows,
+            rows,
+        }))
+    }
+
     /// Sets the f32 row the opt combine adds into the delta (0 = none). Only the opt path reads it.
     pub fn set_addend(&self, addend: u64) {
         self.addend.set(addend);
+    }
+
+    /// Marks whether the hoisted OptMoePlan in `gate_out` was already built by router stage 2.
+    pub fn set_plan_ready(&self, ready: bool) {
+        self.plan_ready.set(ready);
+    }
+
+    /// Returns `(plan_ptr, plan_max, plan_stats_ptr)` when the hoisted dedup plan buffer is ready
+    /// to be populated directly by router stage 2.
+    #[must_use]
+    pub fn hoisted_plan_target(&self) -> Option<(u64, usize, u64)> {
+        if self.opt.is_some() && self.options.dedup && !self.options.plan_in_cta {
+            Some((self.gate_out.0, DEDUP_MAX_ROWS, self.plan_stats.0))
+        } else {
+            None
+        }
     }
 
     /// True when the fused opt kernels serve this device (the only path that reads the addend).
@@ -1882,6 +2094,7 @@ impl MoeRoutedDevice {
         if tokens > 1 && rows <= DEDUP_MAX_ROWS && self.options.dedup {
             return self.run_dedup(cuda, opt, (gate, up, down), tokens_u32, rows_u32, operands);
         }
+        self.plan_ready.set(false);
         let gate_up_args = [
             gate.0,
             up.0,
@@ -1940,11 +2153,20 @@ impl MoeRoutedDevice {
     ) -> Result<(), String> {
         let experts = self.plan.geometry().experts as u64;
         let plan = self.gate_out.0;
+        // A matrix slice's records: the same offset into the record table, or null for raw planes.
+        let rec = |slice: Deviceptr| {
+            self.records
+                .as_ref()
+                .map_or(0, |records| records.table.0 + (slice.0 - self.table.0))
+        };
         // The stage's grouping: one block builds it for the whole grid, or every block builds its
         // own when the A/B arm is on (diagnostics.moe_plan_in_cta=1). Both produce the same plan.
         let in_cta = self.options.plan_in_cta;
+        let prebuilt = self.plan_ready.replace(false);
         let plan_in = if in_cta {
             0
+        } else if prebuilt {
+            plan
         } else {
             let args: [u64; OPT_MOE_PLAN_ARGS] = [
                 operands.ids.device.0,
@@ -1959,6 +2181,31 @@ impl MoeRoutedDevice {
         };
         // A block row per distinct expert; there are at most as many as rows, or as experts.
         let groups = rows.min(self.plan.geometry().experts as u32);
+        let (use_gu_mma, use_down_mma) = if !in_cta {
+            moe_dedup_mma_flags()
+        } else {
+            (false, false)
+        };
+        let (gu_kernel, down_kernel, down_threads) = match opt.dedup_mma.as_ref() {
+            Some([gu_mma, down_mma]) => (
+                if use_gu_mma { gu_mma.1 } else { opt.dedup[0].1 },
+                if use_down_mma {
+                    down_mma.1
+                } else {
+                    opt.dedup[1].1
+                },
+                if use_down_mma {
+                    256
+                } else {
+                    self.plan.geometry().dedup_down_threads() as u32
+                },
+            ),
+            None => (
+                opt.dedup[0].1,
+                opt.dedup[1].1,
+                self.plan.geometry().dedup_down_threads() as u32,
+            ),
+        };
         let args: [u64; OPT_MOE_GATE_UP_DEDUP_ARGS] = [
             gate.0,
             up.0,
@@ -1973,25 +2220,35 @@ impl MoeRoutedDevice {
             u64::from(self.plan.limit().to_bits()),
             plan,
             plan_in,
+            rec(gate),
+            rec(up),
         ];
+        let gu_threads = if use_gu_mma { 128 } else { 256 };
         cuda.launch(
-            opt.dedup[0].1,
+            gu_kernel,
             (
                 (self.plan.geometry().local_inter() / QUANT_BLOCK) as u32,
                 groups,
                 1,
             ),
-            (128, 1, 1),
+            (gu_threads, 1, 1),
             &args,
         )
         .map_err(|error| format!("moe_routed dedup: gate/up: {error}"))?;
+        let down_args: [u64; OPT_MOE_DOWN_DEDUP_ARGS] = [
+            down.0,
+            plan,
+            self.codes.0,
+            self.scales.0,
+            self.slot_acc.0,
+            0,
+        ];
+        // Two 32-column tiles per block (64 cols) for both SIMT and MMA down_dedup.
         cuda.launch(
-            opt.dedup[1].1,
-            // Two 32-column tiles per block (OPT_MOE_DD_TILES), two of a tile's local chunks a
-            // thread.
+            down_kernel,
             ((self.plan.geometry().dim / 64) as u32, groups, 1),
-            (self.plan.geometry().dedup_down_threads() as u32, 1, 1),
-            &[down.0, plan, self.codes.0, self.scales.0, self.slot_acc.0],
+            (down_threads, 1, 1),
+            &down_args,
         )
         .map_err(|error| format!("moe_routed dedup: down: {error}"))?;
         cuda.launch(

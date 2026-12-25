@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the D41 v2 window runner and the close-margin flip investigation.
+"""Unit tests for the parity v2 window runner and the close-margin flip investigation.
 
 Offline only: synthetic captures built with the same fixtures as the floor tests. No server, no GPU.
 """

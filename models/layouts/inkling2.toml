@@ -15,6 +15,25 @@
 
 schema = 1
 id = "inkling2-small"
+# The carried profile the serve installs whole (doc 11 S3b, D228: a profile states only what the serve applies).
+profile = "inkling2_small"
+# The strategy ledger the serve prints and holds itself to (doc 11 S2b).
+ledger = "inkling"
+
+# The release this layout describes (doc 11 S4, D231): what its checkpoint's config.json does
+# not say. The served card reads the model_type and vocabulary from the checkpoint, and serves
+# under the operator's --served-model-name, else the checkpoint's own hub id.
+# The release states no output ceiling of its own, so a reply is bounded by the window. The
+# checkpoint carries the vision tower and the DSpark drafter, and the release serves both.
+[release]
+id = "thinkingmachines/Inkling-2-Small"
+weights = "inkling2-small-nvfp4"
+family = "inkling2"
+label = "Inkling"
+context_tokens = 1_048_576
+max_output_tokens = 1_048_576
+world = 4
+vision = true
 
 [match]
 # config.json architectures and model_type. This is the only family-string comparison.
@@ -213,7 +232,7 @@ value = 1
 [[stacks.language.parts.facts]]
 name = "normalize"
 value = { key = "text_config.attn_res_normalize_values" }
-# The producer's types (transformers 5.24 modeling_inkling2.py, D128): a layer's input and
+# The producer's types (transformers 5.24 modeling_inkling2.py, D128: BF16 where the producer is BF16): a layer's input and
 # output are the model dtype (792, 855: `(residual + hidden_states).to(dtype)`), the residual
 # inside the layer f32 (783-787), the summaries the layer inputs (785, 1290), the mix over them
 # f32 throughout (728-737; `attention_input`, `mlp_input`, `final_input` keep_in_fp32, 1157-1167).
@@ -372,6 +391,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "model.llm.norm.weight"
@@ -381,6 +401,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+resident = "special-tokens"
 
 [[tensor]]
 name = "model.llm.unembed.weight"
@@ -403,6 +424,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+resident = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.0"
@@ -412,6 +434,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.1"
@@ -421,6 +444,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.2"
@@ -430,6 +454,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.3"
@@ -439,6 +464,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.4"
@@ -448,6 +474,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.5"
@@ -457,6 +484,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.6"
@@ -466,6 +494,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.7"
@@ -475,6 +504,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.8"
@@ -484,6 +514,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.9"
@@ -493,6 +524,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.10"
@@ -502,6 +534,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.11"
@@ -511,6 +544,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.12"
@@ -520,6 +554,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.13"
@@ -529,6 +564,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.14"
@@ -538,6 +574,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.15"
@@ -547,6 +584,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.16"
@@ -556,6 +594,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.17"
@@ -565,6 +604,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.18"
@@ -574,6 +614,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.19"
@@ -583,6 +624,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.20"
@@ -592,6 +634,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.21"
@@ -601,6 +644,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.22"
@@ -610,6 +654,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.23"
@@ -619,6 +664,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.24"
@@ -628,6 +674,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.25"
@@ -637,6 +684,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.26"
@@ -646,6 +694,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.27"
@@ -655,6 +704,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.28"
@@ -664,6 +714,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.29"
@@ -673,6 +724,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.30"
@@ -682,6 +734,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.31"
@@ -691,6 +744,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.32"
@@ -700,6 +754,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.33"
@@ -709,6 +764,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.34"
@@ -718,6 +774,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.35"
@@ -727,6 +784,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.36"
@@ -736,6 +794,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.37"
@@ -745,6 +804,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.38"
@@ -754,6 +814,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.39"
@@ -763,6 +824,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.40"
@@ -772,6 +834,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.41"
@@ -781,6 +844,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.42"
@@ -790,6 +854,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.43"
@@ -799,6 +864,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.44"
@@ -808,6 +874,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.45"
@@ -817,6 +884,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.46"
@@ -826,6 +894,7 @@ role = "attention"
 dtype = "f32"
 shape = ["3", "hidden"]
 split = "whole"
+one_rank = "mhc"
 
 # src/tensor.rs:256-263: one MLP query per layer.
 
@@ -837,6 +906,7 @@ role = "attention"
 dtype = "f32"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 
 [[tensor]]
@@ -859,6 +929,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["hidden", "1", "sconv_kernel"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 
 [[tensor]]
@@ -869,6 +940,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["hidden", "1", "sconv_kernel"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 
 # src/tensor.rs:303-362: fused query/dual, key/value, output, relative, gate and sink projections and the two L2 clip scales.
@@ -927,6 +999,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads * d_rel", "hidden"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -937,6 +1010,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads * head_dim", "hidden"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -947,6 +1021,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads", "hidden"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 # src/tensor.rs:345-350: d_rel x rel_extent.
@@ -959,6 +1034,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["d_rel", "rel_extent"]
 split = "whole"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -969,6 +1045,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads", "head_dim"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 [[tensor]]
@@ -979,6 +1056,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["heads", "d_rel"]
 split = "rows"
+one_rank = "attention-replicated"
 repeat = "layers"
 
 # src/tensor.rs:390-401: the router and its f32 correction bias are replicated.
@@ -1037,6 +1115,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
@@ -1048,6 +1127,7 @@ role = "norm"
 dtype = "bf16"
 shape = ["hidden"]
 split = "whole"
+one_rank = "mhc"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
@@ -1121,7 +1201,7 @@ split = "rows"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
-# The served expert split is the intermediate one (doc 09 D131, the crate's ExpertSplit::Intermediate,
+# The served expert split is the intermediate one (Inkling's intermediate expert split, D122, the crate's ExpertSplit::Intermediate,
 # src/tensor.rs:776-800): every rank holds every expert's even run of the 2,304 intermediate
 # columns. w13's rows interleave gate and up (row 2c the gate of column c, 2c + 1 its up), so its
 # run is axis 1 in whole pairs (tile = 2); w2 and its block scales run on their last axis, the same
@@ -1168,6 +1248,7 @@ role = "experts"
 dtype = "f32"
 shape = ["routed"]
 split = "whole"
+resident = "experts-column"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1179,6 +1260,7 @@ role = "experts"
 dtype = "f32"
 shape = ["1"]
 split = "whole"
+resident = "experts-column"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1214,6 +1296,7 @@ role = "experts"
 dtype = "f32"
 shape = ["routed"]
 split = "whole"
+resident = "experts-row"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1225,6 +1308,7 @@ role = "experts"
 dtype = "f32"
 shape = ["1"]
 split = "whole"
+resident = "experts-row"
 repeat = "layers"
 when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
@@ -1850,3 +1934,34 @@ role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
 split = "whole"
+
+# The prompt (doc 11, D173): the checkpoint's own chat_template.jinja builds it. The template's
+# effort_map (line 1) names none 0.0, minimal 0.1, low 0.2, medium 0.7, high 0.9, xhigh 0.99 and
+# max 0.99, and lines 13-16 take a number in [0.0, 0.99]; effort 0 asks for no thinking.
+[prompt]
+
+[prompt.effort]
+variable = "reasoning_effort"
+names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+range = [0.0, 0.99]
+off = ["none"]
+
+# The image processor (doc 11 V1a), from image_processing_inkling2.py: no resize (the
+# image's own pixels on the patch x merge cell grid, which the processor's size restates),
+# convert_to_rgb composites alpha onto an 8-pixel checkerboard of 204 and 153 (the top-left
+# square light), the cells' right and bottom edges are padded with the sample -1.0, and the
+# rescale and normalisation fuse into (v - 127.5) / 127.5; the host's sample table holds both, the
+# pad normalised once (doc 11 V1e), and the kernel only reads it. The template writes
+# <|content_image|> and <|end_message|> around the placeholder.
+[image]
+plan = "cells"
+form = "fused"
+mean = [0.5, 0.5, 0.5]
+std = [0.5, 0.5, 0.5]
+fill = -1.0
+placement = "none"
+alpha = "checkerboard"
+checker = { light = 204, dark = 153, square = 8 }
+span = "enclosed"
+open = "<|content_image|>"
+close = "<|end_message|>"

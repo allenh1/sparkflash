@@ -23,7 +23,7 @@
 // The W4A8 mixture-of-experts down-projection partial of specification 2.1/6.2: 384 routed experts
 // with top-6 routing and one shared expert, whose width is 576 per rank padded to 640, FP4 E2M1
 // weights with one ue8m0 scale per 32 values along the reduction dimension, against FP8 E4M3
-// activations with per-32 ue8m0 scales. The activation format is decision D14
+// activations with per-32 ue8m0 scales. The activation format is decision D14 (W4A8)
 // (docs/DECISIONS.md), and the three artefacts that settle it are:
 //
 //   * the checkpoint declares it - config.json:12-21 is quant_method "fp8", activation_scheme
@@ -42,7 +42,7 @@
 // milestone list names the weight format. An earlier version of this file took packed E2M1
 // activations and justified it with specification 6.2, which makes no activation claim at all.
 //
-// What it computes, exactly (decision D39, docs/DECISIONS.md; audit F7): ONE TENSOR-PARALLEL
+// What it computes, exactly (D39: native arithmetic, numeric acceptance, docs/DECISIONS.md; audit F7): ONE TENSOR-PARALLEL
 // RANK'S PARTIALS, in f32, into a per-(token, slot) accumulator. The released model splits one
 // expert's 2304-value intermediate width across four ranks (576 values each, padded to 640 here),
 // so an expert's w2 output is the f32 sum of four rank partials, and the released model rounds it
@@ -138,7 +138,7 @@
 #define SPARK_M4_MOE_THREADS (SPARK_M4_MOE_TILE_D * SPARK_M4_MOE_K_GROUPS)
 // The reduction walks the padded width in whole MX blocks.
 #define SPARK_M4_MOE_K_BLOCKS (SPARK_MOE_WIDTH_PADDED / SPARK_M4_QUANT_BLOCK)
-// The A operand is FP8 E4M3, one byte per value (D14). This is the pin that keeps a packed E2M1
+// The A operand is FP8 E4M3, one byte per value (D14: W4A8 expert GEMMs). This is the pin that keeps a packed E2M1
 // activation operand - half a byte per value, which is what this kernel read before D14 - from
 // returning quietly: the row stride below is derived from it, and the static_asserts fail the build
 // if it changes. m4_abi.rs pins the same text against a mutation, and src/mxfp4_ref.rs rejects an

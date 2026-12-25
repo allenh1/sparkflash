@@ -25,7 +25,7 @@
 //! It is not attention: flash_mla_csa2 (K5, the window/sink/FLSA stage) is the NEXT stage and is
 //! not launched here; the attention output that wo_a normally consumes is a declared host-built
 //! stand-in (below). It is not a chain pass: the K6 -> K7 host seam (widen the lo rank from bf16,
-//! D8-quantise it, exactly as M7 stage 7 does it) is declared and not claimed, and neither is the
+//! ceil-rule-quantise it, exactly as M7 stage 7 does it) is declared and not claimed, and neither is the
 //! residual add/hc_post that follows this pair. It is not a token, not a sequence and not end-to-end
 //! text: the positions are independent rows. Explicitly NOT claimed:
 //!   * attention, the sink, softmax, RoPE, the window-KV stage, the HSI candidate merge, the
@@ -58,12 +58,12 @@
 //! Activation operands are host-built and declared, because the checkpoint stores no activation for
 //! either stage:
 //!   * wo_a: the released K4 wkv latent of position t (computed by the CPU twin from the released
-//!     wkv weight + scales on that position's D8-quantised embed row), broadcast across all 64
+//!     wkv weight + scales on that position's ceil-rule-quantised embed row), broadcast across all 64
 //!     heads' 512-wide slices: for each group, its 4096-wide slice is the 512-wide latent repeated
 //!     8 times. That is the single-candidate attention output up to the sink-weighted scalar this
 //!     harness deliberately does not model (no attention, sink or softmax is claimed). The wkv
-//!     bytes and the D8 quantiser are real; the broadcast is declared.
-//!   * wo_b: the DEVICE wo_a lo_out of position t (bf16), widened to f32 and D8-quantised - the
+//!     bytes and the ceil-rule quantiser (D23) are real; the broadcast is declared.
+//!   * wo_b: the DEVICE wo_a lo_out of position t (bf16), widened to f32 and ceil-rule-quantised - the
 //!     chain's K6 -> K7 host seam as M7 stage 7 performs it. The operand is built once and is
 //!     identical for the device and the CPU twin, and the seam itself is NOT claimed.
 //!
@@ -86,7 +86,7 @@
 //!                   grouped kernel is explicitly the per-group dense GEMM, and M7 stage 7 measured
 //!                   K6 8,192/8,192 and K7 5,120/5,120 exact at this same real geometry.
 //!   determinism:    every launch is repeated on the same operands and all output bytes must match.
-//!   f32/FP8 control: each stage's activation quantiser gap - the D8 codes x ue8m0 scales, decoded,
+//!   f32/FP8 control: each stage's activation quantiser gap - the ceil-rule codes x ue8m0 scales, decoded,
 //!                   against the f32 operand - reported per stage and bounded at 10% of that
 //!                   operand's maximum absolute value (the m10/m11/m12 control style). It measures
 //!                   the activation-side FP8 cost and is NOT part of the exactness claim.
@@ -442,7 +442,7 @@ fn grouped_twin(
     out
 }
 
-/// The D8 quantiser's own gap: decoded codes x scales against the f32 value they quantised.
+/// The ceil-rule quantiser's own gap: decoded codes x scales against the f32 value they quantised.
 ///
 /// Returns (max abs gap, index, max abs source). The f32/FP8 control, not an exactness claim.
 fn activation_gap(source: &[f32], codes: &[u8], scales: &[u8]) -> (f32, usize, f32) {
@@ -629,7 +629,7 @@ fn run() -> Result<(), String> {
          contract (K ascending in 32-value blocks, ascending within a block, one f32 accumulation, \
          one bf16 rounding) and M7 stage 7 measured K6 8,192/8,192 and K7 5,120/5,120 exact at this \
          real geometry. Determinism: every launch repeats byte-identically. Separate controls: each \
-         stage's D8 activation quantisation gap (codes x scales against the f32 operand), bounded at \
+         stage's ceil-rule activation quantisation gap (codes x scales against the f32 operand), bounded at \
          10% of the operand maximum and not part of the exactness claim. NOT claimed: attention / \
          sink / softmax / RoPE / window-KV (K5 is the NEXT stage, m14), the residual add/hc_post, any \
          chain order or seam ledger, any token/text/end-to-end output, routing/SwiGLU/MoE/shared \
@@ -789,7 +789,7 @@ fn run() -> Result<(), String> {
     );
     println!(
         "declared attention-output stand-in: the released K4 wkv latent of each position (CPU twin on \
-         the D8-quantised embed row), broadcast across the 64 heads' 512-wide slices (each group's \
+         the ceil-rule-quantised embed row), broadcast across the 64 heads' 512-wide slices (each group's \
          4096-wide slice = the latent repeated 8 times); this is the single-candidate attention \
          output up to the sink-weighted scalar, and no attention/sink/softmax is claimed",
     );
@@ -806,7 +806,7 @@ fn run() -> Result<(), String> {
     }
     let wo_a_activations = quantise_rows(&attention_operands)?;
     println!(
-        "wo_a activation operands: {} positions x {} E4M3 codes, {} ue8m0 scales (D8 quantiser)",
+        "wo_a activation operands: {} positions x {} E4M3 codes, {} ue8m0 scales (ceil-rule quantiser)",
         args.tokens,
         ATTENTION_WIDTH,
         ATTENTION_WIDTH / QUANT_BLOCK
@@ -1019,7 +1019,7 @@ fn run() -> Result<(), String> {
     );
     let wo_a_control_ok = control_gap_within_bar(wo_a_control_max, wo_a_control_max_source);
     println!(
-        "K6 wo_a f32/FP8 control: worst D8 activation gap {:e} against operand max {:e} ({:.4}%; bar \
+        "K6 wo_a f32/FP8 control: worst ceil-rule activation gap {:e} against operand max {:e} ({:.4}%; bar \
          {:.0}%)",
         wo_a_control_max,
         wo_a_control_max_source,
@@ -1157,7 +1157,7 @@ fn run() -> Result<(), String> {
         ),
     ));
 
-    // --- the declared K6 -> K7 host seam: device lo_out widened and D8-quantised ---------------
+    // --- the declared K6 -> K7 host seam: device lo_out widened and ceil-rule-quantised ---------------
     let mut wo_b_sources: Vec<Vec<f32>> = Vec::with_capacity(args.tokens);
     for token in 0..args.tokens {
         let start = token * WO_A_OUT;
@@ -1171,7 +1171,7 @@ fn run() -> Result<(), String> {
     let wo_b_activations = quantise_rows(&wo_b_sources)?;
     println!(
         "K7 wo_b activation operand (declared K6 -> K7 host seam): the device wo_a lo_out widened \
-         from bf16 and D8-quantised, {} positions x {} codes, {} scales - identical for device and \
+         from bf16 and ceil-rule-quantised, {} positions x {} codes, {} scales - identical for device and \
          twin, and the seam itself is NOT claimed",
         args.tokens,
         WO_A_OUT,
@@ -1298,7 +1298,7 @@ fn run() -> Result<(), String> {
     );
     let wo_b_control_ok = control_gap_within_bar(wo_b_gap, wo_b_max_source);
     println!(
-        "K7 wo_b f32/FP8 control: max D8 activation gap {wo_b_gap:e} against operand max \
+        "K7 wo_b f32/FP8 control: max ceil-rule activation gap {wo_b_gap:e} against operand max \
          {wo_b_max_source:e} ({:.4}%; bar {:.0}%)",
         100.0 * wo_b_gap / wo_b_max_source,
         100.0 * CONTROL_BAR,

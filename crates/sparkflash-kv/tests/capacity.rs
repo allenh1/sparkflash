@@ -28,6 +28,7 @@ fn config(uma: u64, dram: u64, nvme: u64, swa: usize) -> KvCacheConfig {
         nvme_pages: nvme,
         swa_tail_slots: swa,
         nvme_path: None,
+        pool: None,
     }
 }
 
@@ -130,6 +131,7 @@ fn the_memory_budget_rejects_an_oversized_configuration() {
         nvme_pages: 0,
         swa_tail_slots: 0,
         nvme_path: None,
+        pool: None,
     };
     let error = KvCache::new(oversized).expect_err("over budget");
     assert!(matches!(error, KvError::BudgetExceeded { .. }));
@@ -140,6 +142,7 @@ fn the_memory_budget_rejects_an_oversized_configuration() {
         nvme_pages: 0,
         swa_tail_slots: 0,
         nvme_path: None,
+        pool: None,
     };
     assert!(KvCache::new(exact).is_ok());
 }

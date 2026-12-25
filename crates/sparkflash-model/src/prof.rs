@@ -15,8 +15,8 @@
 //! Per-stage device timings behind one declared switch.
 //!
 //! Every device arm that wanted to know where a step's milliseconds go grew its own accumulator,
-//! its own print format and its own meaning for "rows": Qwen4-Exp's `SPARKFLASH_QWEN4_PROF` is
-//! the only one, and GLM-5.3-Flash had none, which is why its 86 ms step could only be reasoned
+//! its own print format and its own meaning for "rows": Qwen4-Exp's `SPARKFLASH_QWEN4_PROF` was
+//! the only one (its shared name is `SPARKFLASH_PROF`), and GLM-5.3-Flash had none, which is why its 86 ms step could only be reasoned
 //! about from a model rather than measured. This module is the accumulator and the report; an arm
 //! places marks and owns the switch.
 //!

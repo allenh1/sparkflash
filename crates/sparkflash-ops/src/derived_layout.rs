@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The layout of a checkpoint no shipped or cached layout describes (doc 09 D137-D138).
+//! The layout of a checkpoint no shipped or cached layout describes (a layout derived from the shared naming, D137, with the Hugging Face decoder template's arithmetic, D138).
 //!
 //! The base reads every checkpoint through a layout ([sparkflash_model::layout]): `[[tensor]]`
 //! rows map stored names to the base's slots and `[stacks.language.parts]` state the producer's
@@ -33,7 +33,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 use sparkflash_model::Architecture;
-use sparkflash_model::architecture::{AttentionKind, Ffn, Score, WeightFormat};
+use sparkflash_model::architecture::{AttentionKind, Ffn, OutputGate, Score, WeightFormat};
 use sparkflash_weights::dtype::DType;
 use sparkflash_weights::weights::WeightSource;
 
@@ -74,6 +74,9 @@ struct Reading {
     kind: Option<(&'static str, &'static str)>,
     /// The runs a fused projection's first axis stacks.
     sections: Vec<String>,
+    /// The resident group a row its role and split place in none is held in (the shipped
+    /// layouts' `resident` key).
+    resident: Option<&'static str>,
 }
 
 impl Reading {
@@ -87,6 +90,7 @@ impl Reading {
             repeat: Repeat::Once,
             kind: None,
             sections: Vec::new(),
+            resident: None,
         }
     }
 
@@ -149,6 +153,8 @@ struct Reader<'a, S: WeightSource + ?Sized> {
     architecture: &'a Architecture,
     root: &'static str,
     rows: Rows,
+    /// Every stored name a row reads, so the names beside the decoder are the rest.
+    claimed: BTreeSet<String>,
 }
 
 impl<S: WeightSource + ?Sized> Reader<'_, S> {
@@ -224,7 +230,7 @@ impl<S: WeightSource + ?Sized> Reader<'_, S> {
                      inverse scale a block-scaled projection keeps beside it"
                 )
             })?;
-            // A key/value split's plane states its block, since heads may share one (D142).
+            // A key/value split's plane states its block, since heads may share one.
             let tile = (scale.split == "kv_rows").then_some(FP8_BLOCK);
             self.record(&companion, layer, expert, scale, class, tile)?;
         }
@@ -240,6 +246,7 @@ impl<S: WeightSource + ?Sized> Reader<'_, S> {
         class: &'static str,
         tile: Option<usize>,
     ) -> Result<(), String> {
+        self.claimed.insert(name.to_owned());
         let template = self.template(name, layer, expert);
         let index = match self.rows.at.get(&template) {
             Some(index) => *index,
@@ -422,6 +429,7 @@ pub fn derive<S: WeightSource + ?Sized>(
         architecture,
         root: dialect.layer_root(),
         rows: Rows::default(),
+        claimed: BTreeSet::new(),
     };
     reader.add(
         &names.embed,
@@ -441,7 +449,7 @@ pub fn derive<S: WeightSource + ?Sized>(
         Reading::new("norm.weight", "rms_norm", "norm", &["hidden"]),
     )?;
     let (mut gqa, mut gdn, mut dense, mut moe) = (false, false, false, false);
-    let (mut qk_norm, mut gated) = (false, false);
+    let (mut qk_norm, mut gate) = (false, None);
     for (layer, spelled) in architecture.layers.iter().zip(&names.layers) {
         let index = layer.index;
         reader.add(
@@ -477,12 +485,13 @@ pub fn derive<S: WeightSource + ?Sized>(
                     o,
                     q_norm,
                     k_norm,
+                    g,
                 },
                 AttentionKind::Gqa { output_gate, .. },
             ) => {
                 gqa = true;
-                gated |= *output_gate;
-                let query = if *output_gate {
+                gate = gate.or(*output_gate);
+                let query = if *output_gate == Some(OutputGate::QueryChannels) {
                     "2 * heads * head_dim"
                 } else {
                     "heads * head_dim"
@@ -524,6 +533,16 @@ pub fn derive<S: WeightSource + ?Sized>(
                     ),
                 ] {
                     reader.add(name, Some(index), None, reading)?;
+                }
+                // A gate of its own: one value a head, or one a channel, cut by head.
+                let gate_rows = match output_gate {
+                    Some(OutputGate::OwnHeads) => Some("heads"),
+                    Some(OutputGate::OwnChannels) => Some("heads * head_dim"),
+                    Some(OutputGate::QueryChannels) | None => None,
+                };
+                if let (Some(rows), Some(g)) = (gate_rows, g) {
+                    let reading = at("layers.{layer}.attn.wg.weight", &[rows, "hidden"], "rows");
+                    reader.add(g, Some(index), None, reading)?;
                 }
                 for (name, slot) in [
                     (q_norm, "layers.{layer}.attn.q_head_norm.weight"),
@@ -698,6 +717,8 @@ pub fn derive<S: WeightSource + ?Sized>(
                     )
                     .layers(kind);
                     reading.split = "whole";
+                    // Held whole beside the router, as the shipped Qwen layouts state it.
+                    reading.resident = Some("router");
                     reader.add(gate, Some(index), None, reading)?;
                 }
             }
@@ -741,13 +762,26 @@ pub fn derive<S: WeightSource + ?Sized>(
         set(&mut parts, "rms_norm", "weight", text("zero_centred"));
         set(&mut parts, "rms_norm", "weight_multiply", text("f32"));
     }
-    if gqa && gated {
-        set(
-            &mut parts,
-            "gqa_attention",
-            "gate_activation",
-            text("sigmoid"),
-        );
+    match gate.filter(|_| gqa) {
+        Some(OutputGate::QueryChannels) => {
+            set(
+                &mut parts,
+                "gqa_attention",
+                "gate_activation",
+                text("sigmoid"),
+            );
+        }
+        // transformers' Laguna: `softplus(g_proj(x).float())`, cast back to the input type.
+        Some(own @ (OutputGate::OwnHeads | OutputGate::OwnChannels)) => {
+            set(
+                &mut parts,
+                "gqa_attention",
+                "gate_activation",
+                text("softplus"),
+            );
+            set(&mut parts, "gqa_attention", "gate_form", text(own.name()));
+        }
+        None => {}
     }
     if gqa && qk_norm {
         set(&mut parts, "gqa_attention", "qk_norm", text("rms"));
@@ -835,6 +869,8 @@ pub fn derive<S: WeightSource + ?Sized>(
         _ => {}
     }
 
+    let beside = beside_the_decoder(&reader)?;
+
     let mut out = String::new();
     let quantization = architecture.quantization.method.as_deref();
     let id = match quantization {
@@ -854,8 +890,8 @@ pub fn derive<S: WeightSource + ?Sized>(
     };
     let _ = writeln!(
         out,
-        "# Derived by sparkflash from the checkpoint's own headers (doc 09 D137); the parts are\n\
-         # {TEMPLATE_ORIGIN}'s (D138) and the facts its tensors and configuration prove.\n"
+        "# Derived by sparkflash from the checkpoint's own headers (D137: a layout derived from the shared naming); the parts are\n\
+         # {TEMPLATE_ORIGIN}'s (D138: the Hugging Face decoder template) and the facts its tensors and configuration prove.\n"
     );
     let _ = writeln!(out, "schema = 1\nid = {}\n", text(&id));
     let _ = writeln!(out, "[match]");
@@ -920,6 +956,9 @@ pub fn derive<S: WeightSource + ?Sized>(
             if !reading.sections.is_empty() {
                 let _ = writeln!(out, "sections = [{}]", list(&reading.sections));
             }
+            if let Some(group) = reading.resident {
+                let _ = writeln!(out, "resident = {}", text(group));
+            }
             match reading.repeat {
                 Repeat::Once => {}
                 Repeat::Layers => {
@@ -946,7 +985,92 @@ pub fn derive<S: WeightSource + ?Sized>(
             }
         }
     }
+    for (name, part, class, shape) in &beside {
+        let _ = writeln!(out, "\n[[tensor]]\nname = {}", text(name));
+        let stack = if *part == "vision" { "vision" } else { "draft" };
+        let _ = writeln!(
+            out,
+            "part = {}\nrole = {}\nstack = {}",
+            text(part),
+            text(part),
+            text(stack)
+        );
+        let shape = shape
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "dtype = {}\nshape = [{shape}]\nsplit = \"whole\"",
+            text(class)
+        );
+        let _ = writeln!(
+            out,
+            "unloaded = {}",
+            text(&format!(
+                "the {} the derived decoder does not read; the plan places nothing for it",
+                if *part == "vision" {
+                    "vision tower"
+                } else {
+                    "draft stage"
+                }
+            ))
+        );
+    }
     Ok(out)
+}
+
+/// The stored names no decoder row reads, each with the stack it sits in
+/// ([crate::naming::beside_the_decoder]), its stored class and its shape. A derived layout states
+/// them stored but unloaded: its template reads the decoder alone, and a tower or draft stage
+/// with no row would stop the plan at the first of their names.
+///
+/// # Errors
+/// A stored name that is neither the decoder's nor beside it in the shared spelling, or one
+/// stored in a class no layout row names.
+///
+/// One entry: the stored name, the class of the row that refused it, the spelling that was
+/// tried, and the shapes those spellings would have needed.
+type BesideTheDecoder = Vec<(String, &'static str, &'static str, Vec<usize>)>;
+
+fn beside_the_decoder<S: WeightSource + ?Sized>(
+    reader: &Reader<'_, S>,
+) -> Result<BesideTheDecoder, String> {
+    let mut beside = Vec::new();
+    for name in reader.source.names() {
+        if reader.claimed.contains(&name) {
+            continue;
+        }
+        let part = crate::naming::beside_the_decoder(&name).ok_or_else(|| {
+            format!(
+                "the checkpoint stores {name}, which is neither a decoder tensor nor a vision \
+                 tower's or draft stage's in the shared spelling; this family needs a layout of \
+                 its own"
+            )
+        })?;
+        let spec = reader
+            .source
+            .spec(&name)
+            .map_err(|error| format!("the checkpoint's {name} cannot be read: {error}"))?;
+        let class = match spec.dtype {
+            DType::BF16 => "bf16",
+            DType::F32 => "f32",
+            DType::F8E4M3 => "f8e4m3",
+            DType::F8E8M0 => "f8e8m0",
+            DType::U8 => "u8",
+            DType::I64 => "i64",
+            other => {
+                return Err(format!(
+                    "{name} is stored {other:?}, which no layout row names; this family needs a \
+                     layout of its own"
+                ));
+            }
+        };
+        beside.push((name, part, class, spec.shape.clone()));
+    }
+    beside.sort();
+    Ok(beside)
 }
 
 /// Derive `source`'s layout ([derive]) and register it for this process

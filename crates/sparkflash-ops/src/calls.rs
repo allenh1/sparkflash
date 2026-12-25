@@ -142,6 +142,30 @@ pub const fn swiglu_held(gate: u64, up: u64, out: u64, count: usize, limit: f32)
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
+/// `token_swiglu_held_parts`: [swiglu_held] over `count` values whose gate and up sums a K-sliced
+/// projection left in `parts` planes of `count` floats each, added in plane order.
+#[must_use]
+pub const fn swiglu_held_parts(
+    (gate, up): (u64, u64),
+    out: u64,
+    count: usize,
+    limit: f32,
+    parts: usize,
+) -> Call<7> {
+    flat(
+        count,
+        [
+            gate,
+            up,
+            out,
+            count as u64,
+            limit.to_bits() as u64,
+            parts as u64,
+            count as u64,
+        ],
+    )
+}
+
 /// `token_combine_held`: `rows` tokens' `topk` held expert outputs `y` ([rows][topk][dim]) times
 /// their BF16 weights ([rows][topk]), summed in slot order, rounded and added to the held `shared`
 /// output, as BF16 words at `out` ([combine_held_gated] with no gate and no order).
@@ -178,6 +202,31 @@ pub const fn combine_held_gated(
             dim as u64,
             topk as u64,
             weight_stride as u64,
+        ],
+    }
+}
+
+/// `token_combine_held_summed`: [combine_held_gated]'s call `held` with the routed sum rounded
+/// after every add where `rounded` (`moe.combine = bfloat16`) and multiplied by `scale` in BF16
+/// before the shared row is added (`moe.route_scale = routed_sum`; one leaves it).
+#[must_use]
+pub const fn combine_held_summed(held: Call<9>, rounded: bool, scale: f32) -> Call<11> {
+    let [y, weights, shared, gate, indices, out, dim, topk, stride] = held.args;
+    Call {
+        grid: held.grid,
+        block: held.block,
+        args: [
+            y,
+            weights,
+            shared,
+            gate,
+            indices,
+            out,
+            dim,
+            topk,
+            stride,
+            rounded as u64,
+            scale.to_bits() as u64,
         ],
     }
 }
@@ -443,6 +492,172 @@ impl Rope {
     }
 }
 
+/// A rotary's frequency table on the device (`token_rope_table`, doc 12 G4): the frequency of
+/// each of the turned span's pairs (f32, as `sparkflash_weights::gqa::yarn_frequencies` computes
+/// them) and the factor the cosine and sine take before they narrow (YaRN's attention factor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeTable {
+    /// The frequencies, `rotary / 2` f32.
+    pub frequencies: u64,
+    /// The cosine and sine's factor.
+    pub factor: f32,
+}
+
+impl Rope {
+    /// The same turn at `table`'s frequencies (`token_rope_table`): a block a (head, row), the
+    /// first `rotary` floats of a head turning.
+    #[must_use]
+    pub const fn table_call(&self, typed: bool, table: RopeTable) -> Call<9> {
+        Call {
+            grid: (self.heads as u32, self.tokens as u32, 1),
+            block: (ROPE_BLOCK, 1, 1),
+            args: [
+                self.rows,
+                self.head_dim as u64,
+                table.frequencies,
+                (self.rotary / 2) as u64,
+                table.factor.to_bits() as u64,
+                self.position as u64,
+                self.row_stride as u64,
+                self.tokens as u64,
+                typed as u64,
+            ],
+        }
+    }
+}
+
+/// The words a lane's multimodal rotary table holds an image (`TOKEN_MROPE_WORDS`): its first
+/// placeholder's slot, its placeholders, its merged grid's width, the position its first
+/// placeholder turns at and the position the slot after its last placeholder turns at.
+pub const MROPE_WORDS: usize = 5;
+
+/// A lane's multimodal rotary table on the device: `images` entries of [MROPE_WORDS] `u32`
+/// ([mrope_words]), in prompt order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MropeTable {
+    /// The table.
+    pub spans: u64,
+    /// Its images (at least one: a lane with none turns through `token_rope`).
+    pub images: usize,
+}
+
+/// Which interleaved frequencies the height and width axes take (Qwen's `mrope_section[1..]`):
+/// frequency `3k + 1` below `3 h_pairs` turns at the height, `3k + 2` below `3 w_pairs` at the
+/// width, every other at the time axis (`token_mrope_axis`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MropeSections {
+    /// The height's frequencies.
+    pub h_pairs: usize,
+    /// The width's frequencies.
+    pub w_pairs: usize,
+}
+
+/// One image's placeholders in a prompt, for [mrope_words]: the slot of its first placeholder
+/// and its merged grid (`rows x columns` placeholders in raster order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MropeImage {
+    /// The first placeholder's slot.
+    pub first: usize,
+    /// The merged grid's rows.
+    pub rows: usize,
+    /// The merged grid's columns.
+    pub columns: usize,
+}
+
+/// The table `token_mrope_position` reads for a prompt's images in prompt order (Qwen's
+/// `get_rope_index`): text turns at one position on every axis, counting on from the last;
+/// placeholder `i` of an image whose first placeholder would turn at `base` turns at `(base,
+/// base + i / columns, base + i % columns)`; the text after it resumes at `base + max(rows,
+/// columns)`.
+///
+/// # Errors
+/// Images out of order or overlapping, an empty grid, or a position past `u32`, by name.
+pub fn mrope_words(images: &[MropeImage]) -> Result<Vec<u32>, String> {
+    let mut words = Vec::with_capacity(images.len() * MROPE_WORDS);
+    // The position a slot turns at is the slot plus this shift, between images.
+    let mut shift: i64 = 0;
+    let mut end = 0usize;
+    for (index, image) in images.iter().enumerate() {
+        let tokens = image.rows * image.columns;
+        if tokens == 0 {
+            return Err(format!("the rotary's image {index} has an empty grid"));
+        }
+        if image.first < end {
+            return Err(format!(
+                "the rotary's image {index} starts at slot {} inside the one before (to {end})",
+                image.first
+            ));
+        }
+        let base = image.first as i64 + shift;
+        let next = base + image.rows.max(image.columns) as i64;
+        end = image.first + tokens;
+        shift = next - end as i64;
+        let word = |value: i64| {
+            u32::try_from(value)
+                .map_err(|_| format!("the rotary's image {index} turns at {value}, past u32"))
+        };
+        words.extend([
+            word(image.first as i64)?,
+            word(tokens as i64)?,
+            word(image.columns as i64)?,
+            word(base)?,
+            word(next)?,
+        ]);
+    }
+    Ok(words)
+}
+
+/// The host twin of `token_mrope_position`: the (time, height, width) positions `slot` turns at
+/// under `words` ([mrope_words]).
+#[must_use]
+pub fn mrope_position(slot: usize, words: &[u32]) -> (usize, usize, usize) {
+    let mut position = slot;
+    for entry in words.as_chunks::<MROPE_WORDS>().0 {
+        let [first, tokens, width, base, next] = entry.map(|word| word as usize);
+        if slot < first {
+            break;
+        }
+        let inside = slot - first;
+        if inside < tokens {
+            return (base, base + inside / width, base + inside % width);
+        }
+        position = next + (inside - tokens);
+    }
+    (position, position, position)
+}
+
+impl Rope {
+    /// [Self::typed_call] for a lane whose prompt holds images (`token_rope_mrope`): each
+    /// frequency turns at its axis's position of the row's slot under `table`.
+    #[must_use]
+    pub const fn mrope_call(
+        &self,
+        typed: bool,
+        table: MropeTable,
+        sections: MropeSections,
+    ) -> Call<12> {
+        let plain = self.typed_call(typed);
+        Call {
+            grid: plain.grid,
+            block: plain.block,
+            args: [
+                plain.args[0],
+                plain.args[1],
+                plain.args[2],
+                plain.args[3],
+                plain.args[4],
+                plain.args[5],
+                plain.args[6],
+                plain.args[7],
+                table.spans,
+                table.images as u64,
+                sections.h_pairs as u64,
+                sections.w_pairs as u64,
+            ],
+        }
+    }
+}
+
 /// The warps of a row GEMV block (`token_gemv_bf16`): [BLOCK] threads.
 pub const GEMV_WARPS: usize = BLOCK as usize / 32;
 
@@ -671,6 +886,187 @@ impl FullAttention {
                 self.position as u64,
                 self.heads as u64,
                 self.head_dim as u64,
+            ],
+        }
+    }
+}
+
+/// The query rows a `gqa_attn_mma` block takes (`SHARED_ATTN_Q`).
+pub const GROUPED_MMA_Q: usize = 16;
+/// The keys a `gqa_attn_mma` tile holds (`SHARED_ATTN_KEYS`).
+pub const GROUPED_MMA_KEYS: usize = 32;
+/// The most query heads a key/value head `gqa_attn_mma` takes (`GQA_ATTN_MMA_GROUPS`).
+pub const GROUPED_MMA_GROUPS: usize = 16;
+
+/// The keys of a `gqa_attn_mma` chunk: a row's keys are cut at its multiples of absolute
+/// position, each chunk walked from an empty state and the chunks merged in ascending order
+/// (doc 12 L5). A row whose live keys lie in one chunk takes the unchunked walk's bits.
+pub const GROUPED_MMA_CHUNK_KEYS: usize = 1024;
+
+/// `gqa_attn_mma`'s symbol for a head `head_dim` wide, if one is built.
+#[must_use]
+pub const fn grouped_mma_symbol(head_dim: usize) -> Option<&'static str> {
+    match head_dim {
+        16 => Some("gqa_attn_mma16"),
+        64 => Some("gqa_attn_mma64"),
+        128 => Some("gqa_attn_mma128"),
+        256 => Some("gqa_attn_mma256"),
+        _ => None,
+    }
+}
+
+/// `gqa_attn_mma_combine`'s symbol for a head `head_dim` wide, if one is built.
+#[must_use]
+pub const fn grouped_mma_combine_symbol(head_dim: usize) -> Option<&'static str> {
+    match head_dim {
+        16 => Some("gqa_attn_mma_combine16"),
+        64 => Some("gqa_attn_mma_combine64"),
+        128 => Some("gqa_attn_mma_combine128"),
+        256 => Some("gqa_attn_mma_combine256"),
+        _ => None,
+    }
+}
+
+/// `gqa_attn_mma`'s dynamic shared memory at `group` query heads a key/value head: the group's
+/// BF16 query rows, a key tile and a value tile (53,248 bytes at Laguna's sliding layers at world
+/// 4: nine heads of 128).
+#[must_use]
+pub const fn grouped_mma_shared_bytes(group: usize, head_dim: usize) -> u32 {
+    ((group * GROUPED_MMA_Q + 2 * GROUPED_MMA_KEYS) * head_dim * 2) as u32
+}
+
+/// `gqa_attn_mma{head_dim}`: causal grouped-query attention of `tokens` query rows at absolute
+/// `position` on the tensor cores in a BF16 producer's types, over a BF16
+/// `[position][kv_heads * head_dim]` key and value cache, each row seeing the `window` keys
+/// through its own (every causal key at 0). The attended heads narrow to BF16 into `out`, times
+/// the BF16 of the softplus of `gate`'s value for the head (`gate_span` = `head_dim`) or channel
+/// (`gate_span` = 1) where `gate` is not null (doc 12 L3).
+///
+/// A row's keys are cut into [GROUPED_MMA_CHUNK_KEYS] chunks (doc 12 L5). With `splits` 0 each
+/// block walks and merges its chunks itself; with `splits` > 0 (at most [GROUPED_MMA_Q] rows,
+/// `splits` = [Self::chunks]) a block a chunk leaves it in `partials` and [Self::combine]
+/// merges them. The two take the same bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupedMma {
+    /// The queries, `[tokens][q_stride]` f32.
+    pub query: u64,
+    /// The cached keys, BF16.
+    pub keys: u64,
+    /// The cached values, BF16.
+    pub values: u64,
+    /// The own gate's projection, `[tokens][gate_stride]` f32, or 0.
+    pub gate: u64,
+    /// The attended heads, `[tokens][out_stride]` f32.
+    pub out: u64,
+    /// The first row's absolute position.
+    pub position: usize,
+    /// The query rows.
+    pub tokens: usize,
+    /// The query heads.
+    pub heads: usize,
+    /// The key/value heads.
+    pub kv_heads: usize,
+    /// The keys a row sees through its own, 0 for every causal key.
+    pub window: usize,
+    /// A query row's floats.
+    pub q_stride: usize,
+    /// An output row's floats.
+    pub out_stride: usize,
+    /// A gate row's floats.
+    pub gate_stride: usize,
+    /// The channels one gate value multiplies.
+    pub gate_span: usize,
+    /// The split chunks' partials, `[tokens][heads][splits][head_dim + 2]` f32, or 0.
+    pub partials: u64,
+    /// 0: each block merges its own chunks. Else the launch's [Self::chunks], a block each.
+    pub splits: usize,
+}
+
+impl GroupedMma {
+    /// The key chunks a one-block launch walks: from the chunk of the first row's first tile to
+    /// the last row's.
+    #[must_use]
+    pub const fn chunks(position: usize, tokens: usize, window: usize) -> usize {
+        let first = if window > 0 && position + 1 > window {
+            position + 1 - window
+        } else {
+            0
+        };
+        let start = first / GROUPED_MMA_KEYS * GROUPED_MMA_KEYS;
+        let last = position + tokens.saturating_sub(1);
+        last / GROUPED_MMA_CHUNK_KEYS - start / GROUPED_MMA_CHUNK_KEYS + 1
+    }
+
+    /// The partial floats a split launch of `tokens` rows of `heads` heads over `splits` chunks
+    /// takes.
+    #[must_use]
+    pub const fn partial_floats(
+        tokens: usize,
+        heads: usize,
+        head_dim: usize,
+        splits: usize,
+    ) -> usize {
+        tokens * heads * splits * (head_dim + 2)
+    }
+
+    /// A block a (sixteen rows, key/value head[, split chunk]), a warp a query head of its group.
+    #[must_use]
+    pub const fn call(&self) -> Call<18> {
+        let group = match self.heads.checked_div(self.kv_heads) {
+            Some(group) => group,
+            None => 1,
+        };
+        Call {
+            grid: (
+                self.tokens.div_ceil(GROUPED_MMA_Q) as u32,
+                self.kv_heads as u32,
+                if self.splits > 0 {
+                    self.splits as u32
+                } else {
+                    1
+                },
+            ),
+            block: ((group * 32) as u32, 1, 1),
+            args: [
+                self.query,
+                self.keys,
+                self.values,
+                self.gate,
+                self.out,
+                self.position as u64,
+                self.tokens as u64,
+                self.heads as u64,
+                self.kv_heads as u64,
+                self.window as u64,
+                self.q_stride as u64,
+                self.out_stride as u64,
+                self.gate_stride as u64,
+                self.gate_span as u64,
+                // A linear cache: an absolute position is its row (a ring is doc 12 L6's).
+                0,
+                GROUPED_MMA_CHUNK_KEYS as u64,
+                self.partials,
+                self.splits as u64,
+            ],
+        }
+    }
+
+    /// `gqa_attn_mma_combine{head_dim}` after a split [Self::call]: a block a (row, query
+    /// head), a thread two channels. `head_dim` is the layer's.
+    #[must_use]
+    pub const fn combine(&self, head_dim: usize) -> Call<8> {
+        Call {
+            grid: (self.tokens as u32, self.heads as u32, 1),
+            block: ((head_dim / 2) as u32, 1, 1),
+            args: [
+                self.partials,
+                self.gate,
+                self.out,
+                self.heads as u64,
+                self.splits as u64,
+                self.out_stride as u64,
+                self.gate_stride as u64,
+                self.gate_span as u64,
             ],
         }
     }
@@ -1037,6 +1433,102 @@ pub const fn relative_gate_rows(attended: u64, gate: u64, out: u64, count: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Qwen's `get_rope_index` for one prompt, written as the reference reads: text runs count
+    /// on from the last position, an image's placeholders sit at (st, st + row, st + column) and
+    /// the text after resumes at st + max(rows, columns).
+    fn rope_index(slots: usize, images: &[MropeImage]) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        let mut next = 0usize;
+        let mut slot = 0usize;
+        for image in images {
+            while slot < image.first {
+                out.push((next, next, next));
+                next += 1;
+                slot += 1;
+            }
+            let st = next;
+            for index in 0..image.rows * image.columns {
+                out.push((st, st + index / image.columns, st + index % image.columns));
+            }
+            slot += image.rows * image.columns;
+            next = st + image.rows.max(image.columns);
+        }
+        while slot < slots {
+            out.push((next, next, next));
+            next += 1;
+            slot += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn the_rotary_table_turns_every_slot_where_get_rope_index_does() {
+        let cases: [&[MropeImage]; 4] = [
+            &[],
+            &[MropeImage {
+                first: 5,
+                rows: 3,
+                columns: 7,
+            }],
+            &[
+                MropeImage {
+                    first: 1,
+                    rows: 8,
+                    columns: 2,
+                },
+                MropeImage {
+                    first: 19,
+                    rows: 4,
+                    columns: 4,
+                },
+            ],
+            &[
+                MropeImage {
+                    first: 3,
+                    rows: 2,
+                    columns: 2,
+                },
+                MropeImage {
+                    first: 7,
+                    rows: 1,
+                    columns: 5,
+                },
+                MropeImage {
+                    first: 40,
+                    rows: 6,
+                    columns: 3,
+                },
+            ],
+        ];
+        for images in cases {
+            let words = mrope_words(images).unwrap();
+            for (slot, want) in rope_index(80, images).into_iter().enumerate() {
+                assert_eq!(
+                    mrope_position(slot, &words),
+                    want,
+                    "slot {slot} of {images:?}"
+                );
+            }
+        }
+        let overlap = [
+            MropeImage {
+                first: 3,
+                rows: 2,
+                columns: 2,
+            },
+            MropeImage {
+                first: 5,
+                rows: 1,
+                columns: 1,
+            },
+        ];
+        assert!(
+            mrope_words(&overlap)
+                .unwrap_err()
+                .contains("inside the one before")
+        );
+    }
 
     #[test]
     fn the_attention_and_projection_calls_are_the_arms_old_lists() {

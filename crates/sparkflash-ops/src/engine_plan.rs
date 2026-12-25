@@ -48,7 +48,7 @@ use sparkflash_weights::weights::WeightSource;
 use thiserror::Error;
 
 use crate::gemv::GEMV_MAX_BATCH;
-use crate::plan::{GroupedFp8Body, ModelFamily, PartGeometry, Precision};
+use crate::plan::{GroupedFp8Body, PartGeometry, Precision};
 use crate::resolver::PlanContext;
 
 /// One part instance's position: the part kind and its layout block, or `None` for a global.
@@ -333,7 +333,7 @@ impl EnginePlan {
             .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
         let mut architecture = Architecture::from_json(&text)?;
         // The documents beside it are the checkpoint's word too: the release's quantization
-        // groups (Inkling's per-layer formats and activation rules, D127) and the processor's
+        // groups (Inkling's per-layer formats and activation rules, D127: activations follow the release's recipe) and the processor's
         // image placeholder (Inkling's, which config.json does not name).
         if let Some(directory) = path.parent() {
             architecture.apply_sibling_documents(directory)?;
@@ -394,12 +394,8 @@ impl EnginePlan {
         // the operand precision: a block mixer stored in f32 and an attention stored in bf16 are
         // both exact even beside NVFP4 experts.
         let (formats, shared_formats, shared_expert_formats) = stored_formats(&architecture)?;
-        let model = ModelFamily::of(&architecture.family, &architecture.architectures);
-        let mut globals =
+        let globals =
             global_requirements(&architecture, &tp, precision, &formats, &shared_formats)?;
-        for requirement in &mut globals {
-            requirement.geometry.model = Some(model);
-        }
         let stacks = plan_stacks(&architecture)?;
         let whole = whole_recurrent_blocks(&architecture, &stacks);
         let steps = architecture.steps();
@@ -458,9 +454,6 @@ impl EnginePlan {
                     geometry,
                     format: format.unwrap_or_else(|| format_of_precision(precision.dense)),
                 });
-            }
-            for requirement in &mut requirements {
-                requirement.geometry.model = Some(model);
             }
             layers.push(LayerExecution {
                 index: step.index,
@@ -984,7 +977,7 @@ fn device_bound(name: &str, part: Part) -> bool {
 
 /// Every tensor the description claims at this rank, with the layout's split and the device
 /// placement the baseline names. The MTP stage is planned at every world: the base runs it on
-/// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
+/// every rank, split as the layout states (D129), and only the base reads this list.
 ///
 /// # Errors
 /// The layout's slot names do not resolve (two tensors taking one slot, say): the checkpoint

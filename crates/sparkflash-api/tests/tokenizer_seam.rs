@@ -30,9 +30,7 @@ use serde_json::{Value, json};
 use sparkflash_api::engine::{Capabilities, ClusterStatsSnapshot, MockEngine};
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
-use sparkflash_model_deepseek_v41::encoding::{
-    TokenizerSeam, TokenizerSeamError, reference_tokenizer_path,
-};
+use sparkflash_engine::encoding::{TokenizerSeam, TokenizerSeamError, reference_tokenizer_path};
 use tower::ServiceExt as _;
 
 const MODEL: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
@@ -278,7 +276,7 @@ fn chat_template_refuses_unsupported_effort_loudly() {
         }))
         .expect_err("unsupported effort must be refused");
     assert!(
-        matches!(error, TokenizerSeamError::InvalidReasoningEffort),
+        matches!(error, TokenizerSeamError::InvalidReasoningEffort { .. }),
         "{error:?}"
     );
     assert_eq!(
@@ -412,11 +410,7 @@ fn app_with_seam() -> Router {
         .with_cluster_stats(ClusterStatsSnapshot::default())
         .with_capabilities(Capabilities::ALL)
         .content(&["Hello", " world"]);
-    router(
-        AppState::new(Arc::new(engine))
-            .with_fixed_time(FIXED_TIME)
-            .with_tokenizer(Arc::new(seam())),
-    )
+    router(AppState::new(Arc::new(engine), Arc::new(seam())).with_fixed_time(FIXED_TIME))
 }
 
 async fn post(app: Router, path: &str, body: Value) -> (StatusCode, Value) {
@@ -658,24 +652,6 @@ async fn tokenize_needs_a_prompt_or_messages() {
 }
 
 #[tokio::test]
-async fn tokenize_without_a_checkpoint_tokenizer_is_a_typed_503() {
-    let (status, body) = post(
-        app_without_seam(),
-        "/tokenize",
-        json!({"model": MODEL, "prompt": "hi"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    let (status, body) = post(
-        app_without_seam(),
-        "/detokenize",
-        json!({"model": MODEL, "tokens": [1, 2]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-}
-
-#[tokio::test]
 async fn detokenize_round_trips_a_generated_prompt() {
     let seam = seam();
     let text = "Hello world";
@@ -713,25 +689,22 @@ async fn detokenize_renders_an_unmappable_id_as_the_empty_string() {
     assert_eq!(body["error"]["param"], "tokens");
 }
 
-fn app_without_seam() -> Router {
-    let engine = MockEngine::new(MODEL)
-        .with_cluster_stats(ClusterStatsSnapshot::default())
-        .with_capabilities(Capabilities::ALL)
-        .content(&["Hello", " world"]);
-    router(AppState::new(Arc::new(engine)).with_fixed_time(FIXED_TIME))
-}
-
-#[tokio::test]
-async fn without_a_seam_the_placeholder_path_is_unchanged() {
-    // Weight-free router tests (and anything that builds AppState without a checkpoint
-    // tokenizer) keep the Milestone 1 heuristic; this test pins that the seam is opt-in.
-    let (status, body) = post(
-        app_without_seam(),
-        "/v1/completions",
-        json!({"model": MODEL, "prompt": "Hello, world!", "max_tokens": 1}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    // Four characters per token heuristic: 13 characters -> 4 estimated tokens.
-    assert_eq!(body["usage"]["prompt_tokens"], 4, "{body}");
+/// Rule 1: `/v1/completions` now tokenizes with special tokens by default (doc 11 P2), and
+/// DeepSeek's tokenizer adds none, so its ids are the same either way.
+#[test]
+fn deepseek_reference_tokenizer_gives_the_same_ids_with_and_without_special_tokens() {
+    let seam = seam();
+    for text in [
+        "",
+        "Hello",
+        "Hello, world!",
+        "<｜begin▁of▁sentence｜>You are helpful.<｜User｜>hi<｜Assistant｜></think>",
+        "  leading spaces and a tab\t and unicode: \u{4f60}\u{597d}",
+    ] {
+        assert_eq!(
+            sparkflash_model::PromptCodec::encode_text(&seam, text, true).expect("encodes"),
+            sparkflash_model::PromptCodec::encode_text(&seam, text, false).expect("encodes"),
+            "{text:?}"
+        );
+    }
 }

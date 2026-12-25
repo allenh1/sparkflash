@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Typed launch capability of the BF16-activation grouped wo_a output projection
-//! (`kernels/b12x_bf16a_mxfp8w_wo_a_sm121.cu`), the D37 precision-first variant of the grouped
+//! (`kernels/b12x_bf16a_mxfp8w_wo_a_sm121.cu`), the precision-first variant of the grouped
 //! MXFP8 projection.
 //!
 //! The argument array is the kernel declaration's parameter list in order - four device pointers

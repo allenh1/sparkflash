@@ -12,56 +12,96 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `sparkflash arms --list|--ledger|--crate ARM`: the serving arms, the strategies each states,
-//! and the crate an arm's code lives in.
+//! `sparkflash arms --list|--ledger|--crate RELEASE`: the releases the shipped layouts state, the
+//! strategies each holds itself to, and the crate its code lives in.
 //!
-//! `--list` reads `sparkflash_model::ARMS`, the one model table: the console id, the registry
-//! weight selectors, the default context, the tokenizer and chat template, the conversion
-//! defaults and the ledger pointer. `--ledger` reads `sparkflash_model::ARM_LEDGERS`, the same
-//! declaration an arm's ledger returns at boot, so the gap table is a preview of the
-//! boot line and not a second hand-kept list. No device is opened: an arm with no checkpoint and
-//! no cubin still prints.
+//! `--list` reads the releases (`sparkflash_model::layout::Serving`): the layout id, the served
+//! id, the registry weight selector, the window, the prompt and the conversion its layout states,
+//! and the ledger it names; a last row is a checkpoint no layout releases, whose layout the base
+//! derives. `--ledger` reads the ledger files the binary carries (`models/ledgers/*.toml`,
+//! `sparkflash_model::ledger`), the same declaration a serve prints and holds itself to at boot,
+//! so the gap table is a preview of the boot line and not a second hand-kept list. No device is
+//! opened: a release with no checkpoint and no cubin still prints.
 
 use std::process::ExitCode;
 
-use sparkflash_model::{ARM_LEDGERS, ARMS, ArmLedger, Strategy};
+use sparkflash_model::layout::{LayoutSet, Serving};
+use sparkflash_model::{Schedule, Strategy, ledger};
 
-/// Render the arm table as Markdown: one row an entry in `sparkflash_model::ARMS`.
+/// The prompt a release's checkpoints read, as its layout states it (D173, doc 11 P6): the
+/// checkpoint's own chat template, or the built-in format the layout names (in place of the
+/// template, or when the checkpoint ships none). The recurrence renders its released template
+/// itself (D172: Dory stays as it is).
+#[must_use]
+pub fn prompt_of(serving: &Serving) -> String {
+    if serving.schedule == Schedule::Recurrence {
+        return "the recurrence crate's own (D172: Dory stays as it is)".to_owned();
+    }
+    let layouts = match LayoutSet::shipped() {
+        Ok(layouts) => layouts,
+        Err(error) => return format!("layouts do not load: {error}"),
+    };
+    let prompt = layouts
+        .layouts()
+        .iter()
+        .find(|layout| layout.id == serving.layout)
+        .and_then(|layout| layout.prompt.as_ref());
+    match prompt.and_then(|prompt| prompt.dialect.as_deref().map(|name| (prompt, name))) {
+        Some((prompt, name)) if prompt.ignore_template.is_some() => format!("the {name} format"),
+        Some((_, name)) => format!("the checkpoint's template, else the {name} format"),
+        None => "the checkpoint's template".to_owned(),
+    }
+}
+
+/// How `sparkflash convert` takes a release: its world, and whether its weights are converted
+/// (every schedule but the recurrence, which reads its safetensors directly).
+#[must_use]
+pub fn conversion_of(serving: &Serving) -> String {
+    format!(
+        "TP{} {}",
+        serving.world(),
+        if serving.converts() {
+            "converted"
+        } else {
+            "direct"
+        }
+    )
+}
+
+/// The `--list` row of a checkpoint no layout releases: the base derives its layout from its
+/// headers (doc 11 C3), converts it at one Spark unless the operator names a world, and holds it
+/// to the default ledger.
+const DERIVED_ROW: &str = "| dense | the checkpoint | the checkpoint | the checkpoint's | the \
+                           checkpoint's template | TP1 converted |";
+
+/// Render the release table as Markdown: one row a release the shipped layouts state, then the
+/// derived row. A release's tokenizer is its checkpoint's own `tokenizer.json`.
 #[must_use]
 pub fn render_arms() -> String {
-    let mut out = String::from(
-        "| arm | model id | weights | context | tokenizer | chat template | conversion | ledger |\n",
-    );
-    out.push_str("| :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |\n");
-    for arm in ARMS {
-        let weights = if arm.weights().is_empty() {
-            "the checkpoint".to_owned()
-        } else {
-            arm.weights().join(", ")
-        };
-        let conversion = arm.conversion();
-        let released = if conversion.released() {
-            "released"
-        } else {
-            "dynamic"
-        };
+    let mut out =
+        String::from("| layout | model id | weights | context | prompt | conversion | ledger |\n");
+    out.push_str("| :-- | :-- | :-- | :-- | :-- | :-- | :-- |\n");
+    for serving in Serving::releases() {
+        let ledger = serving
+            .ledger()
+            .map_or_else(|error| error, |ledger| ledger.arm.to_owned());
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | TP{} {} | {} |\n",
-            arm.id(),
-            arm.model_id(),
-            weights.replace('|', "\\|"),
-            if arm.default_context() == 0 {
-                "the checkpoint's".to_owned()
-            } else {
-                arm.default_context().to_string()
-            },
-            arm.tokenizer().tokenizer_id,
-            arm.tokenizer().chat_template(),
-            conversion.world_size,
-            released,
-            arm.ledger().arm,
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            serving.layout,
+            serving.release.id,
+            serving.release.weights.replace('|', "\\|"),
+            serving.release.context_tokens,
+            prompt_of(&serving),
+            conversion_of(&serving),
+            ledger.replace('|', "\\|"),
         ));
     }
+    let derived =
+        ledger::named(ledger::DEFAULT).map_or_else(|error| error, |ledger| ledger.arm.to_owned());
+    out.push_str(&format!(
+        "{DERIVED_ROW} {} |\n",
+        derived.replace('|', "\\|")
+    ));
     out
 }
 
@@ -79,12 +119,15 @@ pub fn render() -> String {
         out.push_str(" :-- |");
     }
     out.push('\n');
-    for declaration in ARM_LEDGERS {
-        out.push_str(&format!(
-            "| {} | {} |",
-            declaration.arm,
-            numerics(declaration)
-        ));
+    for stem in ledger::stems() {
+        let declaration = match ledger::named(stem) {
+            Ok(declaration) => declaration,
+            Err(error) => {
+                out.push_str(&format!("| {stem} | {} |\n", error.replace('|', "\\|")));
+                continue;
+            }
+        };
+        out.push_str(&format!("| {} | {} |", declaration.arm, numerics(stem)));
         for strategy in Strategy::ALL {
             let state = declaration
                 .state(strategy)
@@ -96,14 +139,27 @@ pub fn render() -> String {
     out
 }
 
-/// What the numerics registry holds for an arm's weights ([sparkflash_model::numerics_status]).
-fn numerics(declaration: &ArmLedger) -> &'static str {
-    sparkflash_model::weights_numerics_status(&declaration.weights())
+/// The weight selectors of the releases that name the ledger `stem` (a layout that names none
+/// holds to [`ledger::DEFAULT`]); a ledger only derived layouts hold to has none.
+fn weights_of(stem: &str) -> Vec<String> {
+    Serving::releases()
+        .into_iter()
+        .filter(|serving| serving.ledger.as_deref().unwrap_or(ledger::DEFAULT) == stem)
+        .map(|serving| serving.release.weights)
+        .collect()
+}
+
+/// What the numerics registry holds for the releases that hold to the ledger `stem`
+/// ([sparkflash_model::layout::numerics_status]).
+fn numerics(stem: &str) -> &'static str {
+    let weights = weights_of(stem);
+    let weights: Vec<&str> = weights.iter().map(String::as_str).collect();
+    sparkflash_model::layout::numerics_status(&weights)
 }
 
 /// Entry point called by `main.rs` with the arguments after `arms`.
 pub fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
-    const USAGE: &str = "usage: sparkflash arms [--list] [--ledger] | --crate ARM";
+    const USAGE: &str = "usage: sparkflash arms [--list] [--ledger] | --crate RELEASE";
     let mut list = false;
     let mut ledger = false;
     while let Some(flag) = args.next() {
@@ -112,16 +168,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> ExitCode {
             "--ledger" => ledger = true,
             "--crate" => {
                 let Some(name) = args.next() else {
-                    eprintln!("sparkflash arms: --crate needs an arm; {USAGE}");
+                    eprintln!("sparkflash arms: --crate needs a release; {USAGE}");
                     return ExitCode::FAILURE;
                 };
                 if list || ledger || args.next().is_some() {
-                    eprintln!("sparkflash arms: --crate takes one arm and nothing else; {USAGE}");
+                    eprintln!(
+                        "sparkflash arms: --crate takes one release and nothing else; {USAGE}"
+                    );
                     return ExitCode::FAILURE;
                 }
-                let Some(krate) = sparkflash_model::crate_for(&name) else {
-                    let known: Vec<&str> = ARMS.iter().map(|arm| arm.id()).collect();
-                    eprintln!("sparkflash arms: no arm {name:?}; the arms are {known:?}");
+                let Some(krate) = sparkflash_model::layout::crate_for(&name) else {
+                    let known: Vec<String> = Serving::releases()
+                        .into_iter()
+                        .map(|serving| serving.layout)
+                        .chain(["dense".to_owned()])
+                        .collect();
+                    eprintln!("sparkflash arms: no release {name:?}; the releases are {known:?}");
                     return ExitCode::FAILURE;
                 };
                 println!("{krate}");
@@ -151,32 +213,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_arm_table_names_every_entry_and_its_items() {
+    fn the_release_table_names_every_release_and_its_items() {
         let text = render_arms();
-        for arm in ARMS {
-            assert!(text.contains(arm.id()), "missing {}", arm.id());
-            assert!(text.contains(arm.model_id()), "missing {}", arm.model_id());
-            assert!(
-                text.contains(arm.tokenizer().chat_template()),
-                "missing {}'s chat template",
-                arm.id()
-            );
-            for weights in arm.weights() {
-                assert!(text.contains(weights), "missing {weights}");
+        for serving in Serving::releases() {
+            for item in [
+                &serving.layout,
+                &serving.release.id,
+                &serving.release.weights,
+                &prompt_of(&serving),
+                &conversion_of(&serving),
+                &serving.release.context_tokens.to_string(),
+            ] {
+                assert!(text.contains(item.as_str()), "missing {item}");
             }
+            let ledger = serving.ledger().expect("every release's ledger parses");
             assert!(
-                text.contains(arm.ledger().arm),
+                text.contains(ledger.arm),
                 "missing {}'s ledger",
-                arm.id()
+                serving.layout
             );
         }
-        assert!(text.starts_with("| arm | model id | weights |"));
+        assert!(text.starts_with("| layout | model id | weights |"));
+        assert!(text.contains("| dense | the checkpoint |"), "{text}");
     }
 
     #[test]
     fn the_table_names_every_arm_and_every_strategy() {
         let text = render();
-        for declaration in ARM_LEDGERS {
+        for stem in ledger::stems() {
+            let declaration = ledger::named(stem).expect("every carried ledger parses");
             assert!(
                 text.contains(declaration.arm),
                 "missing {}",
@@ -197,24 +262,23 @@ mod tests {
     fn an_arm_with_no_capture_has_a_registered_uncaptured_entry() {
         let registry = sparkflash_model::numerics::Registry::embedded()
             .expect("the embedded numerics registry parses");
-        for declaration in ARM_LEDGERS {
-            let weights = declaration.weights();
+        for stem in ledger::stems() {
+            let weights = weights_of(stem);
             if weights.is_empty() {
-                // The dense arm serves no registry model, so the registry cannot name it.
+                // A ledger only derived layouts hold to serves no registry model.
                 continue;
             }
-            if !numerics(declaration).starts_with("none") {
+            if !numerics(stem).starts_with("none") {
                 continue;
             }
             let uncaptured = registry.config.iter().any(|entry| {
                 !entry.is_captured()
                     && sparkflash_model::find_model(&entry.model)
-                        .is_some_and(|model| weights.contains(&model.weights_id.as_str()))
+                        .is_some_and(|model| weights.contains(&model.weights_id))
             });
             assert!(
                 uncaptured,
-                "{} shows numerics: none but has no uncaptured entry",
-                declaration.arm
+                "{stem} shows numerics: none but has no uncaptured entry"
             );
         }
     }

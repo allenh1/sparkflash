@@ -14,7 +14,7 @@
 
 //! The generated arm checks, and the token that says an arm has them.
 //!
-//! [`conformance!`] expands to the checks every arm must have, lifted from Qwen's device tests:
+//! [`conformance!`](crate::conformance) expands to the checks every arm must have, lifted from Qwen's device tests:
 //! whole prompt = chunked = token by token, alone = four at once, a continued turn = cold, a
 //! rewound turn = cold, TP 1 = TP 2 = TP 4 within the arm's declared exactness, and no
 //! unrecorded widening. The macro emits them `#[ignore]`d, because they boot the arm's fixture,

@@ -338,7 +338,7 @@ impl Metrics {
         self.requests_total.inc();
         self.prompt_tokens_total.inc_by(usage.prompt_tokens as u64);
         self.global_kv_hit_tokens_total
-            .inc_by((plan.uma_hit_tokens + plan.nvme_restored_tokens) as u64);
+            .inc_by(plan.global_kv_cached_tokens as u64);
         if plan.swa_tail_hit {
             self.swa_tail_cache_hits_total.inc();
         }
@@ -478,6 +478,7 @@ mod tests {
                     cached_tokens: 64,
                     uma_cached_tokens: 64,
                     nvme_cached_tokens: 0,
+                    pool_cached_tokens: None,
                     image_tokens: 0,
                 },
                 completion_tokens_details: Default::default(),

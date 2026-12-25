@@ -360,10 +360,11 @@ fn indexer_geometry(
     use crate::indexer::{IndexerPass, QSA_POOL_BLOCK};
     let pass = IndexerPass::new(position, rows.max(1), requirement.geometry.ratio);
     match symbol {
-        "token_qsa_pool" => pass
+        "token_qsa_pool" | "token_qsa_pool_mrope" => pass
             .qsa_pool()
             .unwrap_or(((1, 1, 1), (QSA_POOL_BLOCK, 1, 1))),
         "token_qsa_scores" | "token_sparse_index_scores" => pass.scores(),
+        "token_qsa_scores_mma" => pass.scores_mma(),
         "token_qsa_pick" | "token_sparse_pool" | "token_sparse_pick" => pass.per_row(),
         _ => (
             (requirement.geometry.heads.max(1) as u32, 1, 1),

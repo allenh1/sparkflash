@@ -88,6 +88,53 @@ fn all_gather_over_real_sockets_reassembles_every_segment() {
 }
 
 #[test]
+fn scatter_over_real_sockets_hands_each_rank_its_own_segment() {
+    let world = 4;
+    let base_port = port_block();
+    // A segment under the sequential-read size and one over it, from two roots; the words are
+    // any 16 bits (negative zero, NaN payloads), which a scatter moves untouched.
+    let rounds = [(0usize, 1003usize), (2, 300_001)];
+    let parts: Vec<Vec<u16>> = rounds
+        .iter()
+        .map(|&(root, segment)| {
+            (0..world * segment)
+                .map(|at| {
+                    (at as u32)
+                        .wrapping_mul(0x9e37_79b1)
+                        .wrapping_add(root as u32) as u16
+                })
+                .collect()
+        })
+        .collect();
+    let results = run_ranks(world, |rank| {
+        let transport = TcpTransport::connect(config(rank, base_port))
+            .unwrap_or_else(|error| panic!("rank {rank} connect: {error}"));
+        rounds
+            .iter()
+            .zip(&parts)
+            .enumerate()
+            .map(|(seq, (&(root, segment), parts))| {
+                let mine = if rank == root { &parts[..] } else { &[][..] };
+                let mut out = vec![0u16; segment];
+                transport
+                    .scatter_bf16(root, mine, &mut out, seq as u64 + 1)
+                    .unwrap_or_else(|error| panic!("rank {rank} scatter: {error}"));
+                out
+            })
+            .collect::<Vec<_>>()
+    });
+    for (rank, outs) in results.iter().enumerate() {
+        for ((&(_, segment), parts), out) in rounds.iter().zip(&parts).zip(outs) {
+            assert_bits_eq(
+                out,
+                &parts[rank * segment..(rank + 1) * segment],
+                &format!("tcp scatter rank {rank}"),
+            );
+        }
+    }
+}
+
+#[test]
 fn a_peer_that_dies_is_reported_as_peer_closed() {
     let world = 4;
     let base_port = port_block();

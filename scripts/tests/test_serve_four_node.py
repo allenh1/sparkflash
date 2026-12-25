@@ -77,7 +77,7 @@ class PrintPlanTests(unittest.TestCase):
         shifted the rank into --world and left --control-port empty on every rank)."""
         result = run_script(
             "print",
-            env=base_env(SPARKFLASH_MODEL="inkling2", SPARKFLASH_CONVERTED_DIR="/conv"),
+            env=base_env(SPARKFLASH_CONVERTED_DIR="/conv"),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = [line for line in result.stdout.splitlines() if line.strip().startswith("ssh -n")]
@@ -90,6 +90,24 @@ class PrintPlanTests(unittest.TestCase):
                 line,
             )
             self.assertIn("SPARKFLASH_CONVERTED_DIR=/conv", line)
+
+    def test_the_served_name_reaches_every_rank_and_no_model_flag_does(self) -> None:
+        """The checkpoint names the weights; the operator may name the id they answer as
+        (doc 11 S4, D231). `--model` beside `--checkpoint` is refused by the binary, so the
+        launcher never writes it."""
+        result = run_script("print", env=base_env(SPARKFLASH_SERVED_MODEL_NAME="acme/tuned"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line for line in result.stdout.splitlines() if line.strip().startswith("ssh -n")]
+        self.assertEqual(len(lines), 4, result.stdout)
+        for line in lines:
+            self.assertIn("--served-model-name acme/tuned", line)
+            self.assertNotIn("--model ", line)
+
+    def test_the_retired_model_selector_is_refused_by_name(self) -> None:
+        result = run_script("print", env=base_env(SPARKFLASH_MODEL="glm5.3-flash-fp8"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SPARKFLASH_MODEL is retired", result.stderr)
+        self.assertIn("SPARKFLASH_SERVED_MODEL_NAME", result.stderr)
 
     def test_rank_zero_owns_http_and_workers_stay_on_loopback(self) -> None:
         result = run_script("print")

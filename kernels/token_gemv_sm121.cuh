@@ -556,7 +556,7 @@ struct TokenTgE4m3Block : TokenTgE4m3 {
 };
 
 // A block scale as f32, typed by the dtype the release stores it in: GLM's E4M3 release keeps one
-// f32 a 128 x 128 block, Qwen's FP8 release one __nv_bfloat16 (D88; never read by byte).
+// f32 a 128 x 128 block, Qwen's FP8 release one __nv_bfloat16 (never read by byte).
 __device__ __forceinline__ float token_block_scale(const float* scale) { return token_ldg(scale); }
 __device__ __forceinline__ float token_block_scale(const __nv_bfloat16* scale) {
     return __bfloat162float(token_ldg(scale));
@@ -777,23 +777,29 @@ __device__ __forceinline__ float token_bf16_round(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
 }
 
-// token_rope_pair in a BF16 producer's types (Hugging Face's rotate_half on BF16 tensors,
-// sparkflash_weights::gqa::rotate_half_rounded): the inverse frequency and angle in f32, the
-// cosine and sine (accurate, not the fast intrinsics) rounded to BF16, each product rounded and
-// the sum rounded.
-__device__ __forceinline__ void token_rope_pair_rounded(const float* src, float* dst, int index,
-                                                      int half, int rotary, float position,
-                                                      float theta) {
-    const float frequency = 1.0f / powf(theta, (float)(2 * index) / (float)rotary);
-    const float angle = position * frequency;
+// One rotary pair in a BF16 producer's types at `angle` (Hugging Face's rotate_half on BF16
+// tensors, sparkflash_weights::gqa::rotate_half_at): the cosine and sine (accurate, not the fast
+// intrinsics) times `factor` (YaRN's attention factor; 1 is exact) rounded to BF16, each product
+// rounded and the sum rounded.
+__device__ __forceinline__ void token_rope_pair_turned(const float* src, float* dst, int index,
+                                                     int half, float angle, float factor) {
     float sine, cosine;
     sincosf(angle, &sine, &cosine);
-    cosine = token_bf16_round(cosine);
-    sine = token_bf16_round(sine);
+    cosine = token_bf16_round(cosine * factor);
+    sine = token_bf16_round(sine * factor);
     const float a = src[index];
     const float b = src[index + half];
     dst[index] = token_bf16_round(token_bf16_round(a * cosine) + token_bf16_round(-(b * sine)));
     dst[index + half] = token_bf16_round(token_bf16_round(b * cosine) + token_bf16_round(a * sine));
+}
+
+// token_rope_pair in a BF16 producer's types (sparkflash_weights::gqa::rotate_half_rounded): the
+// inverse frequency and angle in f32, then token_rope_pair_turned unscaled.
+__device__ __forceinline__ void token_rope_pair_rounded(const float* src, float* dst, int index,
+                                                      int half, int rotary, float position,
+                                                      float theta) {
+    const float frequency = 1.0f / powf(theta, (float)(2 * index) / (float)rotary);
+    token_rope_pair_turned(src, dst, index, half, position * frequency, 1.0f);
 }
 
 // One cached indexer key as f32: Qwen caches BF16 keys, GLM caches f32 keys.
@@ -816,12 +822,16 @@ __device__ __forceinline__ float token_indexer_key(const CacheT value) {
 // and rounds the f32 sum once.
 // With `stated` (Qwen's producer types, modeling_qwen4_exp.py 757-765) the mean-pool form rounds
 // the f32 mean and the normed key to BF16 and turns it with token_rope_pair_rounded.
-template <typename CacheT, bool kGated>
+//
+// kMrope turns the mean-pool form's pairs at their axes' positions of the pool's first slot
+// (token_mrope_position over `spans`' `images`), for a lane whose prompt holds images.
+template <typename CacheT, bool kGated, bool kMrope = false>
 __device__ __forceinline__ void token_indexer_pool_body(
     const CacheT* __restrict__ keys, const float* __restrict__ gates,
     const __nv_bfloat16* __restrict__ ape, const __nv_bfloat16* __restrict__ k_weight,
     float* __restrict__ destination, int dim, int pool, int rotary, float theta, float eps,
-    int first, bool stated = false) {
+    int first, bool stated = false, const unsigned* __restrict__ spans = nullptr, int images = 0,
+    int h_pairs = 0, int w_pairs = 0) {
     const auto narrow = [stated](float value) {
         return stated ? __bfloat162float(__float2bfloat16_rn(value)) : value;
     };
@@ -853,12 +863,18 @@ __device__ __forceinline__ void token_indexer_pool_body(
         }
         __syncthreads();
         const int half = rotary < dim ? rotary / 2 : dim / 2;
+        int turn = first;
+        if constexpr (kMrope) {
+            int t, h, w;
+            token_mrope_position(first, spans, images, t, h, w);
+            turn = token_mrope_axis(channel, t, h, w, h_pairs, w_pairs);
+        }
         if (stated && channel < half) {
             // Each thread turns its own pair in place.
-            token_rope_pair_rounded(pooled, pooled, channel, half, rotary, (float)first, theta);
+            token_rope_pair_rounded(pooled, pooled, channel, half, rotary, (float)turn, theta);
         } else if (channel < half) {
             const float frequency = powf(theta, -2.0f * (float)channel / (float)rotary);
-            const float angle = (float)first * frequency;
+            const float angle = (float)turn * frequency;
             const float cosine = __cosf(angle);
             const float sine = __sinf(angle);
             const float a = pooled[channel];

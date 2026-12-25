@@ -50,6 +50,13 @@ pub struct KvStoreTelemetry {
     pub dram_reads: AtomicU64,
     /// Page reads served from the persistent NVMe tier.
     pub nvme_reads: AtomicU64,
+    /// Page reads served from the remote pool, each one a promotion at admission.
+    pub pool_reads: AtomicU64,
+    /// Pages moved out of the local tiers into the remote pool to make room.
+    pub pool_spills: AtomicU64,
+    /// Spills the remote pool did not take (away, or full). Each one falls back to the local
+    /// capacity path, so it is also counted in capacity_refusals.
+    pub pool_refusals: AtomicU64,
     /// Payload bytes read from any tier.
     pub bytes_read: AtomicU64,
     /// Payload bytes written to any tier.
@@ -90,6 +97,15 @@ pub struct KvStoreSnapshot {
     pub dram_reads: u64,
     /// See KvStoreTelemetry::nvme_reads.
     pub nvme_reads: u64,
+    /// See KvStoreTelemetry::pool_reads.
+    #[serde(default)]
+    pub pool_reads: u64,
+    /// See KvStoreTelemetry::pool_spills.
+    #[serde(default)]
+    pub pool_spills: u64,
+    /// See KvStoreTelemetry::pool_refusals.
+    #[serde(default)]
+    pub pool_refusals: u64,
     /// See KvStoreTelemetry::bytes_read.
     pub bytes_read: u64,
     /// See KvStoreTelemetry::bytes_written.
@@ -121,6 +137,15 @@ pub struct KvStoreDelta {
     pub dram_reads: u64,
     /// See KvStoreTelemetry::nvme_reads.
     pub nvme_reads: u64,
+    /// See KvStoreTelemetry::pool_reads.
+    #[serde(default)]
+    pub pool_reads: u64,
+    /// See KvStoreTelemetry::pool_spills.
+    #[serde(default)]
+    pub pool_spills: u64,
+    /// See KvStoreTelemetry::pool_refusals.
+    #[serde(default)]
+    pub pool_refusals: u64,
     /// See KvStoreTelemetry::bytes_read.
     pub bytes_read: u64,
     /// See KvStoreTelemetry::bytes_written.
@@ -147,6 +172,9 @@ impl KvStoreTelemetry {
             uma_reads: self.uma_reads.load(Ordering::Relaxed),
             dram_reads: self.dram_reads.load(Ordering::Relaxed),
             nvme_reads: self.nvme_reads.load(Ordering::Relaxed),
+            pool_reads: self.pool_reads.load(Ordering::Relaxed),
+            pool_spills: self.pool_spills.load(Ordering::Relaxed),
+            pool_refusals: self.pool_refusals.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
             capacity_refusals: self.capacity_refusals.load(Ordering::Relaxed),
@@ -172,6 +200,9 @@ impl KvStoreTelemetry {
             uma_reads: sub(now.uma_reads, previous.uma_reads),
             dram_reads: sub(now.dram_reads, previous.dram_reads),
             nvme_reads: sub(now.nvme_reads, previous.nvme_reads),
+            pool_reads: sub(now.pool_reads, previous.pool_reads),
+            pool_spills: sub(now.pool_spills, previous.pool_spills),
+            pool_refusals: sub(now.pool_refusals, previous.pool_refusals),
             bytes_read: sub(now.bytes_read, previous.bytes_read),
             bytes_written: sub(now.bytes_written, previous.bytes_written),
             capacity_refusals: sub(now.capacity_refusals, previous.capacity_refusals),

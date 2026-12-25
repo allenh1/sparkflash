@@ -330,7 +330,7 @@ const UNCLAIMED_ORCHESTRATION: [&str; 6] = [
     "real rank-death detection and teardown timing through the transport, not an in-process status",
     "real watchdog deadlines and their bounds on a stalled rank",
     "first-token and logit agreement across the four-node mesh on the real model",
-    "the per-request D40 artifact (logits, logprobs, timings) a window run must emit",
+    "the per-request serving-parity artifact (logits, logprobs, timings) a window run must emit",
     "per-request latency, throughput and per-collective cost at serving shape",
 ];
 

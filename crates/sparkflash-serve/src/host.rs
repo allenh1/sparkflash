@@ -311,10 +311,6 @@ impl InferenceEngine for HostDriver {
                 ENGINE_GONE_CODE,
             );
         }
-        if !request.images.is_empty() {
-            let missing = MissingCapability::vision();
-            return refused(&missing.to_string(), missing.code());
-        }
         // The API prepares images into `vision` only for an engine that advertises vision, and the
         // session writes their rows over the placeholders ([ModelSession::prefill_images]). A
         // backend that does not advertise it would read the placeholders as ordinary text, so
@@ -395,11 +391,20 @@ impl InferenceEngine for HostDriver {
                 answers,
                 prompt_tokens,
                 done: false,
+                finishing: None,
                 fabric,
             },
             move |mut state| async move {
                 if state.done {
                     return None;
+                }
+                if let Some(summary) = state.finishing.take() {
+                    state.done = true;
+                    let fabric = state.fabric.clone();
+                    return Some((
+                        finished_event(state.prompt_tokens, *summary, &fabric),
+                        state,
+                    ));
                 }
                 match state.answers.recv().await {
                     Some(Reply::Started { cached_tokens }) => Some((
@@ -413,13 +418,12 @@ impl InferenceEngine for HostDriver {
                     Some(Reply::TokenLogprobs(logprob)) => {
                         Some((EngineEvent::TokenLogprobs(logprob), state))
                     }
-                    Some(Reply::Done(summary)) => {
-                        state.done = true;
-                        let fabric = state.fabric.clone();
-                        Some((
-                            finished_event(state.prompt_tokens, *summary, &fabric),
-                            state,
-                        ))
+                    // The generated ids go first, as the device driver sends them, so
+                    // `return_token_ids` is served by either.
+                    Some(Reply::Done(mut summary)) => {
+                        let ids = std::mem::take(&mut summary.token_ids);
+                        state.finishing = Some(summary);
+                        Some((EngineEvent::TokenIds(ids), state))
                     }
                     Some(Reply::Failed(message)) => {
                         state.done = true;
@@ -457,7 +461,7 @@ impl InferenceEngine for HostDriver {
     }
 
     fn vocab_size(&self) -> Option<usize> {
-        Some(self.descriptor.vocab_size)
+        self.descriptor.vocab_size
     }
 }
 
@@ -466,6 +470,8 @@ struct AnswerState {
     answers: mpsc::Receiver<Reply>,
     prompt_tokens: usize,
     done: bool,
+    /// The finish, held one event while the generated ids go first.
+    finishing: Option<Box<HostSummary>>,
     /// The fabric this driver's backend declared, carried to the finish event's transport block.
     fabric: String,
 }
@@ -505,6 +511,10 @@ struct HostSummary {
     speculation: Speculation,
     /// Prompt tokens the session already held, from [ModelSession::cached_tokens].
     cached_tokens: usize,
+    /// How many of those came from a state store, from [ModelSession::stored_tokens].
+    stored_tokens: Option<usize>,
+    /// The ids the request generated, reported as [EngineEvent::TokenIds] before the finish.
+    token_ids: Vec<u32>,
 }
 
 /// The wall-clock numbers one request measured.
@@ -763,6 +773,9 @@ struct Continuation {
     /// The session goes back to its rewind point ([ModelSession::rewind_prefix]) and forwards
     /// the prompt past it.
     rewound: bool,
+    /// The held ids are a state store's ([ModelSession::stored_spelling]), not the session's:
+    /// whether it takes them up is the session's to say once it has the prompt.
+    stored: bool,
 }
 
 impl Continuation {
@@ -773,6 +786,7 @@ impl Continuation {
         covered: 0,
         resume: false,
         rewound: false,
+        stored: false,
     };
 }
 
@@ -833,6 +847,7 @@ fn continuation(
         covered,
         resume,
         rewound: false,
+        stored: false,
     })
 }
 
@@ -864,7 +879,53 @@ fn rewound(kept: &Held, job: &Job, codec: &dyn PromptCodec, by_text: bool) -> Op
         covered,
         resume: false,
         rewound: true,
+        stored: false,
     })
+}
+
+/// How many times a fresh sequence's prompt is spelled again with a stored state's ids: once
+/// for every turn of the conversation whose prompt ended on an id the next turn merged.
+const STORED_SPELLINGS: usize = 64;
+
+/// How `job` continues a state the fresh `session`'s store holds under another spelling, when
+/// it does: the prompt with the stored ids in place of its own that spell the same bytes
+/// ([respelled_prompt]).
+///
+/// A conversation whose prompts each ended on an id the next turn merged was recorded once a
+/// turn, each state in the spelling the turn before left. So the prompt is spelled again for
+/// as long as the store names a longer state for the spelling so far.
+fn stored(session: &dyn ModelSession, codec: &dyn PromptCodec, job: &Job) -> Option<Continuation> {
+    if !job.images.is_empty() {
+        return None;
+    }
+    let prompt = job.prompt_tokens.as_slice();
+    let mut plan: Option<Continuation> = None;
+    for _ in 0..STORED_SPELLINGS {
+        let (handed, held) = plan.as_ref().map_or((prompt, 0), |plan| {
+            (plan.respelled.as_deref().unwrap_or(prompt), plan.held)
+        });
+        let Some(history) = session.stored_spelling(handed) else {
+            break;
+        };
+        if history.len() <= held {
+            break;
+        }
+        let Some((ids, covered)) = respelled_prompt(codec, &history, prompt) else {
+            break;
+        };
+        if ids.len() <= history.len() {
+            break;
+        }
+        plan = Some(Continuation {
+            respelled: Some(ids),
+            held: history.len(),
+            covered,
+            resume: false,
+            rewound: false,
+            stored: true,
+        });
+    }
+    plan
 }
 
 /// Whether `images` carry exactly the `held` images among those that start before `end`: every
@@ -1005,10 +1066,22 @@ fn run_request(
             let session = backend
                 .open_session()
                 .map_err(|error| format!("the backend could not open a sequence: {error}"))?;
-            (session, None, Continuation::COLD)
+            let plan = by_text
+                .then(|| stored(session.as_ref(), codec, &job))
+                .flatten()
+                .unwrap_or(Continuation::COLD);
+            (session, None, plan)
         }
     };
-    if let Some(ids) = &plan.respelled {
+    if let (true, Some(ids)) = (plan.stored, &plan.respelled) {
+        eprintln!(
+            "sparkflash serve: prefix reuse from the state store: the prompt spells a stored state's ids with others; {} stored ids stand for {} of its {}, {} to forward when the sequence takes the state up",
+            plan.held,
+            plan.covered,
+            job.prompt_tokens.len(),
+            ids.len() - plan.held,
+        );
+    } else if let Some(ids) = &plan.respelled {
         eprintln!(
             "sparkflash serve: prefix reuse by text: the prompt spells the held reply with other ids; {} held ids stand for {} of its {}, {} to forward",
             plan.held,
@@ -1086,8 +1159,9 @@ fn serve_request(
     };
     // The worker owns the decision, so the client learns the hit before the prefill runs and the
     // event stays first in the stream.
+    // A stored state is a hit only once the session has taken it up.
     if let Err(ending) = send(Reply::Started {
-        cached_tokens: plan.covered,
+        cached_tokens: if plan.stored { 0 } else { plan.covered },
     }) {
         return (Err(ending), None);
     }
@@ -1221,6 +1295,14 @@ fn serve_request(
         timing,
         speculation,
         cached_tokens: cached,
+        // A request that resumed its own held step prefilled nothing, so it took nothing from
+        // the store either.
+        stored_tokens: if plan.resume {
+            session.stored_tokens().map(|_| 0)
+        } else {
+            session.stored_tokens()
+        },
+        token_ids: generated,
     });
     (Ok(summary), Some(step))
 }
@@ -1409,11 +1491,14 @@ fn finished_event(prompt_tokens: usize, summary: HostSummary, fabric: &str) -> E
     let completion_tokens = summary.completion_tokens;
     let speculation = summary.speculation;
     let cached = summary.cached_tokens.min(prompt_tokens);
+    // The pool's share of the hit; the rest is what this node's own memory held.
+    let pooled = summary.stored_tokens.map(|stored| stored.min(cached));
+    let held = cached - pooled.unwrap_or(0);
     let stats = DeepSeekSparkRequestStats {
         kv_cache: PrefixMatchPlan {
             total_prompt_tokens: prompt_tokens,
             global_kv_cached_tokens: cached,
-            uma_hit_tokens: cached,
+            uma_hit_tokens: held,
             nvme_restored_tokens: 0,
             swa_tail_hit: false,
             encoder_swa_replay_tokens: 0,
@@ -1452,8 +1537,9 @@ fn finished_event(prompt_tokens: usize, summary: HostSummary, fabric: &str) -> E
             total_tokens: prompt_tokens + completion_tokens,
             prompt_tokens_details: PromptTokensDetails {
                 cached_tokens: cached,
-                uma_cached_tokens: cached,
+                uma_cached_tokens: held,
                 nvme_cached_tokens: 0,
+                pool_cached_tokens: pooled,
                 image_tokens: 0,
             },
             completion_tokens_details: CompletionTokensDetails {

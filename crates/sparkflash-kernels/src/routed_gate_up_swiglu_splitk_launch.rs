@@ -29,10 +29,10 @@
 //! GPU verification plan's first experiment is the occupancy sweep that trades CTAs per token
 //! against the fused epilogue's 32-column MX block.
 //!
-//! Default-off (D51 amendment A, rule 5). [launch] refuses to hand the driver the launch unless the
+//! Default-off (reassociation needs a measured tolerance first, D51). [launch] refuses to hand the driver the launch unless the
 //! process set `SPARKFLASH_ENABLE_MOE_SPLITK=1`; the check is a pure function of the variable's
 //! value ([gate_armed_value]) so it is testable without touching the environment. A performance
-//! kernel is wired default-on only after its tolerance row and its D41 oracle-suite row are
+//! kernel is wired default-on only after its tolerance row and its serving-parity oracle-suite row are
 //! recorded, which is the Lead's call and not this crate's.
 //!
 //! Expert ids are the staged-slice indices the incumbent chain passes ([crate::routed_gate_up_launch]
@@ -190,7 +190,7 @@ fn require_armed() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{KERNEL} is default-off (D51 amendment A, rule 5): set {GATE_ENV}=1 to arm it, and only after its tolerance row and its D41 oracle-suite row are recorded"
+            "{KERNEL} is default-off (a reassociating kernel needs a measured tolerance first, D51): set {GATE_ENV}=1 to arm it, and only after its tolerance row and its serving-parity oracle-suite row are recorded"
         ))
     }
 }

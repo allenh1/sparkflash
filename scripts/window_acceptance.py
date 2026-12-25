@@ -44,7 +44,7 @@ The composed row is explicit about what was and was not measured:
   NOT-ATTEMPTED unless a real verify-step measurement exists. A 42 ms budget pass is a
   target-only statement, never a tok/s claim.
 * overall: FAIL if any component fails; PASS only when the token leg passes its declared gate
-  (twin PASS plus a D41-bars oracle PASS); otherwise NOT-ATTEMPTED with a named reason.
+  (twin PASS plus a parity-bars oracle PASS); otherwise NOT-ATTEMPTED with a named reason.
 
 No numbers are invented: every row quotes the component document it came from and the evidence
 sha256 manifest is written beside the reports. The evidence tree is read-only; all outputs go to
@@ -247,7 +247,7 @@ def overall_row(bind: dict, token: dict, twin: dict, oracle: dict, step: dict, d
             "reasons": ["bind PASS", "token NOT-ATTEMPTED: the arm did not emit a token this run"],
         }
     if twin_verdict == "PASS" and oracle_verdict == "PASS":
-        return {"verdict": "PASS", "label": "PASS (twin match + D41-gated oracle comparison)", "reasons": ["twin PASS", "oracle PASS"]}
+        return {"verdict": "PASS", "label": "PASS (twin match + parity-bar-gated oracle comparison)", "reasons": ["twin PASS", "oracle PASS"]}
     if accept_exit == 0:
         # The acceptance runner's own overall verdict is PASS: the M1 token gate (twin match) was
         # met and the oracle leg is recorded but not numerically gated (UNBARED/UNMEASURED). This
@@ -353,18 +353,18 @@ def parse_args(argv):
     parser.add_argument("--twin", action="append", default=[], help="host-twin evidence file or directory (repeatable)")
     parser.add_argument("--oracle", help="frozen sparkflash-native-oracle/1 JSON for the oracle leg")
     parser.add_argument("--oracle-prompt", help="prompt id inside the oracle file")
-    parser.add_argument("--oracle-bars", help="D41 gate bars file; without it the oracle leg is UNBARED")
+    parser.add_argument("--oracle-bars", help="parity gate bars file; without it the oracle leg is UNBARED")
     parser.add_argument("--device-dump", help="the device arm's own full-vocab logits dump JSONL (explicit; enables the distributional oracle leg)")
     parser.add_argument("--device-bin", help="device dump sidecar (default: --device-dump + .bin)")
     parser.add_argument("--dump-source", default="device-arm", help="provenance label for the device dump (recorded)")
     parser.add_argument("--positions", help="comma-separated positions for the dump/oracle leg")
     parser.add_argument("--expected-steps", type=int, help="expected collective-walk steps (m1-bind shape: 3)")
-    parser.add_argument("--expected-root", help="expected served checkpoint root (D38)")
+    parser.add_argument("--expected-root", help="expected served checkpoint root (D38: vLLM parity only on the same weights)")
     parser.add_argument("--expect-vocab", type=int, default=129280, help="expected vocabulary (released checkpoint: 129280)")
     parser.add_argument("--expect-attention-bound", type=int, help="expected attention tensors_bound (m1-bind: 208)")
     parser.add_argument("--expect-moe-bounds", help="expected MoE bound counts, e.g. routed_experts_gate_up=61440,routed_experts_down=30720,shared_experts=240,router=120")
     parser.add_argument("--expect-manifest-lines", type=int, help="expected tp4-bind-names-rR.txt logical line count (m1-bind: 185481)")
-    parser.add_argument("--provisional-d40", action="store_true", help="print the published D40 provisional values labelled NOT-A-GATE (diagnostic only; no gate file exists)")
+    parser.add_argument("--provisional-d40", action="store_true", help="print the published provisional parity values labelled NOT-A-GATE (diagnostic only; no gate file exists)")
     parser.add_argument("--require-token", action="store_true", help="missing tp4-token evidence is a FAIL (next token window), not NOT-ATTEMPTED")
     parser.add_argument("--out-dir", required=True, help="directory for this run's reports (must not be the evidence tree)")
     return parser.parse_args(argv)

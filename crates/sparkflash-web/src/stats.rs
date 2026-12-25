@@ -579,6 +579,8 @@ impl StatsStore {
 pub struct TelemetrySource {
     base_url: String,
     agent: ureq::Agent,
+    /// The serving node's API key, when it asks for one.
+    key: Option<String>,
 }
 
 impl TelemetrySource {
@@ -590,7 +592,15 @@ impl TelemetrySource {
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(3))
                 .build(),
+            key: None,
         }
+    }
+
+    /// Presents `key` with every reading, for a serving node that asks for one.
+    #[must_use]
+    pub fn with_key(mut self, key: Option<String>) -> Self {
+        self.key = key;
+        self
     }
 
     /// Fetches both endpoints, tolerating one being unavailable.
@@ -651,7 +661,11 @@ impl TelemetrySource {
 
     fn get(&self, path: &str) -> Result<String, String> {
         let url = format!("{}{path}", self.base_url);
-        match self.agent.get(&url).call() {
+        let mut request = self.agent.get(&url);
+        if let Some(key) = &self.key {
+            request = request.set("authorization", &format!("Bearer {key}"));
+        }
+        match request.call() {
             Ok(response) => response
                 .into_string()
                 .map_err(|error| format!("{url}: {error}")),

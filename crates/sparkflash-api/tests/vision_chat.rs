@@ -25,19 +25,49 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
-use sparkflash_api::MODEL_ID;
 use sparkflash_api::engine::{
     Capabilities, ClusterStatsSnapshot, EngineEvent, EngineRequest, InferenceEngine, MockEngine,
 };
 use sparkflash_api::server::router;
 use sparkflash_api::state::AppState;
-use sparkflash_model_deepseek_v41::encoding::{TokenizerSeam, reference_tokenizer_path};
-use sparkflash_vision::{IMAGE_TOKEN_ID, PrepOptions};
+use sparkflash_engine::encoding::{TokenizerSeam, reference_tokenizer_path};
+use sparkflash_model::vision::{PreparedImage, VisionCodec as _, VisionOptions};
+use sparkflash_vision::DecodeLimits;
 use tower::ServiceExt as _;
+
+/// The release these tests serve: its tokenizer and template encode every prompt.
+const MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
 
 /// A 1x1 PNG, base64: planned up to the minimum pixel count, a 13x13 grid of 184 positions.
 const DOT: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+/// The carried release's image placeholder (V4.1's `image_token_id`); every position of an
+/// image span carries it. [the_placeholder_is_the_carried_releases] pins it to the front end.
+const IMAGE_TOKEN_ID: u32 = 129_264;
+
+/// An image prepared by the carried release's front end, as the chat route prepares it: the
+/// decode limits are the recipe's, and `max_long_side` is the low-detail shrink.
+fn prepare(bytes: &[u8], max_long_side: Option<u32>) -> PreparedImage {
+    sparkflash_engine::vision::codec()
+        .prepare(
+            bytes,
+            &VisionOptions {
+                max_bytes: DecodeLimits::RECIPE.max_bytes,
+                max_dimension: DecodeLimits::RECIPE.max_dimension,
+                max_long_side,
+            },
+        )
+        .expect("the image prepares")
+}
+
+#[test]
+fn the_placeholder_is_the_carried_releases() {
+    assert_eq!(
+        sparkflash_engine::vision::codec().image_token_id(),
+        IMAGE_TOKEN_ID
+    );
+}
 
 fn seam() -> Arc<TokenizerSeam> {
     Arc::new(
@@ -57,7 +87,7 @@ fn mock(vision: bool) -> MockEngine {
 }
 
 fn app(vision: bool) -> Router {
-    router(AppState::new(Arc::new(mock(vision))).with_tokenizer(seam()))
+    router(AppState::new(Arc::new(mock(vision)), seam()))
 }
 
 /// A scripted engine that keeps the normalized request it served, so a test can assert where an
@@ -91,13 +121,13 @@ impl InferenceEngine for Recorder {
 
 fn recording(script: MockEngine) -> (Router, Arc<Mutex<Vec<EngineRequest>>>) {
     let served = Arc::new(Mutex::new(Vec::new()));
-    let app = router(
-        AppState::new(Arc::new(Recorder {
+    let app = router(AppState::new(
+        Arc::new(Recorder {
             served: Arc::clone(&served),
             inner: script,
-        }))
-        .with_tokenizer(seam()),
-    );
+        }),
+        seam(),
+    ));
     (app, served)
 }
 
@@ -259,14 +289,7 @@ fn template_ids(body: &Value) -> Vec<u32> {
 async fn image_parts_become_spans_and_are_counted_in_usage() {
     let jpeg = jpeg_fixture();
     // Sent at `detail: "low"`: the recipe's 512-pixel long side.
-    let low = PrepOptions {
-        max_long_side: Some(512),
-        ..PrepOptions::default()
-    };
-    let jpeg_tokens = sparkflash_vision::prepare(&jpeg, &low)
-        .expect("the fixture prepares")
-        .grid
-        .tokens();
+    let jpeg_tokens = prepare(&jpeg, Some(512)).grid.tokens();
     let body = chat(json!([
         {"type": "text", "text": "What are these?"},
         {"type": "image_url", "image_url": {"url": data_url("image/png", DOT)}},
@@ -363,7 +386,7 @@ async fn an_image_that_does_not_decode_is_refused() {
 #[tokio::test]
 async fn an_image_shape_the_route_does_not_read_is_refused() {
     // The template renders an `image_pil` part as a placeholder, but there is no payload to read:
-    // the carrier left after the readable parts are taken refuses the request (D27).
+    // the carrier left after the readable parts are taken refuses the request.
     let body = chat(json!([
         {"type": "text", "text": "hi"},
         {"type": "image_pil", "image": "opaque"},
@@ -382,7 +405,7 @@ async fn a_text_engine_still_refuses_images() {
     let (status, response) = send(app(false), "POST", "/v1/chat/completions", Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     let message = response["error"]["message"].as_str().unwrap();
-    assert!(message.contains("D18"), "{message}");
+    assert!(message.contains("no vision tower"), "{message}");
 }
 
 /// The DOT canvas's span, as the chat route already pins it.
@@ -531,10 +554,7 @@ async fn a_text_engine_refuses_images_on_both_bridges() {
         let (status, response) = send(app(false), "POST", uri, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {response}");
         let message = response["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("D18") && message.contains("263"),
-            "{uri}: {message}"
-        );
+        assert!(message.contains("no vision tower"), "{uri}: {message}");
     }
 }
 
@@ -634,10 +654,9 @@ async fn many_images_on_both_bridges_take_one_span_each() {
     // Two images in one turn: each placeholder gets its own image's span, in part order, so the
     // second span starts (span_len - 1) tokens later than its placeholder did.
     let jpeg = jpeg_fixture();
-    let photo =
-        sparkflash_vision::prepare(&jpeg, &PrepOptions::default()).expect("the fixture prepares");
+    let photo = prepare(&jpeg, None);
     let photo_tokens = photo.grid.tokens();
-    let photo_pixels = photo.grid.best_height as usize * photo.grid.best_width as usize * 3;
+    let photo_pixels = photo.grid.best_height * photo.grid.best_width * 3;
     let dot_url = data_url("image/png", DOT);
     let photo_url = data_url("image/jpeg", &base64(&jpeg));
     let cases = [
@@ -723,10 +742,6 @@ async fn many_images_on_both_bridges_take_one_span_each() {
             photo_pixels,
             "{uri}: the photo's canvas"
         );
-        assert!(
-            request.images.is_empty(),
-            "{uri}: every image part was prepared"
-        );
     }
 }
 
@@ -735,18 +750,8 @@ async fn the_responses_bridge_keeps_detail_low() {
     // The Responses schema puts `detail` beside `image_url`; it has to reach the chat image part,
     // or a "low" image is prepared at full size while the chat route prepares it at 512 pixels.
     let pixels = solid_png(1024, 768);
-    let low = PrepOptions {
-        max_long_side: Some(512),
-        ..PrepOptions::default()
-    };
-    let low_tokens = sparkflash_vision::prepare(&pixels, &low)
-        .expect("the image prepares")
-        .grid
-        .tokens();
-    let full_tokens = sparkflash_vision::prepare(&pixels, &PrepOptions::default())
-        .expect("the image prepares")
-        .grid
-        .tokens();
+    let low_tokens = prepare(&pixels, Some(512)).grid.tokens();
+    let full_tokens = prepare(&pixels, None).grid.tokens();
     assert!(
         low_tokens < full_tokens,
         "the image is larger than the 512-pixel side"
@@ -961,13 +966,13 @@ async fn a_streamed_image_answer_can_still_call_a_tool() {
 
 #[tokio::test]
 async fn the_completions_route_takes_a_prompt_so_it_refuses_an_image_marker() {
-    // A prompt, not messages: there is no image part to pair a marker with, so the marker is
-    // refused by name with or without the vision tower instead of reaching the model untouched.
+    // A prompt, not messages: there is no image part to pair the image token with, so a prompt
+    // the tokenizer reads to the image token is refused by name with or without the vision tower
+    // instead of reaching the model untouched. A raw `<image>` tag is the chat encoder's spelling,
+    // not the tokenizer's: in a prompt it is text, and the model reads it as text.
     let placeholder = "look <｜deepseek_image｜> here";
-    for (prompt, marker) in [
-        ("look <image>AAAA</image>", "<image>...</image> tag"),
-        (placeholder, "image placeholder"),
-    ] {
+    let (prompt, marker) = (placeholder, "image token");
+    {
         for vision in [false, true] {
             let (app, served) = recording(mock(vision));
             let body = json!({"model": MODEL_ID, "prompt": prompt, "max_tokens": 4});
@@ -1003,7 +1008,7 @@ async fn the_completions_route_takes_a_prompt_so_it_refuses_an_image_marker() {
         response["error"]["message"]
             .as_str()
             .expect("a message")
-            .contains("image token id"),
+            .contains("the image token in prompt 1"),
         "{response}"
     );
     assert!(served_none(&served), "refused before generation");

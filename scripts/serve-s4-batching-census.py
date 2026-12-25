@@ -29,7 +29,7 @@ their exact generated text, so the two modes can be compared for output identity
 on the same token-id prompts.
 
 Every number is a host-path number on the reference CPU engine and is explicitly
-UNBARED / diagnostic (no frozen floor; D41): it supports regression tracking and
+UNBARED / diagnostic (no frozen floor): it supports regression tracking and
 S4 parity triage, and it is not a device result and never a vLLM comparison. The
 device arm's batched attention, paged KV, TTFT and throughput are window
 measurements and nothing here speaks to them.
@@ -1344,7 +1344,7 @@ def build_report(args: argparse.Namespace, repo: Path, binary: Path) -> dict[str
         "comparison": compare(serial, batched),
         "limitations": [
             "host path, synthetic tiny plan (vocab 128): a reference-arithmetic exercise, not model quality",
-            "UNBARED / diagnostic (D41): the numbers support regression tracking, not a frozen floor",
+            "UNBARED / diagnostic: the numbers support regression tracking, not a frozen floor",
             "reference CPU engine only: this says nothing about device batch attention, paged KV, TTFT or throughput",
             "the batch path skips the serial loop's final unused decode after the token budget is spent",
             "one run per mode, not a repeated measurement study; host loadavg is recorded beside it",

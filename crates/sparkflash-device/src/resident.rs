@@ -126,6 +126,33 @@ pub enum ResidentGroup {
 }
 
 impl ResidentGroup {
+    /// Every group, in the order the rank file files them.
+    pub const ALL: [Self; 17] = [
+        Self::AttentionReplicated,
+        Self::AttentionColumn,
+        Self::AttentionRow,
+        Self::AttentionSink,
+        Self::AttentionAux,
+        Self::Norms,
+        Self::Mhc,
+        Self::Router,
+        Self::ExpertsColumn,
+        Self::ExpertsRow,
+        Self::SharedColumn,
+        Self::SharedRow,
+        Self::Embedding,
+        Self::EngramTable,
+        Self::EngramOther,
+        Self::MtpHeads,
+        Self::SpecialTokens,
+    ];
+
+    /// The group a layout's `resident` or `one_rank` key names ([Self::as_str]'s spelling).
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|group| group.as_str() == name)
+    }
+
     /// A one-word name for evidence.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -151,7 +178,7 @@ impl ResidentGroup {
     }
 }
 
-/// What one tensor name means for the plan.
+/// What one tensor's layout row means for the plan ([layout_class]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Classification {
     /// The design group.
@@ -212,8 +239,8 @@ pub struct HeaderEntry {
     pub format: Option<sparkflash_model::format::StoredFormat>,
     /// The rank split the layout states for this tensor, when the execution plan claims it.
     ///
-    /// A recurrent block's tensors take it ([Classification::stated]); every other tensor keeps
-    /// the rule of its name.
+    /// A one-rank row's tensors take it past one rank ([Classification::stated]); every other
+    /// tensor keeps the rule its class states.
     pub split: Option<ShardRule>,
     /// The runs a column split's rows stack, when the layout states several
     /// ([crate::shard::ShardPlan::insert_sections]); empty for one run.
@@ -227,6 +254,32 @@ pub struct HeaderEntry {
     /// stride (the scaled bodies read the experts that way), where name order would put expert
     /// 10 between experts 1 and 2. `None` keeps the name's place.
     pub stacked: Option<(String, usize)>,
+    /// What the layout's row states for this tensor ([RowClass]); [RowClass::NoRow] until the
+    /// entry is built from a description, which the plan refuses by name.
+    pub class: RowClass,
+}
+
+/// What a tensor's layout row states for the rank-file plan (doc 11 W2): the plan reads it, never
+/// the tensor's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowClass {
+    /// No row of the description names the tensor; the plan refuses it by name.
+    #[default]
+    NoRow,
+    /// Its row keeps it out of the rank file (a tower's tensor).
+    Outside,
+    /// The class its row states ([layout_class]).
+    Filed(Classification),
+}
+
+impl RowClass {
+    /// The row's class for `tensor` ([layout_class]).
+    ///
+    /// # Errors
+    /// As [layout_class].
+    pub fn of(tensor: &sparkflash_model::layout::LayoutTensor) -> Result<Self, ShardError> {
+        Ok(layout_class(tensor)?.map_or(Self::Outside, Self::Filed))
+    }
 }
 
 /// The tile a tensor's split share is stated in (an expert split's `tile`).
@@ -266,7 +319,7 @@ pub enum ShareKind {
     /// over `heads` heads of `head_rows` rows, which may share a block. A rank reads the blocks
     /// its heads' rows fall in (split as [ShareKind::Heads]); a share that starts inside a block
     /// and spans past it is refused, since the base reads a share's row `i` at block
-    /// `i / tile` (doc 09 D142).
+    /// `i / tile`.
     HeadBlocks {
         /// The key/value heads.
         heads: usize,
@@ -332,7 +385,15 @@ impl HeaderEntry {
             sections: Vec::new(),
             tile: None,
             stacked: None,
+            class: RowClass::NoRow,
         }
+    }
+
+    /// The same entry with the class its layout row states ([layout_class]).
+    #[must_use]
+    pub fn with_class(mut self, class: RowClass) -> Self {
+        self.class = class;
+        self
     }
 
     /// The same entry as run `run` of the stacked tensor `stored` ([Self::stacked]).
@@ -395,234 +456,92 @@ impl HeaderEntry {
     }
 }
 
-/// Whether an expert leaf (`w1.<leaf>`) is one of an NVFP4 convention's tensor-wide factors.
-fn is_wide_leaf(leaf: &str) -> bool {
-    use sparkflash_model::format::NvFp4Wide;
-    let Some((matrix, factor)) = leaf.split_once('.') else {
-        return false;
-    };
-    matches!(matrix, "w1" | "w2" | "w3" | "w13")
-        && [NvFp4Wide::Folded, NvFp4Wide::Outer]
-            .into_iter()
-            .filter_map(NvFp4Wide::leaves)
-            .any(|leaves| leaves.contains(&factor))
-}
-
-/// Classifies one checkpoint tensor name.
+/// The class a layout row states for its tensor: the group, placement and rule the rank-file
+/// plan files it by, read from the row's role, split and part, and its `paged`, `resident` and
+/// `one_rank` keys, never from its name.
+///
+/// * `paged`: the n-gram table on disk ([ResidentGroup::EngramTable], [Placement::Disk]).
+/// * `one_rank`, or a recurrent scan's own tensor (`gdn_scan`, `kda_scan`, `short_conv`) with no
+///   `resident`: one rank holds it whole in that group (attention-replicated for a scan's); past
+///   one rank the plan files it as attention by its split ([Classification::stated]).
+/// * Otherwise the rule is the split's cut ([ShardRule::cut]) and the group the row's `resident`,
+///   else its role's: attention, experts and the shared or dense MLP by the cut's axis; norm,
+///   hyper, indexer, router, the n-gram side's tensors and an MTP head by role alone. The
+///   embedding and LM head are vocabulary-parallel on every rank count, whatever split the row
+///   states for a planner that holds them whole.
+///
+/// `Ok(None)` for a tower tensor (role `vision`) and a tensor in a file of its own (a drafter's
+/// `file`), which the rank-file plan does not hold.
 ///
 /// # Errors
-/// [\`ShardError::Plan\`] when the name is structurally unknown: a \`layers.N\`/\`mtp.N\` tail this
-/// module does not describe, or a top-level tensor it has never seen.
-///
-/// A \`vision.*\` or \`aligner.*\` name returns \`Ok(None)\`: the reference's LLM class does not load
-/// them, so planning them would be the error.
-pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
+/// [ShardError::Plan], by the tensor's name, for a group name no group has, an `expert_axis`
+/// split, and a role and split that place the tensor in no group without a `resident` key.
+pub fn layout_class(
+    tensor: &sparkflash_model::layout::LayoutTensor,
+) -> Result<Option<Classification>, ShardError> {
     use ResidentGroup as Group;
+    use sparkflash_model::Part;
 
-    let unknown = || ShardError::Plan(format!("{name}: not a tensor name the resident plan knows"));
-    let classified =
-        |group: Group, rule: ShardRule| Ok(Some(Classification::resident(group, rule)));
-
-    if sparkflash_model::layout::TOWER_PREFIXES
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    // A tensor stored but never loaded that no resident group holds (a derived layout's tower or
+    // draft stage) is outside the plan, as a tower's is.
+    if tensor.role == "vision"
+        || tensor.file.is_some()
+        || (tensor.unloaded.is_some() && tensor.resident.is_none())
     {
         return Ok(None);
     }
-    match name {
-        "embed.weight" | "head.weight" => return classified(Group::Embedding, ShardRule::Column),
-        "norm.weight" | "image_start" | "image_end" | "image_newline" | "embed_norm.weight" => {
-            return classified(Group::SpecialTokens, ShardRule::Replicated);
-        }
-        // A block residual's closing query over the stack (Inkling's `head_res_query`), whole.
-        "head_res_query" => return classified(Group::Mhc, ShardRule::Replicated),
-        // A low-rank hyper residual's closing mixer (`hc_head_*`), whole on every rank.
-        "hc_head_norm.weight" | "hc_head_down.weight" | "hc_head_up.weight" => {
-            return classified(Group::Mhc, ShardRule::Replicated);
-        }
-        _ => {}
-    }
-
-    let tail = match name.split_once('.') {
-        Some(("layers", rest)) => rest.split_once('.').map(|(_, tail)| tail),
-        Some(("mtp", rest)) => rest.split_once('.').map(|(_, tail)| tail),
-        _ => None,
+    let refuse = |why: String| ShardError::Plan(format!("{}: {why}", tensor.name));
+    let named = |key: &str, name: &str| {
+        Group::parse(name).ok_or_else(|| refuse(format!("{key} {name:?} names no resident group")))
     };
-    let Some(tail) = tail else {
-        return Err(unknown());
+    if tensor.paged {
+        return Ok(Some(Classification::disk(Group::EngramTable)));
+    }
+    let one_rank = match (&tensor.one_rank, &tensor.resident) {
+        (Some(name), _) => Some(named("one_rank", name)?),
+        (None, None) if matches!(tensor.part, Part::GdnScan | Part::KdaScan | Part::ShortConv) => {
+            Some(Group::AttentionReplicated)
+        }
+        (None, _) => None,
     };
-
-    // Attention body. The routed/shared/router/mHC/norm tails are shared with the MTP layers.
-    if let Some(rest) = tail.strip_prefix("attn.") {
-        return match rest {
-            "wq_a.weight" | "wq_a.scale" | "wkv.weight" | "wkv.scale" | "q_norm.weight"
-            | "kv_norm.weight" => classified(Group::AttentionReplicated, ShardRule::Replicated),
-            "wq_b.weight" | "wq_b.scale" | "wo_a.weight" | "wo_a.scale" => {
-                classified(Group::AttentionColumn, ShardRule::Column)
-            }
-            "wo_b.weight" | "wo_b.scale" => classified(Group::AttentionRow, ShardRule::Row),
-            // An absorbed block's expansion (`absorbed_mla`): its nope-key and value rows per
-            // head, so a rank's heads by their output rows like the query's.
-            "wkv_b.weight" | "wkv_b.scale" => classified(Group::AttentionColumn, ShardRule::Column),
-            // A grouped-query block (`gqa_attention`): the query, key and value projections by
-            // their output rows (a rank's heads), the output projection by its inner axis.
-            "wq.weight" | "wq.scale" | "wk.weight" | "wk.scale" | "wv.weight" | "wv.scale" => {
-                classified(Group::AttentionColumn, ShardRule::Column)
-            }
-            "wo.weight" | "wo.scale" => classified(Group::AttentionRow, ShardRule::Row),
-            // A grouped-query block's per-head query and key norm gains, one head's width.
-            "q_head_norm.weight" | "k_head_norm.weight" => {
-                classified(Group::AttentionReplicated, ShardRule::Replicated)
-            }
-            // A recurrent block's tensors split as its layout states: a Gated DeltaNet's
-            // (`linear_attention`) whole on every rank, Kimi Delta Attention's (`kda_scan`) by
-            // heads with its low-rank `f_a`/`g_a` and output norm whole.
-            "in_proj_qkv.weight" | "in_proj_qkv.scale" | "in_proj_z.weight" | "in_proj_z.scale"
-            | "in_proj_b.weight" | "in_proj_b.scale" | "in_proj_a.weight" | "in_proj_a.scale"
-            | "out_proj.weight" | "out_proj.scale" | "conv1d.weight" | "A_log" | "dt_bias"
-            | "norm.weight" | "q_proj.weight" | "q_proj.scale" | "k_proj.weight"
-            | "k_proj.scale" | "v_proj.weight" | "v_proj.scale" | "q_conv1d.weight"
-            | "k_conv1d.weight" | "v_conv1d.weight" | "f_a_proj.weight" | "f_b_proj.weight"
-            | "g_a_proj.weight" | "g_b_proj.weight" | "b_proj.weight" | "o_norm.weight"
-            | "o_proj.weight" | "o_proj.scale" => {
-                Ok(Some(Classification::stated(Group::AttentionReplicated)))
-            }
-            "attn_sink" => classified(Group::AttentionSink, ShardRule::Column),
-            // A relative-attention block's own tensors (Inkling's `relative_attention`): the
-            // relative projection, the output gate, the sinks, the clip gains, the key and value
-            // short convolutions and their dynamic taps by the splits its layout states, and the
-            // shared relative bank whole.
-            "wr.weight" | "gate.weight" | "sink.weight" | "q_clip_gain" | "rel_clip_gain"
-            | "rel_bank" | "k_conv.weight" | "v_conv.weight" | "k_conv_taps" | "v_conv_taps"
-            | "k_conv_proj.weight" | "v_conv_proj.weight" => {
-                Ok(Some(Classification::stated(Group::AttentionReplicated)))
-            }
-            other if other.starts_with("indexer.") || other.starts_with("compressor.") => {
-                classified(Group::AttentionAux, ShardRule::Replicated)
-            }
-            _ => Err(unknown()),
-        };
+    if let Some(group) = one_rank {
+        return Ok(Some(Classification::stated(group)));
     }
-    if tail == "attn_norm.weight" || tail == "ffn_norm.weight" || tail == "norm.weight" {
-        return classified(
-            if tail == "norm.weight" {
-                Group::MtpHeads
-            } else {
-                Group::Norms
-            },
-            ShardRule::Replicated,
-        );
+    let rule = ShardRule::cut(tensor.split).ok_or_else(|| {
+        refuse(format!(
+            "its {} split cuts no share of one tensor",
+            tensor.split.name()
+        ))
+    })?;
+    if tensor.resident.is_none() && matches!(tensor.role.as_str(), "embedding" | "lm_head") {
+        return Ok(Some(Classification::resident(
+            Group::Embedding,
+            ShardRule::Column,
+        )));
     }
-    if tail.starts_with("hc_attn_") || tail.starts_with("hc_ffn_") || tail.starts_with("hc_head_") {
-        return classified(Group::Mhc, ShardRule::Replicated);
-    }
-    // A block residual's per-branch queries, the branch outputs' short convolutions and the
-    // key and value inputs' norms (Inkling's), by the splits the layout states.
-    if matches!(
-        tail,
-        "attn_res_query"
-            | "ffn_res_query"
-            | "attn_out_conv.weight"
-            | "ffn_out_conv.weight"
-            | "attn_key_input_norm.weight"
-            | "attn_value_input_norm.weight"
-    ) {
-        return Ok(Some(Classification::stated(Group::Mhc)));
-    }
-    if let Some(rest) = tail.strip_prefix("engram.") {
-        return match rest {
-            "embed.weight" | "embed.scale" => Ok(Some(Classification::disk(Group::EngramTable))),
-            "q_weight" | "k_weight" | "wkv.weight" | "wkv.scale" => {
-                classified(Group::EngramOther, ShardRule::Replicated)
-            }
-            _ => Err(unknown()),
-        };
-    }
-    if let Some(rest) = tail.strip_prefix("ffn.experts.") {
-        let Some((_, leaf)) = rest.split_once('.') else {
-            return Err(unknown());
-        };
-        return match leaf {
-            // The gate and up projections by their output rows, stored apart or as one
-            // interleaved `w13` (a rank's even share keeps each gate row beside its up row).
-            "w1.weight" | "w1.scale" | "w3.weight" | "w3.scale" | "w13.weight" | "w13.scale" => {
-                classified(Group::ExpertsColumn, ShardRule::Column)
-            }
-            "w2.weight" | "w2.scale" => classified(Group::ExpertsRow, ShardRule::Row),
-            // An NVFP4 convention's two tensor-wide factors beside a matrix: one f32 each, the
-            // whole matrix's, so every rank holds them whole.
-            other if is_wide_leaf(other) => classified(
-                if other.starts_with("w2.") {
-                    Group::ExpertsRow
-                } else {
-                    Group::ExpertsColumn
-                },
-                ShardRule::Replicated,
-            ),
-            _ => Err(unknown()),
-        };
-    }
-    if let Some(rest) = tail.strip_prefix("ffn.shared_experts.") {
-        return match rest {
-            "w1.weight" | "w1.scale" | "w3.weight" | "w3.scale" => {
-                classified(Group::SharedColumn, ShardRule::Column)
-            }
-            "w2.weight" | "w2.scale" => classified(Group::SharedRow, ShardRule::Row),
-            _ => Err(unknown()),
-        };
-    }
-    // A dense-FFN block's one gated MLP (first_k_dense_replace): the shared expert's split, the
-    // gate and up projections by their output rows and the down projection by its inner axis.
-    if let Some(rest) = tail.strip_prefix("ffn.") {
-        match rest {
-            "w1.weight" | "w1.scale" | "w3.weight" | "w3.scale" => {
-                return classified(Group::SharedColumn, ShardRule::Column);
-            }
-            "w2.weight" | "w2.scale" => return classified(Group::SharedRow, ShardRule::Row),
-            _ => {}
+    let group = match (&tensor.resident, tensor.role.as_str(), rule) {
+        (Some(name), _, _) => named("resident", name)?,
+        (None, "norm", _) => Group::Norms,
+        (None, "hyper", _) => Group::Mhc,
+        (None, "indexer", _) => Group::AttentionAux,
+        (None, "router", _) => Group::Router,
+        (None, "ple_aux" | "ple_table", _) => Group::EngramOther,
+        (None, "mtp", _) => Group::MtpHeads,
+        (None, "attention", ShardRule::Replicated) => Group::AttentionReplicated,
+        (None, "attention", ShardRule::Column) => Group::AttentionColumn,
+        (None, "attention", ShardRule::Row) => Group::AttentionRow,
+        (None, "experts", ShardRule::Column) => Group::ExpertsColumn,
+        (None, "experts", ShardRule::Row) => Group::ExpertsRow,
+        (None, "shared_expert" | "dense_mlp", ShardRule::Column) => Group::SharedColumn,
+        (None, "shared_expert" | "dense_mlp", ShardRule::Row) => Group::SharedRow,
+        (None, role, _) => {
+            return Err(refuse(format!(
+                "role {role:?} split {} places it in no resident group; state the row's resident",
+                tensor.split.name()
+            )));
         }
-    }
-    // A per-layer n-gram embedding (PLE): its sharded table stays on NVMe and is paged like
-    // the Engram table; its projections, norms, convolution, hash constants and scale are whole.
-    if let Some(rest) = tail.strip_prefix("ple.") {
-        if rest.starts_with("table.shard_") && rest.ends_with(".weight") {
-            return Ok(Some(Classification::disk(Group::EngramTable)));
-        }
-        return match rest {
-            "table.scale" | "key_proj.weight" | "value_proj.weight" | "conv1d.weight"
-            | "norm_conv.weight" | "norm_key.weight" | "norm_query.weight" | "head_offsets"
-            | "head_sizes" | "multipliers" => classified(Group::EngramOther, ShardRule::Replicated),
-            _ => Err(unknown()),
-        };
-    }
-    // The shared expert's sigmoid gate, one row.
-    if tail == "ffn.shared_gate.weight" {
-        return classified(Group::Router, ShardRule::Replicated);
-    }
-    if let Some(rest) = tail.strip_prefix("ffn.gate.") {
-        return match rest {
-            "weight" | "bias" | "bias_vl" => classified(Group::Router, ShardRule::Replicated),
-            _ => Err(unknown()),
-        };
-    }
-    match tail {
-        "main_proj.weight"
-        | "main_proj.scale"
-        | "main_norm.weight"
-        | "markov_head.embed.weight"
-        | "markov_head.head.weight"
-        | "confidence_head.proj.weight"
-        // A next-token module's input pair (`eh_proj` over the two normed halves).
-        | "eh_proj.weight"
-        | "eh_proj.scale"
-        // A next-token module whose input pair is two projections (`e_proj` over the normed
-        // embedding, `h_proj` over the normed hidden) rather than one over the concatenation.
-        | "e_proj.weight"
-        | "h_proj.weight"
-        | "enorm.weight"
-        | "hnorm.weight" => classified(Group::MtpHeads, ShardRule::Replicated),
-        _ => Err(unknown()),
-    }
+    };
+    Ok(Some(Classification::resident(group, rule)))
 }
 
 /// One planned tensor.
@@ -903,8 +822,15 @@ impl ResidentPlan {
                     entry.name
                 )));
             }
-            let Some(mut classification) = classify(&entry.name)? else {
-                continue;
+            let mut classification = match entry.class {
+                RowClass::Filed(classification) => classification,
+                RowClass::Outside => continue,
+                RowClass::NoRow => {
+                    return Err(ShardError::Plan(format!(
+                        "{}: the layout states no row for it",
+                        entry.name
+                    )));
+                }
             };
             if classification.stated && tp.world() > 1 {
                 let rule = entry.split.ok_or_else(|| {
@@ -921,10 +847,6 @@ impl ResidentPlan {
                     ShardRule::Row => ResidentGroup::AttentionRow,
                 };
             }
-            // A slot the name classifies keeps the name's split: a layout's stated split there
-            // is description, and the consumers bind the name rule's shares (DeepSeek's
-            // attention sinks and scale planes state "whole" and are cut by heads). Qwen's MTP
-            // stage splits as a language layer does (doc 09 D1), so its layout states the same.
             let stored_bytes = entry.byte_len()?;
             // Stated runs cut a column split one at a time; one rank holds every run whole.
             let sections = match classification.rule {
@@ -1547,10 +1469,121 @@ fn slice_geometry(
 
 #[cfg(test)]
 mod tests {
+    /// The released configurations the repository carries, one per shipped layout the rank-file
+    /// plan serves (Dory's layout is its own crate's).
+    fn released_architectures() -> Vec<(&'static str, sparkflash_model::Architecture)> {
+        use sparkflash_model::Architecture;
+        let parse = |text: &str| Architecture::from_json(text).expect("a released config");
+        let mut inkling = parse(include_str!(
+            "../../../models/configs/inkling2_small.hf.json"
+        ));
+        let quant: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/inkling2_small.hf_quant.json"
+        ))
+        .expect("Inkling's quantization document");
+        inkling
+            .apply_quant_config(&quant)
+            .expect("Inkling's per-layer formats");
+        vec![
+            (
+                "deepseek-v41",
+                parse(include_str!(
+                    "../../sparkflash-engine/config/deepseek_v41_flash.released.json"
+                )),
+            ),
+            (
+                "glm5-next",
+                parse(include_str!("../../../models/configs/glm53_flash.hf.json")),
+            ),
+            ("inkling2", inkling),
+            (
+                "qwen36",
+                parse(include_str!(
+                    "../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json"
+                )),
+            ),
+            (
+                "qwen38-fp8",
+                parse(include_str!(
+                    "../../../models/configs/qwen38_flash_next_fp8.hf.json"
+                )),
+            ),
+            (
+                "qwen38",
+                parse(include_str!(
+                    "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
+                )),
+            ),
+            (
+                "qwen4-moe-fp8",
+                parse(include_str!(
+                    "../../../models/configs/qwen4_35b_a3b_fp8.hf.json"
+                )),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_layout_names_every_resident_group_as_the_plan_spells_it() {
+        let spelled: Vec<&str> = ResidentGroup::ALL
+            .iter()
+            .map(|group| group.as_str())
+            .collect();
+        assert_eq!(spelled, sparkflash_model::layout::RESIDENT_GROUPS);
+        let mut ordered = ResidentGroup::ALL.to_vec();
+        ordered.sort();
+        assert_eq!(
+            ordered,
+            ResidentGroup::ALL,
+            "ALL is in the rank file's order"
+        );
+        for group in ResidentGroup::ALL {
+            assert_eq!(ResidentGroup::parse(group.as_str()), Some(group));
+        }
+        assert_eq!(ResidentGroup::parse("attention"), None);
+    }
     use super::*;
 
+    /// Every released description's row classes by tensor name ([crate::converted::described_classes]):
+    /// a fixture names a released tensor and is planned by the class its release states. A name
+    /// two releases share states one class in both.
+    fn released_classes() -> &'static BTreeMap<String, RowClass> {
+        static CLASSES: std::sync::OnceLock<BTreeMap<String, RowClass>> =
+            std::sync::OnceLock::new();
+        CLASSES.get_or_init(|| {
+            let mut classes = BTreeMap::new();
+            for (label, architecture) in released_architectures() {
+                for (name, class) in crate::converted::described_classes(&architecture)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"))
+                {
+                    if let Some(other) = classes.insert(name.clone(), class) {
+                        assert_eq!(
+                            other, class,
+                            "{label} {name}: two releases state two classes"
+                        );
+                    }
+                }
+            }
+            classes
+        })
+    }
+
+    /// The class the released rows state for `name`; [RowClass::NoRow] for a name none states.
+    fn row_class(name: &str) -> RowClass {
+        released_classes().get(name).copied().unwrap_or_default()
+    }
+
+    /// The class a released row files `name` by.
+    fn filed(name: &str) -> Classification {
+        match row_class(name) {
+            RowClass::Filed(classification) => classification,
+            other => panic!("{name}: no released row files it ({other:?})"),
+        }
+    }
+
+    /// A fixture entry, with the class the released rows state for its name.
     fn entry(name: &str, dtype: &str, shape: &[usize]) -> HeaderEntry {
-        HeaderEntry::new(name, dtype, shape.to_vec())
+        HeaderEntry::new(name, dtype, shape.to_vec()).with_class(row_class(name))
     }
 
     /// An FP4 expert's share past one rank rounds up to its stated tile, zero filled, in the
@@ -1711,7 +1744,7 @@ mod tests {
         assert!(error.to_string().contains("key/value heads"), "{error}");
     }
 
-    /// A key/value block-scale plane whose heads share a block (doc 09 D142): four 64-row heads
+    /// A key/value block-scale plane whose heads share a block: four 64-row heads
     /// are two 128-row blocks, so over four ranks heads 0/1 read block 0 and heads 2/3 block 1;
     /// over two the even split holds with no run and the plan hash of an entry with no heads;
     /// a share that starts inside a block and runs past it is refused by name.
@@ -1902,7 +1935,7 @@ mod tests {
     }
 
     /// Qwen3.8's base slots (doc 09 W1): a block's stated split governs its name's default (the
-    /// MTP stage is whole at every world, D129), a scalar factor is one row, the PLE table pages
+    /// MTP stack is whole on every rank, D129), a scalar factor is one row, the PLE table pages
     /// from disk beside whole projections, and the embedding stays vocabulary-split.
     #[test]
     fn the_qwen_slots_plan_as_their_layout_states() {
@@ -1916,9 +1949,9 @@ mod tests {
                 entry("mtp.0.ffn.experts.0.w1.weight", "F8_E4M3", &[512, 32])
                     .with_split(Some(ShardRule::Column)),
                 entry("layers.0.attn.attn_sink", "F32", &[64]).with_split(whole),
-                entry("layers.0.attn.wq.weight", "BF16", &[64, 32])
+                entry("layers.3.attn.wq.weight", "BF16", &[64, 32])
                     .with_split(Some(ShardRule::Column)),
-                entry("layers.0.attn.q_head_norm.weight", "BF16", &[16]).with_split(whole),
+                entry("layers.3.attn.q_head_norm.weight", "BF16", &[16]).with_split(whole),
                 entry("layers.0.ffn.experts.0.w1.input_scale", "F32", &[]),
                 entry("layers.0.ffn.shared_gate.weight", "BF16", &[1, 32]).with_split(whole),
                 entry("layers.1.ple.table.shard_0.weight", "F8_E4M3", &[8, 16]).with_split(whole),
@@ -1941,7 +1974,7 @@ mod tests {
         );
         // A stated "whole" on a slot the name splits is description: the sinks are cut by heads.
         assert_eq!(shard("layers.0.attn.attn_sink").shard_shape, vec![16]);
-        assert_eq!(shard("layers.0.attn.wq.weight").shard_shape, vec![16, 32]);
+        assert_eq!(shard("layers.3.attn.wq.weight").shard_shape, vec![16, 32]);
         assert_eq!(
             shard("layers.0.ffn.experts.0.w1.input_scale").shard_bytes,
             4
@@ -1987,10 +2020,10 @@ mod tests {
             ("w2.weight", ShardRule::Row),
         ] {
             let name = format!("layers.0.ffn.{leaf}");
-            let classification = classify(&name).expect("known").expect("resident");
+            let classification = filed(&name);
             assert_eq!(classification.rule, Some(rule), "{name}");
         }
-        assert!(classify("layers.0.ffn.w4.weight").is_err());
+        assert_eq!(row_class("layers.0.ffn.w4.weight"), RowClass::NoRow);
     }
 
     #[test]
@@ -2006,8 +2039,8 @@ mod tests {
             "dt_bias",
             "norm.weight",
         ] {
-            let name = format!("layers.7.attn.{leaf}");
-            let classification = classify(&name).expect("known").expect("resident");
+            let name = format!("layers.4.attn.{leaf}");
+            let classification = filed(&name);
             assert_eq!(
                 (classification.group, classification.rule),
                 (
@@ -2123,15 +2156,15 @@ mod tests {
             ),
             ("wo.weight", ResidentGroup::AttentionRow, ShardRule::Row),
         ] {
-            let name = format!("layers.0.attn.{leaf}");
-            let classification = classify(&name).expect("known").expect("resident");
+            let name = format!("layers.3.attn.{leaf}");
+            let classification = filed(&name);
             assert_eq!(
                 (classification.group, classification.rule),
                 (group, Some(rule)),
                 "{name}"
             );
         }
-        assert!(classify("layers.0.attn.wx.weight").is_err());
+        assert_eq!(row_class("layers.3.attn.wx.weight"), RowClass::NoRow);
     }
 
     #[test]
@@ -2246,7 +2279,7 @@ mod tests {
                 Some(ShardRule::Replicated),
             ),
             (
-                "mtp.2.main_proj.weight",
+                "mtp.0.main_proj.weight",
                 ResidentGroup::MtpHeads,
                 Placement::Resident,
                 Some(ShardRule::Replicated),
@@ -2265,36 +2298,50 @@ mod tests {
             ),
         ];
         for (name, group, placement, rule) in cases {
-            let classification = classify(name)
-                .unwrap_or_else(|error| panic!("{name} must classify: {error}"))
-                .expect("planned");
+            let classification = filed(name);
             assert_eq!(classification.group, *group, "{name}");
             assert_eq!(classification.placement, *placement, "{name}");
             assert_eq!(classification.rule, *rule, "{name}");
         }
     }
 
+    /// A tower's row keeps its tensor out of the rank file; a tensor no row states is refused by
+    /// name, whatever its name looks like (doc 11 W2).
     #[test]
-    fn the_vision_tower_is_deliberately_not_loaded_and_a_strange_name_is_refused() {
-        assert!(
-            classify("vision.blocks.0.attn.wqkv.weight")
-                .expect("known prefix")
-                .is_none()
-        );
-        assert!(
-            classify("aligner.w1.weight")
-                .expect("known prefix")
-                .is_none()
-        );
-        assert!(matches!(
-            classify("layers.0.attn.wq_z.weight"),
-            Err(ShardError::Plan(_))
-        ));
-        assert!(matches!(
-            classify("layers.0.ffn.experts.1.w4.weight"),
-            Err(ShardError::Plan(_))
-        ));
-        assert!(matches!(classify("embed.bias"), Err(ShardError::Plan(_))));
+    fn a_tensor_the_layout_states_no_row_for_is_refused_by_name() {
+        let (tower, _) = released_classes()
+            .iter()
+            .find(|(name, class)| **class == RowClass::Outside && name.starts_with("vision."))
+            .expect("a released tower row");
+        let plan = ResidentPlan::plan(
+            0,
+            1,
+            [
+                entry(tower, "BF16", &[8, 8]),
+                entry("norm.weight", "BF16", &[8]),
+            ],
+        )
+        .expect("a tower's row is skipped");
+        assert_eq!(plan.shards().len(), 1, "only the norm is planned");
+        for name in [
+            "layers.0.attn.wq_z.weight",
+            "layers.0.ffn.experts.1.w4.weight",
+            "embed.bias",
+        ] {
+            assert_eq!(row_class(name), RowClass::NoRow, "{name}");
+            let refused = ResidentPlan::plan(0, 1, [entry(name, "BF16", &[8, 8])])
+                .expect_err("a tensor no row states");
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&format!("{name}: the layout states no row for it")),
+                "{refused}"
+            );
+        }
+        // A name the released rows state is still refused when its entry carries no class.
+        let bare = ResidentPlan::plan(0, 1, [HeaderEntry::new("norm.weight", "BF16", vec![8])])
+            .expect_err("an entry built from no description");
+        assert!(bare.to_string().contains("no row"), "{bare}");
     }
 
     #[test]
