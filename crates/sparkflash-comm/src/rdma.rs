@@ -67,7 +67,10 @@ use parking_lot::Mutex;
 use self::abi::{IbvQpCap, LinkLayer, access, mtu, port_state};
 use crate::error::CommError;
 use crate::exchange;
-use crate::fabric::{FabricView, RailOverride, RailSelection, SYSFS_INFINIBAND_ROOT};
+use crate::fabric::{
+    ExchangeTopology, FabricView, RailOverride, RailSelection, RingOverride, RingPortSelection,
+    SYSFS_INFINIBAND_ROOT, SelectedRail,
+};
 use crate::layout::CollectiveLayout;
 use crate::rail::RailLedger;
 use crate::telemetry::{CommTelemetry, CommTelemetrySnapshot};
@@ -140,6 +143,8 @@ pub struct RdmaConfig {
     pub rendezvous: Duration,
     /// Largest bf16 payload one frame may carry.
     pub max_frame_bytes: usize,
+    /// Physical fabric topology (`switched` default, or `ring4` for a switchless 4-node ring).
+    pub topology: ExchangeTopology,
 }
 
 impl RdmaConfig {
@@ -226,6 +231,7 @@ impl RdmaConfig {
                 DEFAULT_RENDEZVOUS_MS,
             )?),
             max_frame_bytes: env_parsed("SPARK_COMM_MAX_FRAME_BYTES", crate::ROCENANTE_MAX_BYTES)?,
+            topology: ExchangeTopology::from_env()?,
         };
         config.validate()?;
         Ok(config)
@@ -279,6 +285,12 @@ impl RdmaConfig {
                 "the bring-up rendezvous must be positive".to_owned(),
             ));
         }
+        if self.topology == ExchangeTopology::Ring4 && self.world_size != 4 {
+            return Err(CommError::InvalidLayout(format!(
+                "switchless ring4 topology requires world_size == 4, got {}",
+                self.world_size
+            )));
+        }
         Ok(())
     }
 }
@@ -322,6 +334,20 @@ pub fn select_rails_from_live_fabric() -> Result<RailSelection, CommError> {
     RailSelection::resolve(&view, pinned.as_ref())
 }
 
+/// Reads the live sysfs fabric and resolves both physical QSFP ports for a switchless 4-node ring.
+///
+/// # Errors
+/// Returns [`CommError::FabricUnavailable`] when the fabric cannot be enumerated, when fewer than
+/// two distinct physical ports are ACTIVE at >= 200 Gb/s with `rail_count` rails each, or when
+/// `SPARKFLASH_RING_PORT_DEVICES` names invalid or colliding devices.
+pub fn select_ring_ports_from_live_fabric(
+    rail_count: usize,
+) -> Result<RingPortSelection, CommError> {
+    let view = FabricView::from_sysfs(SYSFS_INFINIBAND_ROOT)?;
+    let pinned = RingOverride::from_env()?;
+    RingPortSelection::resolve(&view, rail_count, pinned.as_ref())
+}
+
 /// One rail's device, opened and found able to carry RoCEv2 traffic.
 pub(crate) struct OpenedRail {
     /// `@ibv_get_device_name` of the opened device.
@@ -356,6 +382,21 @@ pub(crate) fn open_rail(
             selection.rails.len()
         ))
     })?;
+    open_selected_rail(verbs, selected, config, rail_index)
+}
+
+/// Opens one validated [`SelectedRail`] and checks port state, Ethernet link layer, MTU, and GID.
+///
+/// Shared by switched rail selection and switchless ring4 per-port rail selection.
+///
+/// # Errors
+/// As [`open_rail`].
+pub(crate) fn open_selected_rail(
+    verbs: &Verbs,
+    selected: &SelectedRail,
+    config: &RdmaConfig,
+    rail_index: usize,
+) -> Result<OpenedRail, CommError> {
     let name = selected.name().to_owned();
     let netdev = selected.netdev().to_owned();
     let context = verbs.open_device(&name).map_err(|error| {
@@ -982,8 +1023,22 @@ mod tests {
             timeout: Duration::from_secs(5),
             rendezvous: Duration::from_secs(300),
             max_frame_bytes: crate::ROCENANTE_MAX_BYTES,
+            topology: ExchangeTopology::Switched,
         };
         good.validate().unwrap_or_else(|error| panic!("{error}"));
+
+        let mut ring_good = good.clone();
+        ring_good.topology = ExchangeTopology::Ring4;
+        ring_good
+            .validate()
+            .unwrap_or_else(|error| panic!("world 4 ring4 must be valid: {error}"));
+        let mut ring_bad = ring_good;
+        ring_bad.world_size = 2;
+        ring_bad.peers.truncate(2);
+        assert!(matches!(
+            ring_bad.validate(),
+            Err(CommError::InvalidLayout(_))
+        ));
 
         let mut bad = good.clone();
         bad.rail_count = 3;

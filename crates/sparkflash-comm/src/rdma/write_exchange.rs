@@ -88,6 +88,7 @@
 //! ahead of a peer that has not seen its flag, so a word is long sent before the ring comes back
 //! to it.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -99,10 +100,17 @@ use super::abi::{
     access, send_flags, wc, wr_opcode,
 };
 use super::dataplane::{init_attr, min_path_mtu, rtr_attr, rts_attr};
-use super::qpinfo::{ControlConfig, RailEndpoint, RankEndpoints, open_star};
+use super::qpinfo::{
+    ARM_EXCHANGE_RING4, ControlConfig, RailEndpoint, RankEndpoints, RingRankEndpoints,
+    match_ring_ports, open_ring_star, open_star,
+};
 use super::verbs::{Context, Cq, Mr, Pd, Qp, Verbs};
-use super::{OpenedRail, RdmaConfig, open_rail, registered_at};
+use super::{
+    OpenedRail, RdmaConfig, open_rail, open_selected_rail, registered_at,
+    select_ring_ports_from_live_fabric,
+};
 use crate::error::CommError;
+use crate::fabric::ExchangeTopology;
 
 /// Largest value a row's byte count may take on the wire (a u32 in the exchange kernel).
 pub const MAX_ROW_BYTES: usize = u32::MAX as usize;
@@ -608,12 +616,49 @@ struct Rail {
     pending: usize,
 }
 
+/// One neighbor rail's fabric objects in switchless 4-node ring mode.
+struct RingRail {
+    // Drop order matches `Rail`: QP first, then CQ, MR, PD, context.
+    qp: Qp,
+    cq: Cq,
+    mr: Mr,
+    _pd: Pd,
+    _context: Context,
+    remote: RemotePeer,
+    pending: usize,
+}
+
+/// One round whose Hop-1 direct neighbor writes have been posted and whose Hop-2 opposite-peer
+/// relays are still pending in switchless 4-node ring mode.
+#[derive(Debug, Clone, Copy)]
+struct PendingRelay {
+    seq: u64,
+    row_bytes: usize,
+    /// Clockwise relay: rail 0 of `prev` (plus `prev`'s published length word) forwarded to `next`.
+    cw_done: bool,
+    /// Counter-clockwise relay: rail 1 of `next` forwarded to `prev` (immediately `true` for 1 rail).
+    ccw_done: bool,
+}
+
+/// Topology-specific fabric resources owned by [`Pump`].
+enum PumpFabric {
+    /// Full-mesh switched fabric: every rail reaches every peer directly.
+    Switched(Vec<Rail>),
+    /// Switchless 4-node ring: direct QPs to `prev` and `next` only; opposite rank `(rank + 2) % 4`
+    /// is delivered by bidirectional 2-hop relay (`prev -> next` on rail 0, `next -> prev` on rail 1).
+    Ring4 {
+        prev: Vec<RingRail>,
+        next: Vec<RingRail>,
+        pending_relays: VecDeque<PendingRelay>,
+    },
+}
+
 /// The half that owns the fabric objects and runs on the pump thread.
 struct Pump {
     // Drop order is load-bearing: every rail's objects go before the library. Each of them holds
     // bare function pointers into libibverbs, so the dlclose must outlive all of them; that is why
-    // _verbs is declared after the rails even though nothing reads it.
-    rails: Vec<Rail>,
+    // _verbs is declared after the fabric resources even though nothing reads it.
+    fabric: PumpFabric,
     /// Declared last of the fabric objects: the library must outlive every object it created.
     _verbs: Verbs,
     layout: SlabLayout,
@@ -712,6 +757,9 @@ impl WriteExchange {
         // SAFETY: the caller owns `total` bytes at `host` (checked against the layout above) and
         // has not published the address to any peer yet.
         unsafe { std::ptr::write_bytes(host.cast::<u8>(), 0, total) };
+        if config.topology == ExchangeTopology::Ring4 {
+            return Self::open_ring4(config, host, layout, total);
+        }
         let selection = super::select_rails_from_live_fabric()?;
         let verbs = Verbs::load()?;
         let cap = IbvQpCap {
@@ -905,7 +953,7 @@ impl WriteExchange {
         let addr = host as u64;
         let doorbell_timeout = doorbell_timeout(config.timeout);
         let pump = Pump {
-            rails,
+            fabric: PumpFabric::Switched(rails),
             _verbs: verbs,
             layout,
             rank: config.rank,
@@ -938,6 +986,229 @@ impl WriteExchange {
         // broken fabric.
         if let Err(error) = star.ready() {
             // The pump is already running; a failed meeting must not leave it behind.
+            shared.stop.store(true, Ordering::SeqCst);
+            pump.thread().unpark();
+            let _ = pump.join();
+            return Err(error);
+        }
+        Ok(Self {
+            shared,
+            waker: pump.thread().clone(),
+            pump: Some(pump),
+            layout,
+            rank: config.rank,
+            host: host.cast::<u8>(),
+            addr,
+            timeout: config.timeout,
+            rail_names,
+        })
+    }
+
+    /// Opens a switchless 4-node ring exchange: both physical QSFP ports are opened (`rail_count`
+    /// rails each), matched to `prev` and `next` via RoCEv2 IPv4 `/24` subnets from the star
+    /// rendezvous, and driven by a 2-hop bidirectional relay pump.
+    fn open_ring4(
+        config: &RdmaConfig,
+        host: *mut c_void,
+        layout: SlabLayout,
+        total: usize,
+    ) -> Result<Self, CommError> {
+        let selection = select_ring_ports_from_live_fabric(layout.rails())?;
+        let verbs = Verbs::load()?;
+        let cap = IbvQpCap {
+            max_send_wr: SEND_WR_DEPTH,
+            max_recv_wr: 8,
+            max_send_sge: 1,
+            max_recv_sge: 1,
+            max_inline_data: 0,
+        };
+        let mut port_rails: [Vec<RingRail>; 2] = [
+            Vec::with_capacity(layout.rails()),
+            Vec::with_capacity(layout.rails()),
+        ];
+        let mut port_mtus: [Vec<std::ffi::c_int>; 2] = [
+            Vec::with_capacity(layout.rails()),
+            Vec::with_capacity(layout.rails()),
+        ];
+        let mut rail_names = Vec::with_capacity(2 * layout.rails());
+        let mut owned_ports: [[RailEndpoint; 2]; 2] = [
+            [RankEndpoints::unused_rail(1), RankEndpoints::unused_rail(1)],
+            [RankEndpoints::unused_rail(1), RankEndpoints::unused_rail(1)],
+        ];
+        for port_index in 0..2 {
+            let selected_port = selection.port(port_index).ok_or_else(|| {
+                CommError::FabricUnavailable(format!(
+                    "switchless ring4 missing physical port {port_index}"
+                ))
+            })?;
+            for (rail_index, selected) in selected_port.iter().enumerate() {
+                let OpenedRail {
+                    name,
+                    context,
+                    active_mtu,
+                    gid,
+                    ..
+                } = open_selected_rail(&verbs, selected, config, rail_index)?;
+                let pd = context.alloc_pd()?;
+                let mr = pd.reg_mr(
+                    host,
+                    total,
+                    access::LOCAL_WRITE | access::REMOTE_WRITE | access::REMOTE_READ,
+                )?;
+                registered_at(&mr, host as u64, rail_index, "ring4 exchange slab")?;
+                let cq = context.create_cq(256)?;
+                let qp = pd.create_qp(&cq, &cq, cap)?;
+                let qpn = qp.qp_num();
+                owned_ports[port_index][rail_index] = RailEndpoint {
+                    gid,
+                    gid_index: config.gid_index,
+                    active_mtu: u16::try_from(active_mtu).map_err(|_| {
+                        CommError::verbs(
+                            "ibv_query_port",
+                            format!("active_mtu {active_mtu} does not fit u16"),
+                        )
+                    })?,
+                    mr_addr: mr.addr(),
+                    rkey: mr.rkey(),
+                    qpns: vec![qpn],
+                };
+                rail_names.push(name);
+                port_mtus[port_index].push(active_mtu);
+                port_rails[port_index].push(RingRail {
+                    qp,
+                    cq,
+                    mr,
+                    _pd: pd,
+                    _context: context,
+                    remote: RemotePeer { addr: 0, rkey: 0 },
+                    pending: 0,
+                });
+            }
+        }
+        let rail_count = u8::try_from(layout.rails()).unwrap_or(u8::MAX);
+        let own = RingRankEndpoints {
+            rank: config.rank,
+            frame_cap: u32::try_from(layout.row_cap()).unwrap_or(u32::MAX),
+            slot_bytes: u64::try_from(total).unwrap_or(u64::MAX),
+            rail_count,
+            arm: ARM_EXCHANGE_RING4,
+            ports: owned_ports,
+        };
+        let control = ControlConfig {
+            rank: config.rank,
+            world: config.world_size,
+            peers: config.peers.clone(),
+            port: config.control_port,
+            timeout: config.rendezvous,
+        };
+        let (table, star) = open_ring_star(&control, own)?;
+        if table.frame_cap() != u32::try_from(layout.row_cap()).unwrap_or(u32::MAX)
+            || table.slot_bytes() != u64::try_from(total).unwrap_or(u64::MAX)
+            || table.rail_count() != rail_count
+        {
+            return Err(CommError::Protocol(format!(
+                "the cluster disagrees on the ring4 exchange slab: this rank has {} -byte rows in {total} bytes over {} rail(s), the table says {}, {} and {}",
+                layout.row_cap(),
+                layout.rails(),
+                table.frame_cap(),
+                table.slot_bytes(),
+                table.rail_count()
+            )));
+        }
+        let matched = match_ring_ports(&table, config.rank)?;
+        let [p0, p1] = port_rails;
+        let [m0, m1] = port_mtus;
+        let (mut prev, prev_mtus, mut next, next_mtus) = if matched.prev.local_port == 0 {
+            (p0, m0, p1, m1)
+        } else {
+            (p1, m1, p0, m0)
+        };
+        let connect_neighbor = |neighbor_rails: &mut [RingRail],
+                                local_mtus: &[std::ffi::c_int],
+                                remote_rank: usize,
+                                remote_port: usize|
+         -> Result<(), CommError> {
+            let remote_entry = table.rank(remote_rank)?;
+            for (rail_index, rail) in neighbor_rails.iter_mut().enumerate() {
+                let endpoint = &remote_entry.ports[remote_port][rail_index];
+                let dest_qpn = endpoint.qpns[0];
+                let path_mtu =
+                    min_path_mtu(local_mtus[rail_index], i32::from(endpoint.active_mtu))?;
+                let (mut init, init_mask) = init_attr(config.port);
+                rail.qp.modify(&mut init, init_mask)?;
+                let (mut rtr, rtr_mask) = rtr_attr(
+                    config.port,
+                    dest_qpn,
+                    endpoint.gid,
+                    config.gid_index,
+                    path_mtu,
+                );
+                rail.qp.modify(&mut rtr, rtr_mask)?;
+                let (mut rts, rts_mask) = rts_attr();
+                rail.qp.modify(&mut rts, rts_mask)?;
+                rail.remote = RemotePeer {
+                    addr: endpoint.mr_addr,
+                    rkey: endpoint.rkey,
+                };
+            }
+            Ok(())
+        };
+        connect_neighbor(
+            &mut prev,
+            &prev_mtus,
+            matched.prev.peer,
+            matched.prev.remote_port,
+        )?;
+        connect_neighbor(
+            &mut next,
+            &next_mtus,
+            matched.next.peer,
+            matched.next.remote_port,
+        )?;
+
+        let shared = Arc::new(Shared {
+            submitted: AtomicU64::new(0),
+            posted: AtomicU64::new(0),
+            row_bytes: (0..ROUND_RING).map(|_| AtomicU32::new(0)).collect(),
+            parked: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            rounds: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            post_ns: AtomicU64::new(0),
+            arrivals: AtomicU64::new(0),
+            arrival_ns: AtomicU64::new(0),
+            arrival_max_ns: AtomicU64::new(0),
+            peer_arrival_ns: (0..layout.world()).map(|_| AtomicU64::new(0)).collect(),
+            parks: AtomicU64::new(0),
+        });
+        let addr = host as u64;
+        let doorbell_timeout = doorbell_timeout(config.timeout);
+        let pump = Pump {
+            fabric: PumpFabric::Ring4 {
+                prev,
+                next,
+                pending_relays: VecDeque::new(),
+            },
+            _verbs: verbs,
+            layout,
+            rank: config.rank,
+            host: host.cast::<u8>(),
+            timeout: config.timeout,
+            doorbell_timeout,
+            shared: Arc::clone(&shared),
+            last_post: None,
+        };
+        let pump = std::thread::Builder::new()
+            .name(format!("rdma-ring4-{}", config.rank))
+            .spawn(move || pump.run())
+            .map_err(|error| {
+                CommError::Unsupported(format!(
+                    "the ring4 exchange's pump thread did not start: {error}"
+                ))
+            })?;
+        if let Err(error) = star.ready() {
             shared.stop.store(true, Ordering::SeqCst);
             pump.thread().unpark();
             let _ = pump.join();
@@ -1334,8 +1605,10 @@ impl Pump {
                 doorbell_trips = 0;
                 idle_since = posted;
                 next += 1;
+                self.service_relays()?;
                 continue;
             }
+            self.service_relays()?;
             if self.shared.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -1404,7 +1677,7 @@ impl Pump {
                     wanted_since = None;
                 }
             } else if outstanding.is_none()
-                && self.rails.iter().all(|rail| rail.pending == 0)
+                && self.all_idle()
                 && now.duration_since(idle_since) > IDLE_SPIN
             {
                 self.shared.parked.store(true, Ordering::SeqCst);
@@ -1472,19 +1745,33 @@ impl Pump {
         // only thing that says *why* nothing arrived: a retry exhaustion is a path problem, a
         // remote access error is a key or offset problem.
         let mut statuses: Vec<(usize, u32, i32)> = Vec::new();
-        for (rail_index, rail) in self.rails.iter_mut().enumerate() {
-            let mut completions = [empty_wc(); 16];
-            let polled = rail.cq.poll(&mut completions).unwrap_or(0);
-            // These completions are gone from the queue; the count has to go with them. Leaving it
-            // high makes every later `reap(Some(0))` wait out its deadline for completions that
-            // can never arrive, which is a two-minute stall on the path that just failed.
-            rail.pending = rail.pending.saturating_sub(polled);
-            statuses.extend(
-                completions
-                    .iter()
-                    .take(polled)
-                    .map(|completion| (rail_index, completion.qp_num, completion.status)),
-            );
+        match &mut self.fabric {
+            PumpFabric::Switched(rails) => {
+                for (rail_index, rail) in rails.iter_mut().enumerate() {
+                    let mut completions = [empty_wc(); 16];
+                    let polled = rail.cq.poll(&mut completions).unwrap_or(0);
+                    rail.pending = rail.pending.saturating_sub(polled);
+                    statuses.extend(
+                        completions
+                            .iter()
+                            .take(polled)
+                            .map(|completion| (rail_index, completion.qp_num, completion.status)),
+                    );
+                }
+            }
+            PumpFabric::Ring4 { prev, next, .. } => {
+                for (rail_index, rail) in prev.iter_mut().chain(next.iter_mut()).enumerate() {
+                    let mut completions = [empty_wc(); 16];
+                    let polled = rail.cq.poll(&mut completions).unwrap_or(0);
+                    rail.pending = rail.pending.saturating_sub(polled);
+                    statuses.extend(
+                        completions
+                            .iter()
+                            .take(polled)
+                            .map(|completion| (rail_index, completion.qp_num, completion.status)),
+                    );
+                }
+            }
         }
         CommError::timeout(
             self.timeout,
@@ -1496,31 +1783,216 @@ impl Pump {
         )
     }
 
-    /// Posts round seq: on every rail and for every peer that rail's part of the row and then its
-    /// flag, chained so one call hands the NIC both. Returns the row's size.
+    /// Whether every rail has zero outstanding sends and no ring4 relays remain pending.
+    fn all_idle(&self) -> bool {
+        match &self.fabric {
+            PumpFabric::Switched(rails) => rails.iter().all(|rail| rail.pending == 0),
+            PumpFabric::Ring4 {
+                prev,
+                next,
+                pending_relays,
+            } => {
+                pending_relays.is_empty()
+                    && prev.iter().all(|rail| rail.pending == 0)
+                    && next.iter().all(|rail| rail.pending == 0)
+            }
+        }
+    }
+
+    /// Reads one arrival flag for `(rail, peer)`.
+    fn rail_flag(&self, rail: usize, peer: usize) -> u64 {
+        match self.layout.flag_offset(rail, peer) {
+            // SAFETY: offset is inside the registered slab and the NIC writes a u64 there.
+            Ok(offset) => unsafe { std::ptr::read_volatile(self.host.add(offset).cast::<u64>()) },
+            Err(_) => 0,
+        }
+    }
+
+    /// In switchless ring4 mode, forwards arrived direct-neighbor segments to the opposite neighbor
+    /// (`prev` rail 0 -> `next`, and for 2 rails `next` rail 1 -> `prev`) so every opposite rank
+    /// receives all segments and the published length word with zero duplicate writes.
+    fn service_relays(&mut self) -> Result<(), CommError> {
+        let layout = self.layout;
+        let rank = self.rank;
+        let host = self.host;
+        let prev_peer = (rank + layout.world() - 1) % layout.world();
+        let next_peer = (rank + 1) % layout.world();
+        let need_reap = match &self.fabric {
+            PumpFabric::Switched(_) => return Ok(()),
+            PumpFabric::Ring4 {
+                prev,
+                next,
+                pending_relays,
+            } => {
+                if pending_relays.is_empty() {
+                    return Ok(());
+                }
+                prev.iter()
+                    .chain(next.iter())
+                    .any(|rail| rail.pending + WRITES_PER_PEER > SEND_WR_DEPTH as usize)
+            }
+        };
+        if need_reap {
+            self.reap(Some(SEND_WR_DEPTH as usize - WRITES_PER_PEER))?;
+        }
+        let prev_flag0 = self.rail_flag(0, prev_peer);
+        let next_flag1 = if layout.rails() > 1 {
+            self.rail_flag(1, next_peer)
+        } else {
+            0
+        };
+        let PumpFabric::Ring4 {
+            prev,
+            next,
+            pending_relays,
+        } = &mut self.fabric
+        else {
+            return Ok(());
+        };
+        for relay in pending_relays.iter_mut() {
+            let seq = relay.seq;
+            let row_bytes = relay.row_bytes;
+            let parity = WriteExchange::parity(seq);
+            let source_offset = layout.source_offset(seq);
+            // SAFETY: source_offset is inside the registered slab and already holds `seq`.
+            let source = unsafe { host.add(source_offset) };
+
+            if !relay.cw_done && prev_flag0 >= seq {
+                // Relay `prev_peer`'s rail-0 segment + published length word clockwise to `next_peer`.
+                let row_offset = layout.row_offset(prev_peer, row_bytes, parity)?;
+                let length_offset = layout.length_slot(prev_peer, seq)?;
+                let flag_offset = layout.flag_offset(0, prev_peer)?;
+                let (start, length) = layout.segment(0, row_bytes);
+                let rail = &mut next[0];
+                let lkey = rail.mr.lkey();
+                let remote = rail.remote;
+                // SAFETY: row_offset and length_offset are inside the registered slab.
+                let (row, length_at) = unsafe { (host.add(row_offset), host.add(length_offset)) };
+                let mut length_sge = IbvSge {
+                    addr: length_at as u64,
+                    length: WORD_BYTES as u32,
+                    lkey,
+                };
+                let mut length_wr = write_request(
+                    write_tag(seq, next_peer, false),
+                    &mut length_sge,
+                    remote,
+                    length_offset,
+                );
+                let mut flag_sge = IbvSge {
+                    addr: source as u64,
+                    length: WORD_BYTES as u32,
+                    lkey,
+                };
+                let mut flag = write_request(
+                    write_tag(seq, next_peer, true),
+                    &mut flag_sge,
+                    remote,
+                    flag_offset,
+                );
+                if length == 0 {
+                    length_wr.next = &mut flag;
+                    rail.qp.post_send(&mut length_wr)?;
+                    rail.pending += 2;
+                } else {
+                    let mut part_sge = IbvSge {
+                        addr: row as u64 + start as u64,
+                        length: length as u32,
+                        lkey,
+                    };
+                    let mut part = write_request(
+                        write_tag(seq, next_peer, false),
+                        &mut part_sge,
+                        remote,
+                        row_offset + start,
+                    );
+                    length_wr.next = &mut part;
+                    part.next = &mut flag;
+                    rail.qp.post_send(&mut length_wr)?;
+                    rail.pending += 3;
+                }
+                relay.cw_done = true;
+            }
+
+            if !relay.ccw_done && layout.rails() > 1 && next_flag1 >= seq {
+                // Relay `next_peer`'s rail-1 segment counter-clockwise to `prev_peer`.
+                let row_offset = layout.row_offset(next_peer, row_bytes, parity)?;
+                let flag_offset = layout.flag_offset(1, next_peer)?;
+                let (start, length) = layout.segment(1, row_bytes);
+                let rail = &mut prev[1];
+                let lkey = rail.mr.lkey();
+                let remote = rail.remote;
+                // SAFETY: row_offset is inside the registered slab.
+                let row = unsafe { host.add(row_offset) };
+                let mut flag_sge = IbvSge {
+                    addr: source as u64,
+                    length: WORD_BYTES as u32,
+                    lkey,
+                };
+                let mut flag = write_request(
+                    write_tag(seq, prev_peer, true),
+                    &mut flag_sge,
+                    remote,
+                    flag_offset,
+                );
+                if length == 0 {
+                    rail.qp.post_send(&mut flag)?;
+                    rail.pending += 1;
+                } else {
+                    let mut part_sge = IbvSge {
+                        addr: row as u64 + start as u64,
+                        length: length as u32,
+                        lkey,
+                    };
+                    let mut part = write_request(
+                        write_tag(seq, prev_peer, false),
+                        &mut part_sge,
+                        remote,
+                        row_offset + start,
+                    );
+                    part.next = &mut flag;
+                    rail.qp.post_send(&mut part)?;
+                    rail.pending += 2;
+                }
+                relay.ccw_done = true;
+            }
+        }
+        while pending_relays
+            .front()
+            .is_some_and(|relay| relay.cw_done && relay.ccw_done)
+        {
+            pending_relays.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Posts round seq: on every rail and for every direct peer that rail's part of the row and
+    /// then its flag, chained so one call hands the NIC both. Returns the row's size.
     fn post_round(&mut self, seq: u64) -> Result<usize, CommError> {
         let row_bytes = self.shared.row_bytes[(seq % ROUND_RING as u64) as usize]
             .load(Ordering::Relaxed) as usize;
         let layout = self.layout;
         let rank = self.rank;
         let parity = WriteExchange::parity(seq);
-        // The row sits at the same offset in every rank's slab, so the local source offset is also
-        // the remote destination offset.
         let row_offset = layout.row_offset(rank, row_bytes, parity)?;
         let source_offset = layout.source_offset(seq);
         let length_offset = layout.length_slot(rank, seq)?;
-        // The length word and the flag are one write each, the row part another.
-        let writes = WRITES_PER_PEER * (layout.world() - 1);
-        if self
-            .rails
-            .iter()
-            .any(|rail| rail.pending + writes > SEND_WR_DEPTH as usize)
-        {
+        let writes = match &self.fabric {
+            PumpFabric::Switched(_) => WRITES_PER_PEER * (layout.world() - 1),
+            PumpFabric::Ring4 { .. } => WRITES_PER_PEER,
+        };
+        let need_reap = match &self.fabric {
+            PumpFabric::Switched(rails) => rails
+                .iter()
+                .any(|rail| rail.pending + writes > SEND_WR_DEPTH as usize),
+            PumpFabric::Ring4 { prev, next, .. } => prev
+                .iter()
+                .chain(next.iter())
+                .any(|rail| rail.pending + writes > SEND_WR_DEPTH as usize),
+        };
+        if need_reap {
             self.reap(Some(SEND_WR_DEPTH as usize - writes))?;
         }
-        // The flag is published from inside the registered slab, not from a stack buffer: an SGE
-        // whose address the MR does not cover fails locally with LOC_PROT_ERR and takes the QP to
-        // error with it, which reads downstream as every peer's arrival flag staying at zero.
         // SAFETY: both offsets are inside the slab (SlabLayout placed them).
         let (row, source, length_at) = unsafe {
             let source = self.host.add(source_offset);
@@ -1529,70 +2001,127 @@ impl Pump {
             std::ptr::write_volatile(length_at.cast::<u64>(), length_word(seq, row_bytes));
             (self.host.add(row_offset), source, length_at)
         };
-        for (rail_index, rail) in self.rails.iter_mut().enumerate() {
-            let (start, length) = layout.segment(rail_index, row_bytes);
-            let flag_offset = layout.flag_offset(rail_index, rank)?;
-            let lkey = rail.mr.lkey();
-            for peer in 0..layout.world() {
-                if peer == rank {
-                    continue;
+        match &mut self.fabric {
+            PumpFabric::Switched(rails) => {
+                for (rail_index, rail) in rails.iter_mut().enumerate() {
+                    let (start, length) = layout.segment(rail_index, row_bytes);
+                    let flag_offset = layout.flag_offset(rail_index, rank)?;
+                    let lkey = rail.mr.lkey();
+                    for peer in 0..layout.world() {
+                        if peer == rank {
+                            continue;
+                        }
+                        let remote = rail.peers[peer];
+                        let mut flag_sge = IbvSge {
+                            addr: source as u64,
+                            length: WORD_BYTES as u32,
+                            lkey,
+                        };
+                        let mut flag = write_request(
+                            write_tag(seq, peer, true),
+                            &mut flag_sge,
+                            remote,
+                            flag_offset,
+                        );
+                        let mut length_sge = IbvSge {
+                            addr: length_at as u64,
+                            length: WORD_BYTES as u32,
+                            lkey,
+                        };
+                        let mut length_wr = write_request(
+                            write_tag(seq, peer, false),
+                            &mut length_sge,
+                            remote,
+                            length_offset,
+                        );
+                        if length == 0 {
+                            length_wr.next = &mut flag;
+                            rail.qps[peer].post_send(&mut length_wr)?;
+                            rail.pending += 2;
+                            continue;
+                        }
+                        let mut part_sge = IbvSge {
+                            addr: row as u64 + start as u64,
+                            length: length as u32,
+                            lkey,
+                        };
+                        let mut part = write_request(
+                            write_tag(seq, peer, false),
+                            &mut part_sge,
+                            remote,
+                            row_offset + start,
+                        );
+                        length_wr.next = &mut part;
+                        part.next = &mut flag;
+                        rail.qps[peer].post_send(&mut length_wr)?;
+                        rail.pending += 3;
+                    }
                 }
-                let remote = rail.peers[peer];
-                let mut flag_sge = IbvSge {
-                    addr: source as u64,
-                    length: WORD_BYTES as u32,
-                    lkey,
-                };
-                let mut flag = write_request(
-                    write_tag(seq, peer, true),
-                    &mut flag_sge,
-                    remote,
-                    flag_offset,
-                );
-                // The round's row length reaches the peer ahead of anything that depends on it:
-                // the peer's wait compares it against its own before the fold reads a byte.
-                let mut length_sge = IbvSge {
-                    addr: length_at as u64,
-                    length: WORD_BYTES as u32,
-                    lkey,
-                };
-                // The length lands in this rank's slot of the peer's ring, exactly as the flag
-                // lands in this rank's flag slot: the receiver looks the length up by *sender*,
-                // because the number it has to compare is the one the publisher chose. Writing it
-                // to the destination's index instead puts every sender in slot `peer`, so the
-                // receiver, which reads its own senders' slots, finds only zeroes.
-                let mut length_wr = write_request(
-                    write_tag(seq, peer, false),
-                    &mut length_sge,
-                    remote,
-                    length_offset,
-                );
-                if length == 0 {
-                    // A row too short to split: this rail carries the length and its flag, and
-                    // the peer still waits for the flag.
-                    length_wr.next = &mut flag;
-                    rail.qps[peer].post_send(&mut length_wr)?;
-                    rail.pending += 2;
-                    continue;
+            }
+            PumpFabric::Ring4 {
+                prev,
+                next,
+                pending_relays,
+            } => {
+                let prev_peer = (rank + layout.world() - 1) % layout.world();
+                let next_peer = (rank + 1) % layout.world();
+                for (neighbor_peer, neighbor_rails) in [(prev_peer, prev), (next_peer, next)] {
+                    for (rail_index, rail) in neighbor_rails.iter_mut().enumerate() {
+                        let (start, length) = layout.segment(rail_index, row_bytes);
+                        let flag_offset = layout.flag_offset(rail_index, rank)?;
+                        let lkey = rail.mr.lkey();
+                        let remote = rail.remote;
+                        let mut flag_sge = IbvSge {
+                            addr: source as u64,
+                            length: WORD_BYTES as u32,
+                            lkey,
+                        };
+                        let mut flag = write_request(
+                            write_tag(seq, neighbor_peer, true),
+                            &mut flag_sge,
+                            remote,
+                            flag_offset,
+                        );
+                        let mut length_sge = IbvSge {
+                            addr: length_at as u64,
+                            length: WORD_BYTES as u32,
+                            lkey,
+                        };
+                        let mut length_wr = write_request(
+                            write_tag(seq, neighbor_peer, false),
+                            &mut length_sge,
+                            remote,
+                            length_offset,
+                        );
+                        if length == 0 {
+                            length_wr.next = &mut flag;
+                            rail.qp.post_send(&mut length_wr)?;
+                            rail.pending += 2;
+                            continue;
+                        }
+                        let mut part_sge = IbvSge {
+                            addr: row as u64 + start as u64,
+                            length: length as u32,
+                            lkey,
+                        };
+                        let mut part = write_request(
+                            write_tag(seq, neighbor_peer, false),
+                            &mut part_sge,
+                            remote,
+                            row_offset + start,
+                        );
+                        length_wr.next = &mut part;
+                        part.next = &mut flag;
+                        rail.qp.post_send(&mut length_wr)?;
+                        rail.pending += 3;
+                    }
                 }
-                let mut part_sge = IbvSge {
-                    addr: row as u64 + start as u64,
-                    // A row fits a u32 (submit refused one that does not), so its part does.
-                    length: length as u32,
-                    lkey,
-                };
-                let mut part = write_request(
-                    write_tag(seq, peer, false),
-                    &mut part_sge,
-                    remote,
-                    row_offset + start,
-                );
-                // The length, then the part, then the flag, all on the same QP: a peer that can
-                // see the flag has already been sent the length and every byte in front of it.
-                length_wr.next = &mut part;
-                part.next = &mut flag;
-                rail.qps[peer].post_send(&mut length_wr)?;
-                rail.pending += 3;
+                pending_relays.push_back(PendingRelay {
+                    seq,
+                    row_bytes,
+                    cw_done: false,
+                    ccw_done: layout.rails() <= 1,
+                });
             }
         }
         Ok(row_bytes)
@@ -1603,66 +2132,95 @@ impl Pump {
     /// and no round waits for the one before it. With `until` set it stays until no rail has more
     /// than that many writes outstanding.
     fn reap(&mut self, until: Option<usize>) -> Result<(), CommError> {
-        if self.rails.iter().all(|rail| rail.pending == 0) {
+        let all_within = |fabric: &PumpFabric, allowed: usize| match fabric {
+            PumpFabric::Switched(rails) => rails.iter().all(|rail| rail.pending <= allowed),
+            PumpFabric::Ring4 { prev, next, .. } => prev
+                .iter()
+                .chain(next.iter())
+                .all(|rail| rail.pending <= allowed),
+        };
+        if all_within(&self.fabric, 0) {
             return Ok(());
         }
         let deadline = Instant::now() + self.timeout;
+        let rank = self.rank;
+        let last_post = self.last_post;
+        let check_completion = |rail_index: usize, completion: &IbvWc| -> Result<(), CommError> {
+            if completion.status != wc::SUCCESS {
+                let (seq, peer, flag) = write_tag_parts(completion.wr_id);
+                let out = match last_post {
+                    Some((posted, at)) if posted == seq => {
+                        format!(
+                            "{:.1} us after it was posted",
+                            at.elapsed().as_secs_f64() * 1e6
+                        )
+                    }
+                    Some((posted, _)) => format!("with round {posted} already posted"),
+                    None => "with nothing posted".to_owned(),
+                };
+                return Err(CommError::verbs(
+                    "ibv_poll_cq",
+                    format!(
+                        "rank {rank}: round {seq}'s {} to rank {peer} on rail {rail_index} failed {out}: {} (vendor {:#x}, QP {})",
+                        if flag {
+                            "arrival flag"
+                        } else {
+                            "row part or published length"
+                        },
+                        wc::status_name(completion.status),
+                        completion.vendor_err,
+                        completion.qp_num
+                    ),
+                ));
+            }
+            Ok(())
+        };
         loop {
             let mut polled_any = false;
-            for (rail_index, rail) in self.rails.iter_mut().enumerate() {
-                if rail.pending == 0 {
-                    continue;
-                }
-                let mut completions = [empty_wc(); 16];
-                let polled = rail.cq.poll(&mut completions)?;
-                // Every completion this poll took is off the queue, including the ones that
-                // failed: the outstanding count has to go with them. Leaving it high on the error
-                // path makes the teardown drain wait out its deadline for writes that will never
-                // arrive, and report a second, less useful failure after the first one.
-                rail.pending = rail.pending.saturating_sub(polled);
-                for completion in completions.iter().take(polled) {
-                    if completion.status != wc::SUCCESS {
-                        let (seq, peer, flag) = write_tag_parts(completion.wr_id);
-                        let out = match self.last_post {
-                            Some((posted, at)) if posted == seq => {
-                                format!(
-                                    "{:.1} us after it was posted",
-                                    at.elapsed().as_secs_f64() * 1e6
-                                )
-                            }
-                            Some((posted, _)) => format!("with round {posted} already posted"),
-                            None => "with nothing posted".to_owned(),
-                        };
-                        return Err(CommError::verbs(
-                            "ibv_poll_cq",
-                            format!(
-                                "rank {}: round {seq}'s {} to rank {peer} on rail {rail_index} failed {out}: {} (vendor {:#x}, QP {})",
-                                self.rank,
-                                // The length word and the row part share one tag, so a failed
-                                // write here is one of the two and the message must not pick.
-                                if flag {
-                                    "arrival flag"
-                                } else {
-                                    "row part or published length"
-                                },
-                                wc::status_name(completion.status),
-                                completion.vendor_err,
-                                completion.qp_num
-                            ),
-                        ));
+            match &mut self.fabric {
+                PumpFabric::Switched(rails) => {
+                    for (rail_index, rail) in rails.iter_mut().enumerate() {
+                        if rail.pending == 0 {
+                            continue;
+                        }
+                        let mut completions = [empty_wc(); 16];
+                        let polled = rail.cq.poll(&mut completions)?;
+                        rail.pending = rail.pending.saturating_sub(polled);
+                        for completion in completions.iter().take(polled) {
+                            check_completion(rail_index, completion)?;
+                        }
+                        polled_any |= polled != 0;
                     }
                 }
-                polled_any |= polled != 0;
+                PumpFabric::Ring4 { prev, next, .. } => {
+                    for (rail_index, rail) in prev.iter_mut().chain(next.iter_mut()).enumerate() {
+                        if rail.pending == 0 {
+                            continue;
+                        }
+                        let mut completions = [empty_wc(); 16];
+                        let polled = rail.cq.poll(&mut completions)?;
+                        rail.pending = rail.pending.saturating_sub(polled);
+                        for completion in completions.iter().take(polled) {
+                            check_completion(rail_index, completion)?;
+                        }
+                        polled_any |= polled != 0;
+                    }
+                }
             }
             match until {
                 None => return Ok(()),
-                Some(allowed) if self.rails.iter().all(|rail| rail.pending <= allowed) => {
-                    return Ok(());
-                }
+                Some(allowed) if all_within(&self.fabric, allowed) => return Ok(()),
                 Some(_) => {}
             }
             if !polled_any && Instant::now() > deadline {
-                let pending: Vec<usize> = self.rails.iter().map(|rail| rail.pending).collect();
+                let pending: Vec<usize> = match &self.fabric {
+                    PumpFabric::Switched(rails) => rails.iter().map(|rail| rail.pending).collect(),
+                    PumpFabric::Ring4 { prev, next, .. } => prev
+                        .iter()
+                        .chain(next.iter())
+                        .map(|rail| rail.pending)
+                        .collect(),
+                };
                 return Err(CommError::timeout(
                     self.timeout,
                     format!(
@@ -2036,5 +2594,111 @@ mod tests {
             "the publisher's round, not the reader's"
         );
         assert_eq!(word & LENGTH_BYTES_MASK, 61_440);
+    }
+
+    #[test]
+    fn ring4_two_hop_relay_delivers_all_peers_including_opposite_ranks() {
+        for rails in [1usize, 2usize] {
+            let layout = SlabLayout::new(4, 4096, rails).expect("layout");
+            let total = layout.total_bytes().expect("total");
+            let mut slabs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; total]).collect();
+            for (round_idx, &row_bytes) in [16usize, 64, 192, 1024, 4096].iter().enumerate() {
+                let seq = (round_idx + 1) as u64;
+                let parity = WriteExchange::parity(seq);
+                // Stage each rank's own row and published length word.
+                let expected_rows: Vec<Vec<u8>> = (0..4)
+                    .map(|rank| {
+                        (0..row_bytes)
+                            .map(|i| ((rank * 53 + round_idx * 17 + i) & 0xff) as u8)
+                            .collect()
+                    })
+                    .collect();
+                for rank in 0..4 {
+                    let row_off = layout.row_offset(rank, row_bytes, parity).expect("row");
+                    slabs[rank][row_off..row_off + row_bytes].copy_from_slice(&expected_rows[rank]);
+                    let len_off = layout.length_slot(rank, seq).expect("len");
+                    slabs[rank][len_off..len_off + 8]
+                        .copy_from_slice(&length_word(seq, row_bytes).to_le_bytes());
+                }
+                // Hop 1: every rank writes directly to prev and next on every rail.
+                for rank in 0..4 {
+                    let prev = (rank + 3) % 4;
+                    let next = (rank + 1) % 4;
+                    let row_off = layout.row_offset(rank, row_bytes, parity).expect("row");
+                    let len_off = layout.length_slot(rank, seq).expect("len");
+                    let len_bytes = slabs[rank][len_off..len_off + 8].to_vec();
+                    for neighbor in [prev, next] {
+                        slabs[neighbor][len_off..len_off + 8].copy_from_slice(&len_bytes);
+                        for rail in 0..rails {
+                            let (start, len) = layout.segment(rail, row_bytes);
+                            if len > 0 {
+                                let src =
+                                    slabs[rank][row_off + start..row_off + start + len].to_vec();
+                                slabs[neighbor][row_off + start..row_off + start + len]
+                                    .copy_from_slice(&src);
+                            }
+                            let flag_off = layout.flag_offset(rail, rank).expect("flag");
+                            slabs[neighbor][flag_off..flag_off + 8]
+                                .copy_from_slice(&seq.to_le_bytes());
+                        }
+                    }
+                }
+                // Hop 2: bidirectional relay (prev rail 0 + length -> next; next rail 1 -> prev).
+                for rank in 0..4 {
+                    let prev = (rank + 3) % 4;
+                    let next = (rank + 1) % 4;
+                    // CW relay: prev -> next on rail 0 + length word
+                    let prev_row_off = layout.row_offset(prev, row_bytes, parity).expect("row");
+                    let prev_len_off = layout.length_slot(prev, seq).expect("len");
+                    let len_bytes = slabs[rank][prev_len_off..prev_len_off + 8].to_vec();
+                    slabs[next][prev_len_off..prev_len_off + 8].copy_from_slice(&len_bytes);
+                    let (start0, len0) = layout.segment(0, row_bytes);
+                    if len0 > 0 {
+                        let part = slabs[rank][prev_row_off + start0..prev_row_off + start0 + len0]
+                            .to_vec();
+                        slabs[next][prev_row_off + start0..prev_row_off + start0 + len0]
+                            .copy_from_slice(&part);
+                    }
+                    let flag0_off = layout.flag_offset(0, prev).expect("flag");
+                    slabs[next][flag0_off..flag0_off + 8].copy_from_slice(&seq.to_le_bytes());
+
+                    // CCW relay: next -> prev on rail 1 (when 2 rails)
+                    if rails > 1 {
+                        let next_row_off = layout.row_offset(next, row_bytes, parity).expect("row");
+                        let (start1, len1) = layout.segment(1, row_bytes);
+                        if len1 > 0 {
+                            let part = slabs[rank]
+                                [next_row_off + start1..next_row_off + start1 + len1]
+                                .to_vec();
+                            slabs[prev][next_row_off + start1..next_row_off + start1 + len1]
+                                .copy_from_slice(&part);
+                        }
+                        let flag1_off = layout.flag_offset(1, next).expect("flag");
+                        slabs[prev][flag1_off..flag1_off + 8].copy_from_slice(&seq.to_le_bytes());
+                    }
+                }
+                // Verify every rank sees every peer's full row, length word, and arrival flags.
+                for (rank, slab) in slabs.iter().enumerate() {
+                    for (peer, expected) in expected_rows.iter().enumerate() {
+                        if peer == rank {
+                            continue;
+                        }
+                        // SAFETY: slabs[rank] is allocated to layout.total_bytes().
+                        let arrived = unsafe { delivered(slab.as_ptr(), layout, peer) };
+                        assert_eq!(arrived, seq, "rails={rails} rank={rank} peer={peer}");
+                        let len_off = layout.length_slot(peer, seq).expect("len");
+                        let word =
+                            u64::from_le_bytes(slab[len_off..len_off + 8].try_into().expect("u64"));
+                        assert_eq!(word, length_word(seq, row_bytes));
+                        let row_off = layout.row_offset(peer, row_bytes, parity).expect("row");
+                        assert_eq!(
+                            &slab[row_off..row_off + row_bytes],
+                            expected.as_slice(),
+                            "rails={rails} seq={seq} rank={rank} peer={peer}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

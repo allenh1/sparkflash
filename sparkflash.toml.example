@@ -101,6 +101,9 @@ nccl_lib = "target/deps/nccl"
 log_root = "target/serve-tp4"
 
 [network]
+# Physical fabric topology: "switched" (default, 200 GbE switch) or "ring4" (switchless 4-node
+# ring with both QSFP ports cabled directly to neighbors; see docs/switchless-ring.md).
+topology = "switched"
 # Step 2 of the Setup page ("Use these settings") fills these three from the cabling it finds.
 # The RoCE devices NCCL uses, comma-separated; empty lets NCCL use every active one. A Spark's
 # ConnectX-7 reaches the GB10 over two PCIe Gen5 x4 links of about 100 Gb/s each, so each cabled

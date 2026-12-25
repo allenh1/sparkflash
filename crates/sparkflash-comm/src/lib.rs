@@ -100,9 +100,10 @@ pub use dispatch::{
 };
 pub use error::CommError;
 pub use fabric::{
-    DeviceState, FabricTelemetrySnapshot, FabricView, MIN_RAIL_RATE_GBPS, RAIL_COUNT,
-    RAIL_OVERRIDE_ENV, RailOverride, RailSelection, RailSelectionSource, RailTelemetrySnapshot,
-    RdmaDevice, SPEC_RAIL0_INTERFACE, SPEC_RAIL1_INTERFACE, SYSFS_INFINIBAND_ROOT, SelectedRail,
+    DeviceState, ExchangeTopology, FabricTelemetrySnapshot, FabricView, MIN_RAIL_RATE_GBPS,
+    RAIL_COUNT, RAIL_OVERRIDE_ENV, RING_OVERRIDE_ENV, RailOverride, RailSelection,
+    RailSelectionSource, RailTelemetrySnapshot, RdmaDevice, RingOverride, RingPortSelection,
+    SPEC_RAIL0_INTERFACE, SPEC_RAIL1_INTERFACE, SYSFS_INFINIBAND_ROOT, SelectedRail, TOPOLOGY_ENV,
     parse_rate_gbps, spec_device,
 };
 pub use host_bridge::{

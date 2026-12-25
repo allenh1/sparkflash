@@ -904,6 +904,26 @@ impl RunReduce {
         stream: u64,
     ) -> Result<(), NcclError> {
         let bytes = payload_bytes(count)?;
+        let topology = crate::fabric::ExchangeTopology::from_env()
+            .map_err(|error| NcclError::Config(error.to_string()))?;
+        if topology == crate::fabric::ExchangeTopology::Ring4 {
+            // In a switchless 4-node ring, opposite ranks have no direct cable so point-to-point
+            // ncclSend/ncclRecv to (rank + 2) % 4 fails. ncclAllGather places the exact same
+            // `count` bf16 values from every rank into `gather[peer * count..]` over NCCL's
+            // neighbor-only Ring algorithm.
+            // SAFETY: the caller upholds the pointer, device and stream contract documented above.
+            unsafe {
+                self.api.enqueue_all_gather_bf16(
+                    self.comm,
+                    send as *const c_void,
+                    gather as *mut c_void,
+                    count,
+                    stream as CudaStream,
+                )?;
+            }
+            self.stats.record(bytes);
+            return Ok(());
+        }
         self.api.group_start()?;
         for peer in 0..self.world {
             if peer == self.rank {

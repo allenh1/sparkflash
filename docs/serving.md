@@ -24,6 +24,9 @@ On every node, at the same paths:
 
 ### Network
 
+For four Sparks cabled directly in a loop without a switch, see
+[docs/switchless-ring.md](switchless-ring.md) (`SPARK_COMM_TOPOLOGY=ring4`).
+
 A Spark's ConnectX-7 reaches the GB10 over two PCIe Gen5 x4 links of about 100 Gb/s each, so each
 cabled port appears as two RDMA devices, each with its own netdev and address. For a cable in the
 second port they are `rocep1s0f1` (`enp1s0f1np1`) and `roceP2p1s0f1` (`enP2p1s0f1np1`). One device
