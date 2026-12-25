@@ -1249,9 +1249,10 @@ pub(crate) mod tests {
     fn an_unresolved_custom_kernel_is_named_in_the_fit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = custom_config();
-        // MLA at a 2560-wide hidden state: the catalogue's MLA bodies are compiled for 4096 or
-        // 5120, so the plan resolves but no kernel does.
+        // MLA at a 2560-wide hidden state with a head dimension outside the generic decode body's
+        // multiple-of-16 rule: the plan resolves but no kernel does.
         config["kv_lora_rank"] = serde_json::json!(16);
+        config["head_dim"] = serde_json::json!(24);
         cache_config(dir.path(), "acme/Custom-Mla", "abc123", &config);
         let model = lookup(dir.path(), "acme/Custom-Mla").expect("cache entry");
         assert!(!model.supported);

@@ -1439,8 +1439,9 @@ mod tests {
 
     #[test]
     fn a_scan_with_a_gap_offers_neither_convert_nor_serve() {
-        // A 2560-wide MLA: the plan exists, but the catalogue's MLA bodies are built for other
-        // widths, so the row is a named gap and not a clean report.
+        // A 2560-wide MLA with a head dimension outside the generic decode body's multiple-of-16
+        // rule: the plan exists, but no kernel reads the shape, so the row is a named gap and
+        // not a clean report.
         let config = json!({
             "model_type": "acme_custom_flash",
             "hidden_size": 2560,
@@ -1448,7 +1449,7 @@ mod tests {
             "num_hidden_layers": 1,
             "num_attention_heads": 4,
             "num_key_value_heads": 4,
-            "head_dim": 16,
+            "head_dim": 24,
             "vocab_size": 256,
             "max_position_embeddings": 128,
             "rms_norm_eps": 1e-5,
