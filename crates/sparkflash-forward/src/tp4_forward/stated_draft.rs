@@ -643,7 +643,7 @@ struct MtpLane {
     ring_lo: usize,
     ring_hi: usize,
     /// `[dim]` f32: the hidden at `pin`, the position before the point the scheduler keeps the
-    /// lane's prompt at, once a seed wrote it (`pin_held`).
+    /// lane's prompt at, once it is there (`pin_held`): a seed wrote it, or an earlier prompt's.
     pinned: Deviceptr,
     pin: Option<usize>,
     pin_held: bool,
@@ -1161,16 +1161,33 @@ impl MtpDraft {
     }
 
     /// The point the scheduler keeps lane `lane`'s prompt at, when it keeps one: the seed that
-    /// writes the position before it keeps that position's hidden.
+    /// writes the position before it keeps that position's hidden. A prompt that resumes at
+    /// `start`, past that position, runs no such seed: its hidden is the one the lane's last
+    /// prompt left, pinned at the same position or still in the ring. What the lane holds from
+    /// `start` on is that other prompt's.
     fn pin_point(
         &self,
         device: &DeviceLayer<'_>,
         lane: usize,
+        start: usize,
         point: Option<usize>,
     ) -> Result<(), String> {
         let mut entry = self.ensure_lane(device, lane)?;
-        entry.pin = point.and_then(|at| at.checked_sub(1));
-        entry.pin_held = false;
+        let pin = point.and_then(|at| at.checked_sub(1));
+        let below = pin.filter(|&pos| pos < start);
+        entry.pin_held = match below {
+            Some(pos) if entry.pin_held && entry.pin == Some(pos) => true,
+            Some(pos) if (entry.ring_lo..entry.ring_hi).contains(&pos) => {
+                let row = device.dim * 4;
+                let slot = pos % self.ring_rows.get().max(1);
+                device
+                    .cuda
+                    .copy_dtod_async(&entry.pinned, &entry.ring.offset(slot * row), row)?;
+                true
+            }
+            _ => false,
+        };
+        entry.pin = pin;
         self.lanes.borrow_mut().insert(lane, entry);
         Ok(())
     }
@@ -2702,7 +2719,8 @@ impl StatedDraftState {
         }
     }
 
-    /// The point the scheduler keeps lane `lane`'s prompt at ([MtpDraft::pin_point]).
+    /// The point the scheduler keeps lane `lane`'s prompt at, the prompt resuming at `start`
+    /// ([MtpDraft::pin_point]).
     ///
     /// # Errors
     /// A driver failure.
@@ -2710,10 +2728,11 @@ impl StatedDraftState {
         &self,
         device: &DeviceLayer<'_>,
         lane: usize,
+        start: usize,
         point: Option<usize>,
     ) -> Result<(), String> {
         match &self.kind {
-            StatedDraftKind::Mtp(m) => m.pin_point(device, lane, point),
+            StatedDraftKind::Mtp(m) => m.pin_point(device, lane, start, point),
             _ => Ok(()),
         }
     }

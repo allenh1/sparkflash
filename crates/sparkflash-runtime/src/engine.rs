@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use sparkflash_comm::control::Tp4ControlHub;
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
-use sparkflash_model::state::{Resumed, StateImage, StateStore};
+use sparkflash_model::state::{Resumed, StateImage, StateStore, state_ids};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
@@ -719,18 +719,44 @@ impl<W: Walk> TickEngine<W> {
         }
     }
 
-    /// How many leading ids of `tokens` a prompt would not forward as the lanes stand: the
-    /// most any lane that is free, or serves `own`, would resume it from.
+    /// How many leading ids of `tokens`, a prompt with `images`, would not be forwarded as the
+    /// lanes stand: where it resumes on the lane it would be placed on, of the ones that are
+    /// free or serve `own`. A lane it is not placed on counts for nothing, whatever it holds.
     #[must_use]
-    pub fn held(&self, tokens: &[u32], own: Option<RequestId>) -> usize {
-        self.lanes
-            .iter()
-            .zip(&self.slots)
-            .filter(|(lane, _)| lane.seq.is_none() || lane.seq == own)
-            .filter_map(|(_, slot)| slot.as_ref())
-            .map(|slot| self.runtime.held_of(slot, tokens, &[]))
-            .max()
-            .unwrap_or(0)
+    pub fn held(&self, tokens: &[u32], images: &[VisionImage], own: Option<RequestId>) -> usize {
+        let free = (0..self.lanes.len()).filter(|&lane| {
+            let seq = self.lanes[lane].seq;
+            seq.is_none() || seq == own
+        });
+        self.pick(free, tokens, images)
+            .and_then(|picked| self.slots[picked.lane].as_ref())
+            .map_or(0, |slot| self.runtime.held_of(slot, tokens, images))
+    }
+
+    /// The one of `lanes` a prompt of `tokens` with `images` is placed on ([pick_lane]).
+    fn pick(
+        &self,
+        lanes: impl Iterator<Item = usize>,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Option<LaneCandidate> {
+        pick_lane(lanes.map(|lane| {
+            let held = &self.lanes[lane];
+            let raw_shared = if self.config.reuse {
+                common_prefix(&held.resident, &held.spans, tokens, images)
+            } else {
+                0
+            };
+            LaneCandidate {
+                lane,
+                shared: reusable_shared(
+                    raw_shared,
+                    held.resident.len(),
+                    self.config.prefix_reuse_min_rows,
+                ),
+                used: held.used,
+            }
+        }))
     }
 
     /// Whether a recording waits for [Self::pump], and whether the store has room for more.
@@ -1249,28 +1275,7 @@ impl<W: Walk> TickEngine<W> {
             let target = self.requests[index].target();
             let wanted = self.requests[index].tokens[..target].to_vec();
             let new_images = self.requests[index].images.clone();
-            let candidate = {
-                let lanes = &self.lanes;
-                let config = &self.config;
-                pick_lane(self.free.iter().copied().map(|lane| {
-                    let held = &lanes[lane];
-                    let raw_shared = if config.reuse {
-                        common_prefix(&held.resident, &held.spans, &wanted, &[])
-                    } else {
-                        0
-                    };
-                    LaneCandidate {
-                        lane,
-                        shared: reusable_shared(
-                            raw_shared,
-                            held.resident.len(),
-                            config.prefix_reuse_min_rows,
-                        ),
-                        used: held.used,
-                    }
-                }))
-            };
-            let Some(candidate) = candidate else {
+            let Some(candidate) = self.pick(self.free.iter().copied(), &wanted, &new_images) else {
                 // Every lane serves a request: the rest wait.
                 return;
             };
@@ -1284,7 +1289,7 @@ impl<W: Walk> TickEngine<W> {
             let state = self.requests[index]
                 .state
                 .take()
-                .filter(|state| new_images.is_empty() && worth_taking(state, target, held));
+                .filter(|state| worth_taking(state, target, held));
             if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
                 keep.overwriting(
                     lane,
@@ -1321,12 +1326,12 @@ impl<W: Walk> TickEngine<W> {
             };
             if let Some(state) = state {
                 let ids = &wanted[..state.position];
-                let taken = self.runtime.import_slot(slot, ids, &state);
+                let taken = self.runtime.import_slot(slot, ids, &new_images, &state);
                 match &taken {
                     Ok(()) => {
                         self.lanes[lane].resident.extend_from_slice(ids);
                         if let Some(keep) = self.keep.as_mut() {
-                            keep.took(lane, ids);
+                            keep.took(lane, &slot.named(ids.len()));
                         }
                     }
                     Err(error) => {
@@ -1431,8 +1436,10 @@ impl<W: Walk> TickEngine<W> {
             let id = self.requests[index].id;
             self.lanes[lane].seq = Some(id);
             self.lanes[lane].used = now;
-            self.lanes[lane].resident.truncate(start);
-            self.lanes[lane].spans.retain(|span| span.start < start);
+            // The lane may hold a reply past the prompt it last served.
+            self.lanes[lane].resident = wanted[..start].to_vec();
+            // The images it goes on from are fed again, so the prompt's own are all of them.
+            self.lanes[lane].spans = new_images.iter().map(|image| image.span).collect();
             self.record(
                 now,
                 Decision::Place {
@@ -1679,6 +1686,8 @@ impl<W: Walk> TickEngine<W> {
                 }
                 match part {
                     Ok(part) => {
+                        let tokens = &self.requests[index].tokens[p..p + n];
+                        self.lanes[lane].resident.extend_from_slice(tokens);
                         p += n;
                         ran += n;
                         if let Part::Done(step) = part {
@@ -2098,6 +2107,7 @@ enum Work {
     /// Answer how many leading ids of a prompt the engine would not forward as it stands.
     Held {
         tokens: Vec<u32>,
+        images: Vec<VisionImage>,
         answer: Sender<usize>,
     },
     /// Consume one token of a request whose prompt is in.
@@ -2335,18 +2345,20 @@ impl<W: Walk> TickSession<W> {
             return (Resumed::NOTHING, None);
         };
         let uses = store.uses();
-        if !(uses.resume || uses.fork) || !images.is_empty() {
+        if !(uses.resume || uses.fork) {
             return (Resumed::NOTHING, None);
         }
         let (answer, held) = channel();
         self.post(Work::Held {
             tokens: tokens.to_vec(),
+            images: images.to_vec(),
             answer,
         });
         let Ok(held) = held.recv() else {
             return (Resumed::NOTHING, None);
         };
-        (store.resume(tokens, held), Some(held))
+        let named = state_ids(tokens, images.iter().map(|image| image.span));
+        (store.resume(&named, held), Some(held))
     }
 
     fn prefix(&self, length: Option<usize>) -> Option<&[u32]> {
@@ -2499,6 +2511,7 @@ where
         let (answer, held) = channel();
         self.post(Work::Held {
             tokens: prompt.to_vec(),
+            images: Vec::new(),
             answer,
         });
         store.spelling(prompt, held.recv().ok()?)
@@ -2575,8 +2588,12 @@ fn serve<W>(
         for job in jobs {
             match job.work {
                 Work::Shutdown => return,
-                Work::Held { tokens, answer } => {
-                    let _ = answer.send(engine.held(&tokens, requests[job.handle]));
+                Work::Held {
+                    tokens,
+                    images,
+                    answer,
+                } => {
+                    let _ = answer.send(engine.held(&tokens, &images, requests[job.handle]));
                 }
                 Work::Prefill {
                     tokens,

@@ -20,10 +20,10 @@
 //! supplies only the walk and the head. The tick engine schedules the lanes over it
 //! ([`crate::TickEngine`]); its group is [`crate::TickGroup`].
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
-use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateShape};
+use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateShape, state_ids};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
@@ -138,6 +138,25 @@ impl<W: Walk> RuntimeSlot<W> {
     pub fn held_image_spans(&self) -> &[ImageSpan] {
         &self.held_images
     }
+
+    /// The images of the slot's rows, and of the rows a prompt in parts has still to run.
+    fn image_spans(&self) -> impl Iterator<Item = ImageSpan> {
+        let running = self.prompt.iter().flat_map(|prompt| &prompt.images);
+        let running = running.map(|image| image.span);
+        self.held_images.iter().copied().chain(running)
+    }
+
+    /// What a state store names the slot's first `at` positions by ([state_ids]).
+    pub(crate) fn named(&self, at: usize) -> Arc<[u32]> {
+        Arc::from(state_ids(&self.history[..at], self.image_spans()))
+    }
+}
+
+/// Whether none of `spans` has positions on both sides of `at`. A prompt takes an image up
+/// whole or forwards it whole ([Runtime::start_prompt_slot]), so a slot hands its state out,
+/// and takes one back, only at such a position.
+fn between_images(mut spans: impl Iterator<Item = ImageSpan>, at: usize) -> bool {
+    spans.all(|span| at <= span.start || span.end() <= at)
 }
 
 /// Which shape a step takes over its members ([Runtime::step_mode_slots]).
@@ -356,17 +375,12 @@ impl<W: Walk> Runtime<W> {
     /// ([Self::run_part_rows]); one that runs past it gives the waypoint up.
     ///
     /// False when the slot hands no state out there: no rewind or no state at all, no prompt
-    /// in parts, a position the prompt is already at or past or does not reach, or an image
-    /// in the prompt or below it.
+    /// in parts, a position the prompt is already at or past or does not reach, or one inside
+    /// an image.
     pub fn mark_waypoint(&self, slot: &mut RuntimeSlot<W>, at: usize) -> bool {
-        let hands_out = self.state_shape(slot).is_some() && slot.held_images.is_empty();
+        let hands_out = self.state_shape(slot).is_some() && between_images(slot.image_spans(), at);
         match slot.prompt.as_mut() {
-            Some(prompt)
-                if hands_out
-                    && prompt.images.is_empty()
-                    && prompt.next < at
-                    && at < prompt.tokens.len() =>
-            {
+            Some(prompt) if hands_out && prompt.next < at && at < prompt.tokens.len() => {
                 prompt.waypoint = Some(at);
                 true
             }
@@ -859,7 +873,7 @@ impl<W: Walk> Runtime<W> {
     }
 
     /// The position `slot`'s state can be handed out at ([sparkflash_model::state]): its
-    /// rewind point, while the sequence can still reach it and holds no image below it. The
+    /// rewind point, while the sequence can still reach it and it is not inside an image. The
     /// rows below it and the recurrent state the arm kept there are that position's whole
     /// state.
     #[must_use]
@@ -867,7 +881,8 @@ impl<W: Walk> Runtime<W> {
         let point = slot.point.filter(|point| {
             *point <= slot.history.len() && slot.history.len() - *point <= self.walk.rewind_slack()
         })?;
-        (self.rewind && slot.prompt.is_none() && slot.held_images.is_empty()).then_some(point)
+        (self.rewind && slot.prompt.is_none() && between_images(slot.image_spans(), point))
+            .then_some(point)
     }
 
     /// What one position of `slot`'s state takes outside it, when its arm hands states out.
@@ -903,39 +918,47 @@ impl<W: Walk> Runtime<W> {
         slot.seq.export_point(at)
     }
 
-    /// Replaces what `slot` holds with `image`, the state of `tokens`: afterwards the slot is
+    /// Replaces what `slot` holds with `state`, the state of `tokens`: afterwards the slot is
     /// the one that forwarded `tokens` as a prompt and kept its rewind point at their end, so
-    /// a prompt that goes on from them starts there ([Self::start_prompt_slot]).
+    /// a prompt that goes on from them starts there ([Self::start_prompt_slot]). `images` are
+    /// that prompt's, and the slot then holds the ones below the state's end.
     ///
     /// # Errors
-    /// An image that is not `tokens`' or not this arm's shape, or the arm's own failure. The
-    /// slot then holds nothing a prompt may take up: the caller gives it up
-    /// ([Self::release_slot]).
+    /// A state that is not `tokens`' or not this arm's shape, one that ends inside an image, or
+    /// the arm's own failure. The slot then holds nothing a prompt may take up: the caller
+    /// gives it up ([Self::release_slot]).
     pub fn import_slot(
         &self,
         slot: &mut RuntimeSlot<W>,
         tokens: &[u32],
-        image: &StateImage,
+        images: &[VisionImage],
+        state: &StateImage,
     ) -> Result<(), BackendError> {
         let refuse = |why: String| BackendError::new("state", why);
         let shape = self
             .state_shape(slot)
             .ok_or_else(|| refuse("this arm takes no sequence state back".to_owned()))?;
-        let at = image.position;
+        let at = state.position;
         let whole = at / STATE_PAGE_TOKENS;
         let rest = at - whole * STATE_PAGE_TOKENS;
         if tokens.len() != at
             || at == 0
-            || image.pages.len() != whole * shape.page_bytes()
-            || image.partial.len() != rest * shape.row_bytes
+            || state.pages.len() != whole * shape.page_bytes()
+            || state.partial.len() != rest * shape.row_bytes
         {
             return Err(refuse(format!(
                 "a state of {at} positions ({} page bytes, {} more) was handed for {} ids of {} \
                  bytes a position",
-                image.pages.len(),
-                image.partial.len(),
+                state.pages.len(),
+                state.partial.len(),
                 tokens.len(),
                 shape.row_bytes
+            )));
+        }
+        let spans = images.iter().map(|image| image.span);
+        if !between_images(spans.clone(), at) {
+            return Err(refuse(format!(
+                "a state of {at} positions ends inside an image of the prompt"
             )));
         }
         slot.seq.rewind(0)?;
@@ -947,15 +970,15 @@ impl<W: Walk> Runtime<W> {
         if W::Vision::PRESENT {
             W::Vision::clear(&self.walk, &mut slot.seq);
         }
-        for (page, rows) in image.pages.chunks_exact(shape.page_bytes()).enumerate() {
+        for (page, rows) in state.pages.chunks_exact(shape.page_bytes()).enumerate() {
             slot.seq
                 .import_rows(page * STATE_PAGE_TOKENS, STATE_PAGE_TOKENS, rows)?;
         }
         if rest > 0 {
             slot.seq
-                .import_rows(whole * STATE_PAGE_TOKENS, rest, &image.partial)?;
+                .import_rows(whole * STATE_PAGE_TOKENS, rest, &state.partial)?;
         }
-        slot.seq.import_point(tokens, &image.point)?;
+        slot.seq.import_point(tokens, &state.point)?;
         if slot.seq.position() != at {
             return Err(refuse(format!(
                 "the arm took a state of {at} positions and stands at {}",
@@ -963,6 +986,8 @@ impl<W: Walk> Runtime<W> {
             )));
         }
         slot.history.extend_from_slice(tokens);
+        slot.held_images
+            .extend(spans.filter(|span| span.start < at));
         slot.point = Some(at);
         Ok(())
     }

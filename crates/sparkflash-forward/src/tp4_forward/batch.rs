@@ -74,13 +74,15 @@ use sparkflash_model::speculation::{
     DepthPolicy, ECHO_DRAFT_MS, ECHO_FIRST, ECHO_MOST, ECHO_SHARE_GROWTH, Echo, Echoes,
     GlobalEchoes, Openings, StepCost,
 };
+use sparkflash_model::state::state_ids;
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
-    ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, SAVE_AT_START_ROWS,
-    ShareClock, TickHost, TickRows, TogetherHost, TraceSink, WallClock, bulk_budget, bulk_from,
-    bulk_rows, common_prefix, decode_plan, decoder_resume, first_token_tick, pick_lane,
-    prefill_order, recurrent_start, reusable_shared, runs_decoder, save_cut, save_point,
-    saves_at_start, skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
+    ADOPT_MIN, Decision, DecodePlan, DecodeShare, HeldLane, LaneCandidate, LaneResume, LaneTable,
+    QUEUE, SAVE_AT_START_ROWS, ShareClock, TickHost, TickRows, TogetherHost, TraceSink, WallClock,
+    bulk_budget, bulk_from, bulk_rows, common_prefix, decode_plan, decoder_resume,
+    first_token_tick, pick_lane, prefill_order, prompt_point, recurrent_start, reusable_shared,
+    runs_decoder, save_cut, save_point, saves_at_start, skip_end_after, slid_past, tick_prefill,
+    tick_rows, whole_chunk_fits,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -94,7 +96,7 @@ type Verified = (usize, Vec<Seg>, Vec<(u32, f32)>);
 mod keep;
 mod walk;
 
-use keep::{GroupKeep, KeepCall};
+use keep::{GroupKeep, KeepCall, LaneView};
 
 /// What a tick sends through rank 0's link before its own device work has ended.
 pub(super) trait Under {
@@ -607,6 +609,15 @@ impl Seq {
         self.forced.get(self.emitted()).copied().unwrap_or(pick)
     }
 
+    /// The spans of the prompt's images that start before position `at`.
+    fn spans_below(&self, at: usize) -> Vec<ImageSpan> {
+        self.images
+            .iter()
+            .map(|image| image.span)
+            .filter(|span| span.start < at)
+            .collect()
+    }
+
     /// The positions a placement prefills to: the prompt (its last row samples the first token),
     /// or for a preempted sequence every token before its anchor.
     fn target(&self) -> usize {
@@ -660,12 +671,6 @@ fn in_vocabulary(ids: &[u32]) -> Result<(), String> {
     }
 }
 
-/// Whether a lane whose window rings start at `floor` has slid past a resume at `start`: the rows
-/// a resume starts read both windows behind it, the layers' and the drafter's.
-fn slid_past(floor: usize, start: usize, need: usize) -> bool {
-    floor > 0 && start < floor + need
-}
-
 /// The ledger line's name and declared rows for a serve of `family`: the base scheduler's rows
 /// (DeepSeek's declaration), with the kernel rows (tensor-core prompt and decode, stored
 /// arithmetic) taken from the ledger `family`'s layouts name, since a stated stack runs that
@@ -700,20 +705,17 @@ fn declared_rows(
 
 /// Where lane `lane`'s state can be handed to a store ([sparkflash_runtime::KeptSource]): a
 /// recurrent stack's saved point within the positions the lane holds. Any other stack's is its
-/// last prompt's save point, where a recurrent stack's would be ([save_point]): a prompt that
-/// repeats or continues that one (a later turn, whose history need not hold the reply's ids as
-/// they ran) resumes there, its last row running for its first token. Past rows a decoder skip
-/// left, that point needs decoder windows whole again (as a resume on the lane itself,
-/// [decoder_resume]); without them the point is the last resume boundary at the lane's skip end,
-/// where the prompt's decoder rows started: every row before it ran the encoder layers alone, so
-/// a resume there runs the rows the prompt itself ran past it, its decoder rows from the same row
-/// (the state's word, [GroupKeep::import]). Past the positions the lane holds, or once its window
-/// rings slid past it, it is the last resume boundary of them. None for a lane holding an image
-/// (its positions' ids do not name it), and for a recurrent stack past skipped rows.
+/// last prompt's point ([prompt_point]): a prompt that repeats or continues that one (a later
+/// turn, whose history need not hold the reply's ids as they ran, nor the prompt's last ones)
+/// resumes there. Past rows a decoder skip left, that point needs decoder windows whole again (as
+/// a resume on the lane itself, [decoder_resume]); without them the point is the last resume
+/// boundary at the lane's skip end, where the prompt's decoder rows started: every row before it
+/// ran the encoder layers alone, so a resume there runs the rows the prompt itself ran past it,
+/// its decoder rows from the same row (the state's word, [GroupKeep::import]). Past the positions
+/// the lane holds, or once its window rings slid past it, it is the last resume boundary of them.
+/// None for a recurrent stack past skipped rows. The point may stand inside an image: a prefill
+/// from there encodes the image and runs what is left of its rows.
 fn kept_point(device: &DeviceLayer<'_>, held: &Lane, lane: usize) -> Option<usize> {
-    if !held.spans.is_empty() {
-        return None;
-    }
     if device.has_recurrent() {
         return device
             .recurrent_point(lane)
@@ -748,6 +750,10 @@ struct Lane {
     resident: Vec<u32>,
     /// The image spans that start in `resident`.
     spans: Vec<ImageSpan>,
+    /// On the rank that holds a state store, the names of `resident`'s positions
+    /// ([state_ids]), or of the whole prompt under way on the lane: what a request's lookup
+    /// compares its own with ([Batch::show_lanes]).
+    named: Arc<[u32]>,
     /// The sequence on the lane.
     seq: Option<u64>,
     /// The tick the lane was last given up (least recently used goes first).
@@ -1422,8 +1428,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .ok_or("admit: the sequence was not queued")?;
         seq.forced.clone_from(&job.forced_tokens);
         seq.scored = job.scored;
-        // A state is taken only by a scheduler that keeps states, for a prompt with no image.
-        if self.keep.is_some() && job.images.is_empty() {
+        // A state is taken only by a scheduler that keeps states.
+        if self.keep.is_some() {
             seq.state_at = job.state_at;
             seq.state.clone_from(&job.state);
             seq.fork = job.fork;
@@ -1680,6 +1686,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.read_wait_ms = 0.0;
         let mut out = Vec::new();
         self.place(&mut out)?;
+        self.show_lanes();
         // Rank 0's hold for this tick (the value every rank runs): a decision, recorded with the
         // placement it followed, as the replay records it.
         self.traced(Decision::Hold { hold });
@@ -1745,6 +1752,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             trace.flush();
         }
         self.slide()?;
+        self.show_lanes();
         Ok(out)
     }
 
@@ -1855,11 +1863,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// is handed what it holds first ([KeepCall::Overwriting]).
     fn forget(&mut self, lane: usize) -> Result<(), String> {
         self.keep_call(KeepCall::Overwriting(lane, 0))?;
-        if let Some(keep) = &self.keep {
-            keep.publish(lane, &[]);
-        }
         self.lanes[lane].resident.clear();
         self.lanes[lane].spans.clear();
+        self.lanes[lane].named = Arc::default();
         self.lanes[lane].skip_end = 0;
         self.lanes[lane].live = None;
         self.lanes[lane].prompt_point = None;
@@ -1930,7 +1936,63 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             );
         }
         self.keep = keep;
+        self.show_lanes();
         Ok(())
+    }
+
+    /// Whether this rank holds the group's state store.
+    fn stores(&self) -> bool {
+        self.keep.as_ref().is_some_and(|keep| keep.keep().is_some())
+    }
+
+    /// Where a prompt that shares lane `lane`'s beginning resumes on it.
+    fn lane_resume(&self, lane: usize) -> LaneResume {
+        let held = &self.lanes[lane];
+        LaneResume {
+            step: self.device.resume_step(),
+            decoder: self.decoder_skip.then(|| (held.skip_end, decoder_warm())),
+            recurrent: self
+                .device
+                .has_recurrent()
+                .then(|| (self.device.recurrent_point(lane), held.live)),
+            floor: self.device.lane_floor(lane),
+            window: self.device.lane_window_need(),
+        }
+    }
+
+    /// Shows the requests that ask the state store what the lanes hold now
+    /// ([crate::device_link::lanes_hold]); nothing on a rank with no store.
+    fn show_lanes(&self) {
+        let Some(group) = self.keep.as_ref().filter(|group| group.keep().is_some()) else {
+            return;
+        };
+        // A drafter's own rows may let a copy start below the point a recurrent state was saved
+        // at, and such a copy is not taken ([Self::adopt]).
+        let copies = self.attached && !(self.device.has_recurrent() && group.drafts_beside());
+        let lanes = if self.reuse {
+            self.lanes
+                .iter()
+                .enumerate()
+                .map(|(index, lane)| HeldLane {
+                    ids: Arc::clone(&lane.named),
+                    rows: self
+                        .seqs
+                        .iter()
+                        .find(|seq| !seq.done && seq.lane == Some(index))
+                        .map_or(lane.resident.len(), |seq| seq.pos),
+                    free: lane.seq.is_none(),
+                    used: lane.used,
+                    resume: self.lane_resume(index),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::device_link::show_lanes(LaneTable {
+            lanes,
+            min_rows: self.prefix_reuse_min_rows,
+            copies,
+        });
     }
 
     /// Runs `call` on the group's keep ([GroupKeep::call]); nothing without one.
@@ -1943,11 +2005,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let lanes = &self.lanes;
         group.call(self.inputs.transport, (device, stated), call, |lane| {
             let held = &lanes[lane];
-            (
-                held.resident.as_slice(),
-                kept_point(device, held, lane),
-                held.skip_end,
-            )
+            LaneView {
+                resident: &held.resident,
+                spans: &held.spans,
+                point: kept_point(device, held, lane),
+                word: held.skip_end,
+            }
         })
     }
 
@@ -2018,10 +2081,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             },
         )?;
         let taken = word.is_some();
-        let ids = self.seqs[index].tokens[..at].to_vec();
+        let seq = &self.seqs[index];
+        let ids = seq.tokens[..at].to_vec();
+        let spans = seq.spans_below(at);
         if let Some(keep) = group.keep_mut() {
             if taken {
-                keep.took(lane, &ids);
+                self.lanes[lane].named = Arc::from(state_ids(&ids, spans.iter().copied()));
+                keep.took(lane, &self.lanes[lane].named);
             }
             keep.resumed(taken);
         }
@@ -2030,8 +2096,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.forget(lane)?;
             return Ok(Taken::Refused);
         }
-        group.publish(lane, &ids);
         self.lanes[lane].resident = ids;
+        self.lanes[lane].spans = spans;
         self.lanes[lane].used = self.ticks;
         self.lanes[lane].skip_end = word.unwrap_or(0).min(at);
         if let Some(draft) = self.draft {
@@ -2060,12 +2126,19 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         };
         let device: &DeviceLayer<'_> = self.device;
         let stated = self.draft.and_then(DeviceLayer::stated_draft);
-        let (tokens, word) = (&self.seqs[index].tokens, self.lanes[lane].skip_end);
+        let seq = &self.seqs[index];
+        let spans = seq.spans_below(at);
+        let word = self.lanes[lane].skip_end;
         group.call(
             self.inputs.transport,
             (device, stated),
             KeepCall::Forked(lane, at),
-            |_| (&tokens[..at], None, word),
+            |_| LaneView {
+                resident: &seq.tokens[..at],
+                spans: &spans,
+                point: None,
+                word,
+            },
         )
     }
 
@@ -2097,6 +2170,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let id = self.seqs[index].id;
         self.drop_reads(id)?;
         self.device.vision_release(id);
+        let stores = self.stores();
         let seq = &mut self.seqs[index];
         seq.done = true;
         if self.print && seq.steps > 0 {
@@ -2123,7 +2197,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 seq.echoed.1,
             );
         }
-        let parked = if let Some(index_lane) = seq.lane.take() {
+        if let Some(index_lane) = seq.lane.take() {
             let lane = &mut self.lanes[index_lane];
             lane.seq = None;
             lane.used = self.ticks;
@@ -2131,22 +2205,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             lane.live = live.filter(|&at| at <= seq.tokens.len());
             let valid = valid.min(seq.tokens.len());
             lane.resident.extend_from_slice(&seq.tokens[..valid]);
-            lane.spans.clear();
-            lane.spans.extend(
-                seq.images
-                    .iter()
-                    .map(|image| image.span)
-                    .filter(|span| span.start < valid),
-            );
-            Some(index_lane)
-        } else {
-            None
-        };
-        if let Some(lane) = parked {
-            if let Some(keep) = &self.keep {
-                keep.publish(lane, &self.lanes[lane].resident);
+            lane.spans = seq.spans_below(valid);
+            if stores {
+                lane.named = Arc::from(state_ids(&lane.resident, lane.spans.iter().copied()));
             }
-            self.keep_call(KeepCall::Parked(lane))?;
+            self.keep_call(KeepCall::Parked(index_lane))?;
         }
         let resumes = self
             .keep
@@ -2351,31 +2414,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             } else {
                 target
             };
-            let mut start = self.device.resume_boundary(shared.min(cap));
-            if self.decoder_skip {
-                start = self.device.resume_boundary(decoder_resume(
-                    self.lanes[lane].skip_end,
-                    start,
-                    target,
-                    decoder_warm(),
-                ));
-            }
-            // A recurrent state holds only the lane's last position and its saved point: the
-            // prompt resumes there or from the start.
-            if self.device.has_recurrent() {
-                start = recurrent_start(
-                    start,
-                    self.device.recurrent_point(lane),
-                    self.lanes[lane].live,
-                );
-            }
+            let resume = self.lane_resume(lane);
+            let mut start = resume.start(shared, cap, target);
             // A lane whose window rings slid past the resume point cannot resume there (the rows
             // start reads need both windows, the layers' and the drafter's, behind it).
-            if slid_past(
-                self.device.lane_floor(lane),
-                start,
-                self.device.lane_window_need(),
-            ) {
+            if resume.slid(start) {
                 self.forget(lane)?;
                 start = 0;
             }
@@ -2463,6 +2506,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             self.seqs[index].saved = saved;
             let id = self.seqs[index].id;
+            let named = self.stores().then(|| {
+                let seq = &self.seqs[index];
+                Arc::from(state_ids(&seq.tokens[..target], seq.spans_below(target)))
+            });
             let prompt_point = self.prompt_point(target);
             // A state store keeps the lane at its prompt's point (a recurrent stack's at its
             // prefill's save): the drafter keeps what that point needs from the prefill.
@@ -2470,7 +2517,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 && let Some(stated) = self.draft.and_then(DeviceLayer::stated_draft)
             {
                 let point = prompt_point.or_else(|| self.save_point(index, target));
-                stated.pin_point(self.device, lane, point)?;
+                stated.pin_point(self.device, lane, start, point)?;
             }
             let lane_state = &mut self.lanes[lane];
             lane_state.live = None;
@@ -2478,9 +2525,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             lane_state.seq = Some(id);
             lane_state.resident.truncate(start);
             lane_state.spans.retain(|span| span.start < start);
-            if let Some(keep) = &self.keep {
-                keep.publish(lane, &self.lanes[lane].resident);
-            }
+            lane_state.named = named.unwrap_or_default();
             // The lane's rows turn at the prompt's image positions (a stack with the multimodal
             // rotary) from here on.
             let spans: Vec<_> = self.seqs[index]
@@ -2557,12 +2602,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     }
 
     /// Where a stack with no recurrent block keeps the state of a prompt to `target` for a state
-    /// store ([kept_point]): where a recurrent stack's prefill saves it ([save_point]).
+    /// store ([kept_point], [prompt_point]).
     fn prompt_point(&self, target: usize) -> Option<usize> {
         if self.device.has_recurrent() {
             return None;
         }
-        save_point(target, self.device.resume_step(), 0)
+        prompt_point(target, self.device.resume_step())
     }
 
     /// Whether a prefill from `start` to `target` takes the bulk chunks.
@@ -2627,12 +2672,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     let Some(other) = self.seqs.iter().find(|other| other.id == id) else {
                         continue;
                     };
-                    let spans: Vec<ImageSpan> = other
-                        .images
-                        .iter()
-                        .map(|image| image.span)
-                        .filter(|span| span.start < other.pos)
-                        .collect();
+                    let spans = other.spans_below(other.pos);
                     common_prefix(&other.tokens[..other.pos], &spans, wanted, &seq.images)
                 }
                 None => common_prefix(&held.resident, &held.spans, wanted, &seq.images),
@@ -2650,21 +2690,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         } else {
             target
         };
-        let mut start = self.device.resume_boundary(shared.min(cap));
+        let resume = self.lane_resume(src).copied(self.device.lane_floor(own));
+        let mut start = resume.start(shared, cap, target);
         let skip_end = self.lanes[src].skip_end;
-        if self.decoder_skip {
-            start = self.device.resume_boundary(decoder_resume(
-                skip_end,
-                start,
-                target,
-                decoder_warm(),
-            ));
-        }
-        // A recurrent state is adopted only at the point `src` saved.
         let recurrent = self.device.has_recurrent();
-        if recurrent {
-            start = recurrent_start(start, self.device.recurrent_point(src), None);
-        }
         // A drafter whose lane state lives beside the lane's memory resumes only where that state
         // can be carried; a recurrent state stays at the point `src` saved.
         if let Some(draft) = self.draft {
@@ -2676,11 +2705,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             start = carried;
         }
-        if start < seq.pos + ADOPT_MIN {
-            return Ok(());
-        }
-        let floor = self.device.lane_floor(src).max(self.device.lane_floor(own));
-        if slid_past(floor, start, self.device.lane_window_need()) {
+        if start < seq.pos + ADOPT_MIN || resume.slid(start) {
             return Ok(());
         }
         if !self.device.copy_lane_prefix(own, src, start)? {

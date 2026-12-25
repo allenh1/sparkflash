@@ -246,10 +246,12 @@ off:
 * **spill.** A lane about to be given to another conversation hands its state over whole
   first, to the RAM tier, or drops it when the store's queue has no room.
 * **resume.** A prompt's thread asks the store for the state of the longest beginning of the
-  prompt that ends past what the engine holds itself. The lane imports it and forwards the
-  rest. A state the lane cannot take costs the hit and nothing else. The state is written into
-  the lane's own sequence, cleared in place as a prompt from the start clears it, so a resume
-  opens no sequence.
+  prompt that ends past what the engine holds itself: past where the prompt would resume on the
+  lane it is about to be placed on, or by a copy from another lane. A lane that shares the
+  prompt and cannot go on from it (its window rings slid past the place) counts for nothing. The
+  lane imports the state and forwards the rest. A state the lane cannot take costs the hit and
+  nothing else. The state is written into the lane's own sequence, cleared in place as a prompt
+  from the start clears it, so a resume opens no sequence.
 
 * **fork.** A prompt that shares whole pages with a recorded sequence, and no state, leaves
   one where they end (below).
@@ -280,6 +282,20 @@ them, and asks again, once for every turn of the conversation, until the store n
 longer. The sequence is handed that spelling and takes the state up by its exact ids. A state
 that the sequence then leaves in the pool costs the hit and nothing else: it forwards the
 conversation's own spelling. This needs the host's reuse by text, which is on by default.
+
+**An image is named by its content.** Its positions hold one placeholder id whatever the
+picture, so whoever hands the store ids hands it their names (`sparkflash_model::state::state_ids`):
+a token is its id, and an image's positions, its delimiters too, are words of the key over the
+image's canvas and grid. A conversation about a picture is recorded, found and forked like any
+other, and the same words about another picture are another conversation. A text's names are its
+ids, so the states recorded before images had names are still found.
+
+**A group's prompt leaves its state short of its end.** A chat prompt ends on the ids that open
+the reply, and the next turn writes them another way, at times with the last id of the user's own
+text. The base device group keeps no spelling of its own to go back to, so a state at the
+prompt's very end would be no beginning of the next turn. Its scheduler leaves the state at the
+last resume boundary eight positions before the end (`sparkflash_runtime::tick::prompt_point`),
+and the turn that takes it up forwards those few rows again.
 
 **Where prompts part.** Two prompts often share a beginning and no turn: one system prompt or
 document, then another question. The states recorded for the first end past the place they
@@ -322,8 +338,9 @@ the distance to a waypoint too (`PlanPass::rows_to_point`), so the window before
 is committed and the point kept there holds the rings a resumed prompt drafts from.
 
 Nothing forks where it could not help. A conversation's next turn shares its pages up to its
-own recorded tail, so it has no fork past it. A prompt forwarded whole in one pass, one with
-images leave none. A fork whose tail would be slower to fetch than its
+own recorded tail, so it has no fork past it. A prompt forwarded whole in one pass leaves none,
+nor does the single-process engine at a fork inside an image, whose rows it forwards together. A
+fork whose tail would be slower to fetch than its
 positions are to forward is not left once both rates are measured (the size of the last tail
 seen stands for the one to come), so a link on which no state pays costs at most the first
 waypoint of a process. `--kv-pool-uses resume,record,spill` turns forks off.
@@ -439,7 +456,6 @@ for; served sessions fork where their prompts part.
   them with `--kv-pool` is refused. This is the precondition for the pool in production.
 * **Groups.** A tensor-parallel or recurrence group's ranks each hold a share of a state; the
   pool keeps one process's.
-* **Prompts with images.** A resume is not asked for a prompt that carries one.
 
 ---
 

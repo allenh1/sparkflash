@@ -271,6 +271,54 @@ fn a_state_whose_last_id_the_next_prompt_merges_is_found_and_named() {
 }
 
 #[test]
+fn states_that_end_on_other_ids_hide_neither_a_shorter_state_nor_the_fork() {
+    let root = tempfile::tempdir().expect("root");
+    let server = serve(root.path());
+    let fingerprint = model("other ends");
+    const SHARED: usize = 2 * STATE_PAGE_TOKENS + 10;
+
+    // One turn is recorded. Six prompts go on from it in the asked prompt's ids, each a little
+    // further, and each ends on an id of its own: their tails carry names the asked prompt
+    // looks for and are no state of it, and the pages under them are its own.
+    let first = prompt(3, SHARED);
+    let recorder = store(server.addr(), fingerprint);
+    record(&recorder, &first, 0, 500);
+    let mut asked = first.to_vec();
+    asked.extend(prompt(4, 200).iter());
+    let ends: Vec<usize> = (1..=6).map(|turn| SHARED + 30 * turn).collect();
+    for &end in &ends {
+        let mut other = asked[..end].to_vec();
+        other[end - 1] = 4_000_000_000;
+        record(&recorder, &other.into(), 0, 500);
+    }
+    assert_eq!(count(&recorder.telemetry().tails_stored), 7);
+    let fork = ends[5] / STATE_PAGE_TOKENS * STATE_PAGE_TOKENS;
+
+    // The one turn is found below them, and the prompt is told where to leave its own.
+    let fresh = store(server.addr(), fingerprint);
+    let answer = fresh.resume(&asked, 0);
+    expect_image(&answer.state.expect("the recorded turn"), &first, 500);
+    assert_eq!(answer.fork, Some(fork));
+    // So is one that asks for forks alone, and it fetches no state.
+    let mut config = PoolStateConfig::new(pool_config(server.addr(), fingerprint));
+    config.min_gain = 1;
+    config.uses.resume = false;
+    let forks = PoolStateStore::new(config);
+    forks.bind(&shape()).expect("bind the shape");
+    let answer = forks.resume(&asked, 0);
+    assert_eq!((answer.state, answer.fork), (None, Some(fork)));
+
+    // Once it has left its own past them, that is the highest and there is no fork to leave.
+    let own: Arc<[u32]> = asked[..ends[5] + 5].into();
+    record(&recorder, &own, 0, 500);
+    let answer = fresh.resume(&asked, 0);
+    expect_image(&answer.state.expect("its own state"), &own, 500);
+    assert_eq!(answer.fork, None);
+    assert_eq!(forks.resume(&asked, 0), Default::default());
+    server.shutdown();
+}
+
+#[test]
 fn a_position_with_a_page_missing_is_not_resumed_and_is_not_made_resumable() {
     let root = tempfile::tempdir().expect("root");
     let server = serve(root.path());

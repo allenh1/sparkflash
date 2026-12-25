@@ -37,17 +37,60 @@
 //! place: exactly there when the engine ends a part of the prompt at the fork, or at the last
 //! position before it where the prompt's own chunks end.
 //!
+//! An image's positions hold one placeholder id whatever the picture, so a state's positions are
+//! named by [state_ids]: the ids, and in an image's place the image's own content. Whoever hands
+//! a store ids, to write a state or to look one up, hands it these.
+//!
 //! Two rules bound what a store may do. It can only lose hits: a state it does not hold, or
 //! cannot fetch, is a prompt forwarded from the start, never an error and never other bytes.
 //! And nothing in a decode step waits on it: [StateStore::put_pages] and
 //! [StateStore::put_tail] queue and return, and [StateStore::resume] is called by the thread
 //! of the request that wants the state, before its prompt is handed to the engine.
 
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
+
+use crate::vision::ImageSpan;
 
 /// Positions in one page of a state. A page is named by a hash chained over the ids of every
 /// page before it, so two prompts share exactly the pages of their common whole-page prefix.
 pub const STATE_PAGE_TOKENS: usize = crate::telemetry::DEFAULT_KV_PAGE_TOKENS;
+
+/// The bit that says a position's name is an image's and not a token's ([state_ids]): no
+/// vocabulary has an id that reaches it.
+const IMAGE_NAME: u32 = 1 << 31;
+
+/// The ids a store names the state of `ids` by: `ids` themselves, with every position of each
+/// image of `spans` (its delimiters too) named by the image's content. `ids` come back as they
+/// are when no image starts in them, so a text state's names are its ids.
+///
+/// A position takes the word of the image's content key its place in the image picks, so any
+/// eight positions in a row say the whole key and a state that ends inside an image is told from
+/// another image's by the ones it holds. The key covers the canvas and its grid
+/// ([ImageSpan::key]), so equal names are the same picture in the same place.
+///
+/// ```
+/// use sparkflash_model::state::state_ids;
+/// assert_eq!(state_ids(&[5, 6, 7], []).as_ref(), &[5, 6, 7]);
+/// ```
+#[must_use]
+pub fn state_ids(ids: &[u32], spans: impl IntoIterator<Item = ImageSpan>) -> Cow<'_, [u32]> {
+    let mut named = Cow::Borrowed(ids);
+    for span in spans {
+        let end = span.end().min(ids.len());
+        if span.start >= end {
+            continue;
+        }
+        let words = span.key.as_chunks::<4>().0;
+        for (name, word) in named.to_mut()[span.start..end]
+            .iter_mut()
+            .zip(words.iter().cycle())
+        {
+            *name = IMAGE_NAME | u32::from_le_bytes(*word);
+        }
+    }
+    named
+}
 
 /// What an arm's exported state looks like: enough for a store to size its pages and to tell
 /// one arm's bytes from another's.
@@ -208,8 +251,9 @@ pub trait StateStore: Send + Sync {
     /// The bytes of pages and tails the store takes now without dropping them.
     fn room(&self) -> usize;
 
-    /// Queues whole pages of the sequence whose ids are `tokens`, from page `first_page` on:
-    /// `pages` is one page after another. Returns at once; false says the store dropped them.
+    /// Queues whole pages of the sequence whose ids are `tokens` ([state_ids]), from page
+    /// `first_page` on: `pages` is one page after another. Returns at once; false says the
+    /// store dropped them.
     fn put_pages(
         &self,
         tokens: &Arc<[u32]>,
@@ -240,10 +284,11 @@ pub trait StateStore: Send + Sync {
         false
     }
 
-    /// The state of the longest beginning of `prompt` the store holds whole, when one ends
-    /// past position `above` and before the prompt's last id, and the position the prompt
-    /// forks from the store's sequences at, when that is further still ([Resumed]). This is
-    /// the one method that may wait on a network; the request's own thread calls it.
+    /// The state of the longest beginning of `prompt` (its ids as [state_ids] names them) the
+    /// store holds whole, when one ends past position `above` and before the prompt's last id,
+    /// and the position the prompt forks from the store's sequences at, when that is further
+    /// still ([Resumed]). This is the one method that may wait on a network; the request's own
+    /// thread calls it.
     fn resume(&self, prompt: &[u32], above: usize) -> Resumed;
 
     /// The ids of the longest state the store holds past position `above` that agree with
@@ -285,6 +330,68 @@ pub fn installed() -> Option<Arc<dyn StateStore>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vision::ImageGrid;
+
+    /// An image of `rows` by `columns` at `start` whose key counts up from `key`.
+    fn image(start: usize, rows: usize, columns: usize, key: u8) -> ImageSpan {
+        ImageSpan {
+            start,
+            grid: ImageGrid {
+                n_llm_h: rows,
+                n_llm_w: columns,
+                best_height: rows * 28,
+                best_width: columns * 28,
+                line_stride: columns + 1,
+            },
+            key: std::array::from_fn(|byte| key + byte as u8),
+        }
+    }
+
+    #[test]
+    fn text_is_named_by_its_ids_and_an_image_by_its_content() {
+        let ids: Vec<u32> = (0..40).collect();
+        assert!(matches!(state_ids(&ids, []), Cow::Borrowed(same) if same == ids));
+        // An image past the ids names none of them.
+        assert!(matches!(
+            state_ids(&ids, [image(40, 2, 3, 7)]),
+            Cow::Borrowed(_)
+        ));
+
+        // Two rows of three and their newlines between two delimiters: ten positions.
+        let span = image(5, 2, 3, 7);
+        assert_eq!(span.end(), 15);
+        let named = state_ids(&ids, [span]);
+        assert_eq!((&named[..5], &named[15..]), (&ids[..5], &ids[15..]));
+        assert!(named[5..15].iter().all(|name| name & IMAGE_NAME != 0));
+        // The same picture has the same names wherever it stands, and another has its own.
+        let moved = state_ids(&ids, [image(20, 2, 3, 7)]);
+        assert_eq!(named[5..15], moved[20..30]);
+        let other = state_ids(&ids, [image(5, 2, 3, 8)]);
+        assert!(named[5..15].iter().zip(&other[5..15]).all(|(a, b)| a != b));
+        // Eight positions say the whole key.
+        let words: Vec<u32> = span
+            .key
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| IMAGE_NAME | u32::from_le_bytes(*word))
+            .collect();
+        assert_eq!(named[5..13], words[..]);
+    }
+
+    #[test]
+    fn a_state_that_ends_in_an_image_is_named_by_the_part_it_holds() {
+        let ids = vec![9; 12];
+        let (first, second) = (image(2, 1, 2, 3), image(7, 2, 3, 4));
+        let named = state_ids(&ids, [first, second]);
+        assert_eq!(first.end(), 7);
+        assert_eq!(named[..2], [9, 9]);
+        assert!(named[2..].iter().all(|name| name & IMAGE_NAME != 0));
+        // The names of a prefix are the prefix of the names, wherever it ends.
+        for at in 0..=ids.len() {
+            assert_eq!(state_ids(&ids[..at], [first, second])[..], named[..at]);
+        }
+    }
 
     #[test]
     fn a_page_is_sixty_four_positions_of_rows() {

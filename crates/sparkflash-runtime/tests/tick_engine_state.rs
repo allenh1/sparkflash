@@ -20,16 +20,20 @@
 //! that is not its ids' own, and the store is in memory. What this cannot see is a device: an
 //! arm's own rows and recurrent regions through the same calls are the arm's tests.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sparkflash_model::backend::{ModelSession, Sampling, StepOutput};
-use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateStore, StateTier, StateUses};
+use sparkflash_model::backend::{BackendError, ModelSession, Sampling, StepOutput};
+use sparkflash_model::state::{
+    STATE_PAGE_TOKENS, StateImage, StateStore, StateTier, StateUses, state_ids,
+};
+use sparkflash_model::vision::{ImageGrid, ImageSpan, VisionImage};
 use sparkflash_runtime::testing::{
-    MemoryStateStore, SHAPE_ROW_BYTES, ShapeWalk, StorePut, decode, pick, prompt,
+    MemoryStateStore, SHAPE_ROW_BYTES, ShapeSeq, ShapeWalk, StorePut, decode, pick, prompt,
 };
 use sparkflash_runtime::{
-    Limits, Region, RequestId, StateLayout, TickEngine, TickEvent, TickServe,
+    Absent, HeadRow, Hidden, LaneState, Limits, Pass, Region, RequestId, Segment, StateLayout,
+    TickEngine, TickEvent, TickServe, Vision, Walk, WalkCapabilities,
 };
 
 fn walk() -> ShapeWalk {
@@ -157,7 +161,7 @@ fn a_finished_request_is_recorded_and_another_engine_goes_on_from_it() {
     next.push(reply);
     next.extend(ids(7, 150));
     let mut fresh = engine(&store, 1);
-    let held = fresh.held(&next, None);
+    let held = fresh.held(&next, &[], None);
     assert_eq!(held, 0);
     let state = store.resume(&next, held).state.expect("the recorded turn");
     assert_eq!(state.position, 200);
@@ -295,7 +299,7 @@ fn a_lane_given_to_another_conversation_spills_its_state_first() {
     let mut next = opening.clone();
     next.push(reply);
     next.extend(ids(5, 40));
-    let held = engine.held(&next, None);
+    let held = engine.held(&next, &[], None);
     assert_eq!(held, 0);
     let state = store.resume(&next, held).state.expect("the spilled state");
     let id = engine
@@ -690,4 +694,340 @@ fn a_served_session_records_at_its_park_and_the_next_process_resumes() {
         session.cached_tokens()
     );
     assert_eq!(session.stored_tokens(), Some(0));
+}
+
+#[test]
+fn a_prompt_asks_the_store_when_the_lane_it_is_placed_on_cannot_resume_it() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let serve = TickServe::start_ready(engine(&store, 2), 2).expect("serve");
+    let opening = ids(4_000, 300);
+    let mut longer = opening.clone();
+    longer.extend(ids(9_000, 60));
+    // A lane holds the opening, and the other the opening and 60 ids more.
+    let sessions = [&opening, &longer].map(|tokens| {
+        let mut session = serve.open().expect("a session");
+        session.prefill(tokens).expect("the prompt");
+        session
+    });
+    drop(sessions);
+    wait_for("the recordings", || store.positions() == [300, 360]);
+    // Thirty of those 60 ids on, the prompt parts from the second lane's: it shares the most
+    // with that one, which has no way back to where they part. The first lane's 300 are not
+    // the prompt's there, and the store's are.
+    let mut parted = longer[..330].to_vec();
+    parted.extend(ids(70_000, 40));
+    let mut session = serve.open().expect("a session");
+    session.prefill(&parted).expect("the prompt");
+    assert_eq!(session.cached_tokens(), 300);
+    assert_eq!(session.stored_tokens(), Some(300));
+}
+
+/// A two-lane engine that keeps no states; with `bulk` its prompts take the bulk chunks.
+fn two_lanes<W: Walk>(walk: W, bulk: bool) -> TickEngine<W> {
+    let engine = TickEngine::new(walk, 2).expect("the engine");
+    let mut config = *engine.config();
+    config.exchange = bulk;
+    config.bulk_cap = bulk.then_some(64);
+    engine.with_config(config).expect("the configuration")
+}
+
+#[test]
+fn a_conversation_goes_back_to_its_lane() {
+    // Each chunk path keeps count of what its lane holds.
+    for bulk in [false, true] {
+        let mut engine = two_lanes(walk(), bulk);
+        let openings = [ids(1_000, 300), ids(5_000, 300)];
+        for opening in &openings {
+            let (id, _) = prompt(&mut engine, opening);
+            engine.finish(id);
+        }
+        // The one that spoke last goes on first: the lane given up longest ago is the other's.
+        for opening in openings.iter().rev() {
+            let mut next = opening.clone();
+            next.extend(ids(9, 40));
+            assert_eq!(engine.held(&next, &[], None), 300, "bulk {bulk}");
+            let (id, _) = prompt(&mut engine, &next);
+            assert_eq!(engine.cached(id), Some(300), "bulk {bulk}");
+            engine.finish(id);
+        }
+    }
+}
+
+#[test]
+fn conversations_that_began_alike_go_back_to_their_own_lanes() {
+    for bulk in [false, true] {
+        // The picture walk drafts nothing, so a lane is resumed at its reply's end.
+        let mut engine = two_lanes(picture_walk(), bulk);
+        // The same prompt twice, on two lanes, and a token of the reply to each.
+        let mut opening = ids(1_000, 300);
+        let first = [(); 2].map(|()| prompt(&mut engine, &opening));
+        for (id, step) in first {
+            let reply = step.next_token.expect("a token");
+            decode(&mut engine, id, reply);
+            engine.finish(id);
+        }
+        opening.push(pick(opening[299]));
+        // They part in their second turns, which resume past the prompts the lanes served.
+        let mut talks = [20_000, 30_000].map(|seed| {
+            let mut talk = opening.clone();
+            talk.extend(ids(seed, 40));
+            talk
+        });
+        let second = [0, 1].map(|talk| prompt(&mut engine, &talks[talk]).0);
+        for id in second {
+            assert_eq!(engine.cached(id), Some(301), "bulk {bulk}");
+            engine.finish(id);
+        }
+        for talk in talks.iter_mut().rev() {
+            talk.extend(ids(9, 40));
+            assert_eq!(engine.held(talk, &[], None), 341, "bulk {bulk}");
+            let (id, _) = prompt(&mut engine, talk);
+            assert_eq!(engine.cached(id), Some(341), "bulk {bulk}");
+            engine.finish(id);
+        }
+    }
+}
+
+/// The shape walk with a picture path: a picture's rows are its placeholders', and the walk
+/// records how many pictures each prompt had it encode.
+struct PictureWalk {
+    shape: ShapeWalk,
+    encoded: Arc<Mutex<Vec<usize>>>,
+}
+
+struct PictureVision;
+
+impl Vision<PictureWalk> for PictureVision {
+    const PRESENT: bool = true;
+
+    fn encode(
+        walk: &PictureWalk,
+        seq: &mut ShapeSeq,
+        _tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Result<(), BackendError> {
+        let start = seq.position();
+        let fresh = images.iter().filter(|image| image.span.start >= start);
+        let mut encoded = walk.encoded.lock().expect("the encode record");
+        encoded.push(fresh.count());
+        Ok(())
+    }
+
+    fn clear(_walk: &PictureWalk, _seq: &mut ShapeSeq) {}
+}
+
+impl Walk for PictureWalk {
+    type Seq = ShapeSeq;
+    type Hidden = Hidden;
+    type Drafter = Absent;
+    type Vision = PictureVision;
+
+    const CAPABILITIES: WalkCapabilities = ShapeWalk::CAPABILITIES;
+
+    fn layout(&self) -> &StateLayout {
+        self.shape.layout()
+    }
+
+    fn open(&self) -> Result<ShapeSeq, BackendError> {
+        self.shape.open()
+    }
+
+    fn limits(&self) -> Limits {
+        self.shape.limits()
+    }
+
+    fn drafter(&self) -> &Absent {
+        &Absent("the picture walk drafts nothing")
+    }
+
+    fn set_sampling(&self, seq: &mut ShapeSeq, sampling: Sampling) {
+        self.shape.set_sampling(seq, sampling);
+    }
+
+    fn walk(
+        &self,
+        segments: &mut [Segment<'_, ShapeSeq>],
+        pass: Pass<'_>,
+    ) -> Result<Hidden, BackendError> {
+        self.shape.walk(segments, pass)
+    }
+
+    fn head(
+        &self,
+        hidden: &mut Hidden,
+        rows: &mut [HeadRow<'_, ShapeSeq>],
+    ) -> Result<Vec<StepOutput>, BackendError> {
+        self.shape.head(hidden, rows)
+    }
+}
+
+fn picture_walk() -> PictureWalk {
+    PictureWalk {
+        shape: walk(),
+        encoded: Arc::default(),
+    }
+}
+
+fn picture_engine(store: &Arc<MemoryStateStore>, lanes: usize) -> TickEngine<PictureWalk> {
+    TickEngine::new(picture_walk(), lanes)
+        .expect("the engine")
+        .with_store(Arc::clone(store) as Arc<dyn StateStore>)
+        .expect("the store")
+}
+
+/// Where [about]'s picture stands: 42 positions, from inside the second page into the third.
+const PICTURE: std::ops::Range<usize> = 100..142;
+
+/// The picture of content `key` at [PICTURE].
+fn picture(key: u8) -> VisionImage {
+    let span = ImageSpan {
+        start: PICTURE.start,
+        grid: ImageGrid {
+            n_llm_h: 5,
+            n_llm_w: 7,
+            best_height: 5,
+            best_width: 7,
+            line_stride: 8,
+        },
+        key: [key; 32],
+    };
+    assert_eq!(span.end(), PICTURE.end);
+    VisionImage {
+        span,
+        pixels: Arc::from(&[][..]),
+    }
+}
+
+/// A question about a picture: the ids every one here begins with, the picture's placeholders
+/// (one id, whatever it shows), `shared` more ids every one has, and `count` of its own.
+fn about(shared: usize, seed: u32, count: usize) -> Vec<u32> {
+    let mut tokens = ids(50_000, PICTURE.start);
+    tokens.extend(PICTURE.map(|_| 7));
+    tokens.extend(ids(60_000, shared));
+    tokens.extend(ids(seed, count));
+    tokens
+}
+
+/// Asks a process of its own about the picture `key`, waits for its state and returns the
+/// positions its prompt was resumed at, the store's share of them, and the pictures it encoded.
+fn asked(store: &Arc<MemoryStateStore>, tokens: &[u32], key: u8) -> (usize, Option<usize>, usize) {
+    let engine = picture_engine(store, 1);
+    let encoded = Arc::clone(&engine.walk().encoded);
+    let serve = TickServe::start_ready(engine, 1).expect("serve");
+    let mut session = serve.open().expect("a session");
+    let step = session
+        .prefill_images(tokens, &[picture(key)])
+        .expect("the prompt");
+    assert_eq!(step.next_token, Some(pick(*tokens.last().expect("ids"))));
+    let (cached, stored) = (session.cached_tokens(), session.stored_tokens());
+    session.park();
+    let named = state_ids(tokens, [picture(key).span]).into_owned();
+    let mut longer = named.clone();
+    longer.push(0);
+    wait_for("the recording", || {
+        store
+            .resume(&longer, 0)
+            .state
+            .is_some_and(|state| state.position == named.len())
+    });
+    let encoded = encoded.lock().expect("the encode record");
+    (cached, stored, encoded.iter().sum())
+}
+
+#[test]
+fn a_conversation_about_a_picture_is_taken_up_with_that_picture_and_no_other() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let opening = about(0, 1, 158);
+    assert_eq!(asked(&store, &opening, 1), (0, Some(0), 1));
+    // The next turn, in a process that never saw the picture: it is not encoded again.
+    let mut next = opening.clone();
+    next.extend(ids(2, 60));
+    assert_eq!(asked(&store, &next, 1), (300, Some(300), 0));
+    // The same ids about another picture are another conversation.
+    assert_eq!(asked(&store, &next, 2), (0, Some(0), 1));
+    next.extend(ids(3, 60));
+    assert_eq!(asked(&store, &next, 2), (360, Some(360), 0));
+}
+
+#[test]
+fn questions_about_a_picture_fork_past_it_and_never_inside_it() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    // Two whole pages are the same, and the second ends inside the picture: a prompt encodes a
+    // picture whole, so no state is left there.
+    assert_eq!(asked(&store, &about(10, 1, 100), 1), (0, Some(0), 1));
+    assert_eq!(asked(&store, &about(10, 2, 120), 1), (0, Some(0), 1));
+    assert_eq!(store.positions(), [252, 272]);
+    let inside = state_ids(&about(10, 3, 90), [picture(1).span]).into_owned();
+    assert_eq!(store.resume(&inside, 0).fork, Some(128));
+
+    // With more of the beginning alike, the state is left past the picture and named by it.
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    assert_eq!(asked(&store, &about(80, 1, 100), 1), (0, Some(0), 1));
+    assert_eq!(asked(&store, &about(80, 2, 120), 1), (0, Some(0), 1));
+    assert_eq!(store.positions(), [192, 322, 342]);
+    assert_eq!(asked(&store, &about(80, 3, 90), 1), (192, Some(192), 0));
+    // Another picture's question shares the page before it, and leaves its state there.
+    assert_eq!(asked(&store, &about(80, 4, 95), 2), (0, Some(0), 1));
+    assert_eq!(store.positions(), [64, 192, 312, 317, 322, 342]);
+}
+
+#[test]
+fn a_state_that_ends_inside_a_picture_costs_the_hit_and_nothing_else() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let tokens = about(0, 1, 158);
+    // The shape walk's own state of the first two pages, which end inside the picture.
+    let mut plain = engine(&store, 1);
+    turn(&mut plain, &tokens[..128]);
+    drain(&mut plain);
+    let inside = store.resume(&tokens, 0).state.expect("the recorded state");
+    assert_eq!(inside.position, 128);
+
+    let mut engine = picture_engine(&store, 1);
+    let id = engine
+        .admit(&tokens, &[picture(1)], Sampling::default())
+        .expect("admitted");
+    engine.offer(id, inside);
+    while engine
+        .history(id)
+        .is_none_or(|held| held.len() < tokens.len())
+    {
+        for event in engine.tick().expect("the tick") {
+            if let TickEvent::Failed { error, .. } = event {
+                panic!("the prompt failed: {error}");
+            }
+        }
+    }
+    assert_eq!(engine.cached(id), Some(0));
+    let counts = engine.kept_counts();
+    assert_eq!((counts.resumed, counts.refused), (0, 1));
+    assert_eq!(*engine.walk().encoded.lock().expect("the record"), [1]);
+}
+
+#[test]
+fn a_prompt_goes_to_the_lane_that_holds_its_picture() {
+    let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
+    let serve = TickServe::start_ready(picture_engine(&store, 2), 2).expect("serve");
+    let opening = about(0, 1, 158);
+    let mut next = opening.clone();
+    next.extend(ids(2, 60));
+    // Two conversations of the same ids about two pictures, a lane each.
+    let mut sessions = [1u8, 2].map(|key| {
+        let mut session = serve.open().expect("a session");
+        session
+            .prefill_images(&opening, &[picture(key)])
+            .expect("the prompt");
+        (key, session)
+    });
+    for (_, session) in &mut sessions {
+        session.park();
+    }
+    // The second goes on first: the lane given up longest ago holds the same ids and the other
+    // picture.
+    for (key, session) in sessions.iter_mut().rev() {
+        session
+            .prefill_images(&next, &[picture(*key)])
+            .expect("the prompt");
+        assert_eq!(session.cached_tokens(), 300, "picture {key}");
+        assert_eq!(session.stored_tokens(), Some(0), "picture {key}");
+    }
 }

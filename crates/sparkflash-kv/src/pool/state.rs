@@ -88,6 +88,10 @@ const REPORT_LEFT: usize = 16_384;
 /// Recorded positions of one prompt a resume tries, highest first, before it gives up.
 const RESUME_TRIES: usize = 4;
 
+/// Tails of other sequences ([Untaken::Other]) a resume passes over on its way to one of the
+/// prompt's own. Each costs one part, so they do not count against [RESUME_TRIES].
+const OTHER_TAILS: usize = 32;
+
 // The version moves with the tail's format ([TAIL_MAGIC]): a uid names one encoding, and the
 // pool keeps the first bytes it is given under a uid.
 const TAIL_UID_CONTEXT: &str = "sparkflash kv pool 2026-12 state tail uid v3";
@@ -315,7 +319,7 @@ impl Rates {
 struct Tails {
     /// The state taken, the highest that could be.
     state: Option<StateImage>,
-    /// The highest position the pool holds a tail at, taken or not.
+    /// The highest position the pool holds a state of the prompt at, taken or left where it is.
     highest: Option<usize>,
     /// A state was left where it is: forwarding was estimated the faster.
     slower: bool,
@@ -323,6 +327,9 @@ struct Tails {
 
 /// Why a position the pool has a tail for was not taken.
 enum Untaken {
+    /// The state ends on another id than the prompt has there, which the tail's name leaves
+    /// out: it is another sequence's.
+    Other,
     /// A page or a part is gone, or does not match.
     Missing,
     /// Fetching the state was estimated to take longer than forwarding its positions.
@@ -795,31 +802,54 @@ impl Bound {
         rates: &Rates,
         weigh: Option<usize>,
     ) -> Result<StateImage, Untaken> {
-        self.fetch_weighed(prompt, uids, position, rates, weigh)
+        let asked = Instant::now();
+        let (header, first) = self.own_start(prompt, uids, position)?;
+        let first = (first, asked.elapsed().as_secs_f64());
+        self.fetch_weighed(prompt, uids, (position, header), first, rates, weigh)
             .unwrap_or(Err(Untaken::Missing))
     }
 
-    /// [Self::fetch], with `None` for anything missing.
-    fn fetch_weighed(
+    /// The first part of the tail at `position` that `uid` names, and its header.
+    fn tail_start(&self, uid: PageUid, position: usize) -> Option<(TailHeader, Vec<u8>)> {
+        let first = self.tail_client.get(&[uid]).ok()?.pop()??;
+        Some((TailHeader::decode(&first, position)?, first))
+    }
+
+    /// [Self::tail_start] of `prompt`'s own state at `position`. The name covers every id but
+    /// the last: a state that ends on another id is another sequence's ([StateStore::spelling]
+    /// is how a caller learns of it).
+    fn own_start(
         &self,
         prompt: &[u32],
         uids: &[PageUid],
         position: usize,
+    ) -> Result<(TailHeader, Vec<u8>), Untaken> {
+        let (header, first) = self
+            .tail_start(tail_uid(self.tails, uids, prompt, position, 0), position)
+            .ok_or(Untaken::Missing)?;
+        let last = position.checked_sub(1).and_then(|at| prompt.get(at));
+        if last == Some(&header.last) {
+            Ok((header, first))
+        } else {
+            Err(Untaken::Other)
+        }
+    }
+
+    /// The rest of [Self::fetch] once the tail's first part is here (its header, its bytes and
+    /// the seconds they took), with `None` for anything missing.
+    fn fetch_weighed(
+        &self,
+        prompt: &[u32],
+        uids: &[PageUid],
+        (position, header): (usize, TailHeader),
+        (first, first_seconds): (Vec<u8>, f64),
         rates: &Rates,
         weigh: Option<usize>,
     ) -> Option<Result<StateImage, Untaken>> {
         let whole = position / STATE_PAGE_TOKENS;
         let rest = position - whole * STATE_PAGE_TOKENS;
         let part = |index: usize| tail_uid(self.tails, uids, prompt, position, index);
-        let asked = Instant::now();
-        let first = self.tail_client.get(&[part(0)]).ok()?.pop()??;
-        let first_seconds = asked.elapsed().as_secs_f64();
-        let header = TailHeader::decode(&first, position)?;
-        // The name covers every id but the last: a state that ends on another id is another
-        // sequence's ([StateStore::spelling] is how a caller learns of it).
-        if header.last != *prompt.get(position.checked_sub(1)?)?
-            || header.partial != rest * self.shape.row_bytes
-        {
+        if header.partial != rest * self.shape.row_bytes {
             return None;
         }
         // The engine's own rate when it has measured one, else the rate this state was recorded
@@ -924,9 +954,11 @@ impl Bound {
 }
 
 impl PoolStateStore {
-    /// The tails the pool holds of `prompt` at positions `lowest..=limit`, highest first: the
+    /// The states the pool holds of `prompt` at positions `lowest..=limit`, highest first: the
     /// first that can be taken is, when the store resumes at all. `uids` are the page uids of
-    /// the prompt below `limit`, and `above` the positions the engine holds itself.
+    /// the prompt below `limit`, and `above` the positions the engine holds itself. A tail that
+    /// is another sequence's, or whose pages are gone, is no state of the prompt: a shorter one
+    /// is looked for below it, and it does not count as the highest.
     fn tails(
         &self,
         bound: &Bound,
@@ -939,7 +971,7 @@ impl PoolStateStore {
         let mut found = Tails::default();
         // Every position from the highest down, a batch of uids at a time: the last prompt of
         // the conversation ended a turn or two back, so the first batch nearly always has it.
-        let mut tried = 0usize;
+        let (mut tried, mut others) = (0usize, 0usize);
         let mut high = limit;
         while high >= lowest {
             let low = high.saturating_sub(MAX_PROBE_UIDS - 1).max(lowest);
@@ -952,15 +984,22 @@ impl PoolStateStore {
                 break;
             };
             for (position, _) in positions.iter().zip(held).filter(|(_, held)| *held) {
-                found.highest.get_or_insert(*position);
-                if !self.config.uses.resume {
-                    // Only where the highest tail is was asked: nothing is fetched.
-                    return found;
-                }
                 let weigh = (!self.config.always).then_some(above);
                 let fetching = Instant::now();
-                match bound.fetch(prompt, uids, *position, &self.rates, weigh) {
-                    Ok(image) => {
+                // Only where the highest state is may be asked: then no more is fetched of it.
+                let fetched = if self.config.uses.resume {
+                    bound
+                        .fetch(prompt, uids, *position, &self.rates, weigh)
+                        .map(Some)
+                } else {
+                    bound.own_start(prompt, uids, *position).map(|_| None)
+                };
+                match fetched {
+                    Ok(None) => {
+                        found.highest = Some(*position);
+                        return found;
+                    }
+                    Ok(Some(image)) => {
                         let bytes = image.pages.len() + image.partial.len() + image.point.len();
                         let seconds = fetching.elapsed().as_secs_f64();
                         if seconds > 0.0 {
@@ -968,17 +1007,19 @@ impl PoolStateStore {
                         }
                         let tail = (image.partial.len() + image.point.len()) as u64;
                         self.rates.tail.store(tail, Ordering::Relaxed);
+                        found.highest = Some(*position);
                         found.state = Some(image);
                         return found;
                     }
                     Err(Untaken::Slower) => {
+                        found.highest = Some(*position);
                         found.slower = true;
                         return found;
                     }
-                    Err(Untaken::Missing) => {}
+                    Err(Untaken::Missing) => tried += 1,
+                    Err(Untaken::Other) => others += 1,
                 }
-                tried += 1;
-                if tried == RESUME_TRIES {
+                if tried == RESUME_TRIES || others == OTHER_TAILS {
                     return found;
                 }
             }
@@ -1282,8 +1323,7 @@ impl StateStore for PoolStateStore {
                 .zip(held)
                 .filter(|(_, held)| *held)
             {
-                let part = bound.tail_client.get(&[*first]).ok()?.pop()?;
-                if let Some(header) = part.and_then(|part| TailHeader::decode(&part, *position)) {
+                if let Some((header, _)) = bound.tail_start(*first, *position) {
                     // The longest state is the prompt's own spelling: nothing to say.
                     if header.last == prompt[position - 1] {
                         return None;

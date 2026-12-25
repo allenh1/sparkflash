@@ -207,7 +207,7 @@ Area: pool. Analysts' title: Point-only import when a lane's rows are intact but
 
 **Risks.** The ownership proviso is essential; without it the lane mixes a point from one chunking with rows from another. The lane's skip_end must agree with the tail's word. With a single recorded tail per state the useful cases are narrow (the tail must sit at or below the fork and satisfy the decoder_resume rule for the new target).
 
-**Relation to the records.** Not in the ledger. The pool-client map lists the forget-then-restart on slid rings and the raw lanes_hold as wastes; neither has been built or measured. The weighing of a resume on the base path (listed open, see C17) is adjacent. C09 serves the same case by replaying the cone with no stored tail.
+**Relation to the records.** Not in the ledger. The pool-client map lists the forget-then-restart on slid rings and the raw lanes_hold as wastes. The second is fixed since (2026-12-23): `lanes_hold` answers by the scheduler's own resume rule, so such a prompt asks the pool and takes the full import; what this candidate would still save is the rows' share of it. The first has not been built or measured. The weighing of a resume on the base path (listed open, see C17) is adjacent. C09 serves the same case by replaying the cone with no stored tail.
 
 **Evidence cited.**
 

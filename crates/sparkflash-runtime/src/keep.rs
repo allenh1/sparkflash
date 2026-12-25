@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use sparkflash_model::backend::BackendError;
 #[cfg(doc)]
-use sparkflash_model::state::Resumed;
+use sparkflash_model::state::{Resumed, state_ids};
 use sparkflash_model::state::{
     STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
 };
@@ -48,15 +48,16 @@ pub const BUSY_BUDGET: usize = 4 << 20;
 /// Bytes of pages one turn copies out while the engine has nothing else to do.
 pub const IDLE_BUDGET: usize = 64 << 20;
 
-/// One lane as [Keep] reads it: the ids it holds and the state it hands out at its rewind
-/// point. The rows below the point are positional and stay as they are while the lane goes on
-/// past it, so [Keep] may copy them a few pages a turn.
+/// One lane as [Keep] reads it: the names of its positions and the state it hands out at its
+/// rewind point. The rows below the point are positional and stay as they are while the lane
+/// goes on past it, so [Keep] may copy them a few pages a turn.
 pub trait KeptSource {
-    /// The ids whose state the lane holds, position by position.
-    fn history(&self) -> &[u32];
+    /// What the store names the lane's first `at` positions by: the ids whose state the lane
+    /// holds, an image's by its content ([state_ids]).
+    fn named(&self, at: usize) -> Arc<[u32]>;
 
     /// The position the lane's state can be handed out at: its rewind point, while the lane
-    /// can still reach it and holds no image below it.
+    /// can still reach it.
     fn state_point(&self) -> Option<usize>;
 
     /// The position the lane's prompt stands at with its rewind point kept there, its prompt
@@ -88,8 +89,8 @@ pub(crate) struct SlotSource<'a, W: Walk> {
 }
 
 impl<W: Walk> KeptSource for SlotSource<'_, W> {
-    fn history(&self) -> &[u32] {
-        self.slot.history()
+    fn named(&self, at: usize) -> Arc<[u32]> {
+        self.slot.named(at)
     }
 
     fn state_point(&self) -> Option<usize> {
@@ -116,7 +117,8 @@ impl<W: Walk> KeptSource for SlotSource<'_, W> {
 
 /// A recording or a spill in progress: the pages still to hand over, then the tail.
 struct Job {
-    /// The ids below the position the state is handed out at.
+    /// The names of the positions below the one the state is handed out at
+    /// ([KeptSource::named]).
     tokens: Arc<[u32]>,
     next_page: usize,
     tier: StateTier,
@@ -135,8 +137,8 @@ impl Job {
 /// What the engine knows of one lane's state in the store.
 #[derive(Default)]
 struct KeptLane {
-    /// The ids whose leading whole pages this lane has handed the store, and how many of
-    /// them: a later state that begins with the same ids hands over only what follows.
+    /// The names whose leading whole pages this lane has handed the store, and how many of
+    /// them: a later state that begins with the same ones hands over only what follows.
     sent: Option<(Arc<[u32]>, usize)>,
     /// The position whose tail was handed over last, for `sent`'s ids.
     whole: Option<usize>,
@@ -254,7 +256,7 @@ impl Keep {
             }
         }
         let kept = &mut self.lanes[lane];
-        let tokens: Arc<[u32]> = Arc::from(&source.history()[..at]);
+        let tokens = source.named(at);
         if let Some(job) = kept.job.take() {
             if job.tokens == tokens {
                 kept.job = Some(job);
@@ -326,7 +328,7 @@ impl Keep {
         if !self.uses.fork || at < STATE_PAGE_TOKENS || source.waypoint() != Some(at) {
             return;
         }
-        let tokens: Arc<[u32]> = Arc::from(&source.history()[..at]);
+        let tokens = source.named(at);
         let kept = &self.lanes[lane];
         if kept.whole == Some(at)
             && kept

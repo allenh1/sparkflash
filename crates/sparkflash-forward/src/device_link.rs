@@ -37,6 +37,8 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use sparkflash_runtime::tick::LaneTable;
+
 /// The vision tower's cubin in the `--tp4-device` cubin directory: serving takes images when it is
 /// there and SPARKFLASH_VISION is not 0.
 pub const VISION_CUBIN: &str = "opt_vision_sm121.cubin";
@@ -265,27 +267,18 @@ pub struct DeviceJob {
     pub fork: Option<usize>,
 }
 
-/// The positions each of rank 0's scheduler lanes holds, as it last published them, for a
-/// request's lookup in the state store before it is queued ([lanes_hold]).
-static LANES_HELD: Mutex<Vec<Arc<[u32]>>> = Mutex::new(Vec::new());
+/// Rank 0's scheduler lanes as it last showed them, for a request's lookup in the state store
+/// before it is queued ([lanes_hold]); None while no scheduler keeps states in a store.
+static LANES: Mutex<Option<LaneTable>> = Mutex::new(None);
 
-/// The most leading positions of `prompt` any of rank 0's lanes holds: a state from the store is
-/// worth fetching only past them. 0 when no scheduler keeps states in a store.
+/// How many leading positions of a prompt rank 0's lanes spare it, its positions named as the
+/// store names them ([sparkflash_model::state::state_ids]): a state from the store is worth
+/// fetching only past them ([LaneTable::held]). 0 when no scheduler keeps states in a store.
 #[must_use]
 pub fn lanes_hold(prompt: &[u32]) -> usize {
-    let Ok(held) = LANES_HELD.lock() else {
-        return 0;
-    };
-    held.iter()
-        .map(|tokens| {
-            tokens
-                .iter()
-                .zip(prompt)
-                .take_while(|(held, wanted)| held == wanted)
-                .count()
-        })
-        .max()
-        .unwrap_or(0)
+    // The comparison runs outside the lock: the scheduler shows its lanes at every step.
+    let lanes = LANES.lock().ok().and_then(|lanes| lanes.clone());
+    lanes.map_or(0, |lanes| lanes.held(prompt))
 }
 
 /// Where a state's word stands in its point and the decoder rows a prompt past it needs, on a
@@ -319,19 +312,10 @@ pub(crate) fn state_word(word: Option<(usize, usize)>) {
     }
 }
 
-/// Rank 0's scheduler has `lanes` lanes, holding nothing yet.
-pub(crate) fn lanes_held_reset(lanes: usize) {
-    if let Ok(mut held) = LANES_HELD.lock() {
-        *held = vec![Arc::from(&[][..]); lanes];
-    }
-}
-
-/// Rank 0's lane `lane` now holds `tokens`' positions.
-pub(crate) fn lane_holds(lane: usize, tokens: &[u32]) {
-    if let Ok(mut held) = LANES_HELD.lock()
-        && let Some(slot) = held.get_mut(lane)
-    {
-        *slot = Arc::from(tokens);
+/// Rank 0's scheduler shows what its lanes hold now ([lanes_hold]).
+pub(crate) fn show_lanes(lanes: LaneTable) {
+    if let Ok(mut shown) = LANES.lock() {
+        *shown = Some(lanes);
     }
 }
 
@@ -651,18 +635,26 @@ pub fn serving() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparkflash_runtime::tick::HeldLane;
 
     #[test]
-    fn a_prompt_is_held_as_far_as_its_longest_lane_goes() {
-        lanes_held_reset(3);
+    fn a_prompt_is_held_as_the_lanes_last_shown_hold_it() {
         assert_eq!(lanes_hold(&[1, 2, 3]), 0);
-        lane_holds(0, &[1, 2, 3]);
-        lane_holds(2, &[1, 9]);
-        // A lane past the table is not one.
-        lane_holds(7, &[1, 2, 3, 4]);
+        let lane = |ids: &[u32]| HeldLane {
+            ids: Arc::from(ids),
+            rows: ids.len(),
+            free: true,
+            ..HeldLane::default()
+        };
+        show_lanes(LaneTable {
+            lanes: vec![lane(&[]), lane(&[1, 2, 3]), lane(&[1, 9])],
+            ..LaneTable::default()
+        });
         assert_eq!(lanes_hold(&[1, 2, 3, 4]), 3);
         assert_eq!(lanes_hold(&[1, 9, 9]), 2);
         assert_eq!(lanes_hold(&[7]), 0);
-        lanes_held_reset(0);
+        // The table is the lanes as they stand, not what they held before.
+        show_lanes(LaneTable::default());
+        assert_eq!(lanes_hold(&[1, 2, 3, 4]), 0);
     }
 }

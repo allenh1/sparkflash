@@ -17,7 +17,8 @@
 //! [crate::share] already took the row share; this module takes the rest of the scheduler's
 //! *decisions* out of SparkFlash-DeepSeek-V4.1-Flash's `tp4_forward`:
 //!
-//! * the queue and lane order ([pick_lane], [reusable_shared], [common_prefix]);
+//! * the queue and lane order ([pick_lane], [reusable_shared], [common_prefix]) and where a
+//!   prompt resumes on its lane ([LaneResume]);
 //! * the prompt order ([prefill_order]) and the decode share ([DecodeShare],
 //!   [hold_prefill]);
 //! * the chunk boundaries ([bulk_rows], [tick_rows], [bulk_budget], [bulk_from],
@@ -39,6 +40,8 @@
 // The trace and scheduler bookkeeping types below are internal to the runtime; their fields are
 // described by the module and are not part of a public API contract.
 #![allow(missing_docs)]
+
+use std::sync::Arc;
 
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
@@ -268,6 +271,166 @@ pub fn common_prefix(
         .map(|image| image.span)
         .find(|span| span.start < shared && !spans.contains(span))
         .map_or(shared, |span| span.start)
+}
+
+/// Where a prompt that shares a lane's beginning resumes on it: what a scheduler's placement
+/// asks of the lane beside the positions they share. The scheduler places by it, and a request's
+/// lookup in a state store asks it what the lanes are worth to the request ([LaneTable]), so the
+/// two cannot disagree on a lane that holds a prompt it cannot go on from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneResume {
+    /// The rows' resume granularity: a prompt resumes at a multiple of it.
+    pub step: usize,
+    /// On a stack whose prefill skips its decoder layers for a prompt's early rows, the lane's
+    /// skip end and the rows that warm those layers ([decoder_resume]).
+    pub decoder: Option<(usize, usize)>,
+    /// On a recurrent stack, the points of the state the lane saved and of its live one
+    /// ([recurrent_start]).
+    pub recurrent: Option<(Option<usize>, Option<usize>)>,
+    /// Where the lane's window rings start.
+    pub floor: usize,
+    /// The rows behind its start a resume reads of them.
+    pub window: usize,
+}
+
+impl LaneResume {
+    /// The last position at or below `next` the rows can resume at.
+    #[must_use]
+    pub fn boundary(&self, next: usize) -> usize {
+        next - next % self.step.max(1)
+    }
+
+    /// Where a prompt to `target` that shares the lane's first `shared` positions resumes, its
+    /// rows from `cap` on running whatever the lane holds. The window rings are asked apart
+    /// ([Self::slid]): a lane they slid past the start on is started over.
+    #[must_use]
+    pub fn start(&self, shared: usize, cap: usize, target: usize) -> usize {
+        let mut start = self.boundary(shared.min(cap));
+        if let Some((skip_end, warm)) = self.decoder {
+            start = self.boundary(decoder_resume(skip_end, start, target, warm));
+        }
+        if let Some((saved, live)) = self.recurrent {
+            start = recurrent_start(start, saved, live);
+        }
+        start
+    }
+
+    /// Whether the lane's window rings slid past a resume at `start`.
+    #[must_use]
+    pub fn slid(&self, start: usize) -> bool {
+        slid_past(self.floor, start, self.window)
+    }
+
+    /// The rule for a copy of the lane's positions onto a lane whose window rings start at
+    /// `floor`: the live recurrent state stays with the lane that ran it, and both lanes' rings
+    /// must reach behind the start.
+    #[must_use]
+    pub fn copied(self, floor: usize) -> Self {
+        Self {
+            recurrent: self.recurrent.map(|(saved, _)| (saved, None)),
+            floor: self.floor.max(floor),
+            ..self
+        }
+    }
+}
+
+/// Whether a lane whose window rings start at `floor` has slid past a resume at `start`: the rows
+/// a resume starts read both windows (`need` rows) behind it, the layers' and the drafter's.
+#[must_use]
+pub fn slid_past(floor: usize, start: usize, need: usize) -> bool {
+    floor > 0 && start < floor + need
+}
+
+/// One lane of a [LaneTable].
+#[derive(Clone, Debug, Default)]
+pub struct HeldLane {
+    /// The names of the positions the lane holds
+    /// ([state_ids](sparkflash_model::state::state_ids)), of a prompt under way all of them.
+    pub ids: Arc<[u32]>,
+    /// How many of them the lane holds by now.
+    pub rows: usize,
+    /// Whether no sequence runs on it.
+    pub free: bool,
+    /// When it was last given up ([LaneCandidate::used]).
+    pub used: u64,
+    /// Where a prompt that shares its beginning resumes.
+    pub resume: LaneResume,
+}
+
+/// What a scheduler shows of its lanes to the requests that ask a state store before they are
+/// queued.
+#[derive(Clone, Debug, Default)]
+pub struct LaneTable {
+    /// The lanes, in order.
+    pub lanes: Vec<HeldLane>,
+    /// The scheduler's floor for a match ([reusable_shared]).
+    pub min_rows: usize,
+    /// Whether a prompt takes up another lane's positions by a copy.
+    pub copies: bool,
+}
+
+impl LaneTable {
+    /// How many leading positions of `prompt` (named as [HeldLane::ids] are) the lanes spare it:
+    /// where it resumes on the free lane it would be placed on, or past that where a copy from
+    /// the other lane that shares most of it would let it go on, a running one included.
+    ///
+    /// An answer too high has the caller leave a state in the store that the prompt then runs
+    /// again from its start, so a lane that shares the prompt and cannot resume it counts for
+    /// nothing. One too low only fetches what a copy would have given.
+    #[must_use]
+    pub fn held(&self, prompt: &[u32]) -> usize {
+        let target = prompt.len();
+        let Some(cap) = target.checked_sub(1) else {
+            return 0;
+        };
+        let shared: Vec<usize> = self
+            .lanes
+            .iter()
+            .map(|lane| {
+                let held = &lane.ids[..lane.rows.min(lane.ids.len())];
+                common_prefix(held, &[], prompt, &[])
+            })
+            .collect();
+        let picked = pick_lane(
+            self.lanes
+                .iter()
+                .enumerate()
+                .filter(|(_, lane)| lane.free)
+                .map(|(index, lane)| LaneCandidate {
+                    lane: index,
+                    shared: reusable_shared(shared[index], lane.rows, self.min_rows),
+                    used: lane.used,
+                }),
+        );
+        // A lane whose rings slid past the start is forgotten, its rings starting at 0 again.
+        let (placed, floor) = picked.map_or((0, 0), |picked| {
+            let resume = &self.lanes[picked.lane].resume;
+            let start = resume.start(picked.shared, cap, target);
+            if resume.slid(start) {
+                (0, 0)
+            } else {
+                (start, resume.floor)
+            }
+        });
+        if !self.copies {
+            return placed;
+        }
+        let own = picked.map(|picked| picked.lane);
+        let source = (0..self.lanes.len())
+            .filter(|&lane| Some(lane) != own)
+            .rev()
+            .max_by_key(|&lane| shared[lane]);
+        let copied = source.map_or(0, |lane| {
+            let resume = self.lanes[lane].resume.copied(floor);
+            let start = resume.start(shared[lane], cap, target);
+            if resume.slid(start) || start < placed + ADOPT_MIN {
+                0
+            } else {
+                start
+            }
+        });
+        placed.max(copied)
+    }
 }
 
 /// The rows of the next bulk chunk with `left` rows of the prompt to go: `budget`, or all of
@@ -624,6 +787,35 @@ pub fn save_point(target: usize, step: usize, single: usize) -> Option<usize> {
     let last = target.saturating_sub(1);
     let point = last.checked_div(step)? * step;
     (point > 0).then_some(point)
+}
+
+/// The most ids at a prompt's end that its conversation's next prompt need not repeat: the
+/// opening of the reply (a role's marker, the reasoning's), which history may render another
+/// way, and the end of the user's turn, which reads otherwise once the next message joins it.
+/// The state kept for a later prompt ([prompt_point]) stands before them.
+///
+/// DeepSeek's prompts end in three such ids and a ChatML prompt in seven; a prompt that shares
+/// them all runs these few rows again.
+pub const REPLY_OPENING_ROWS: usize = 8;
+
+/// Where the state of a prompt to `target` is kept for a state store on a stack whose cache rows
+/// are its whole state: the last multiple of `step` before the prompt's last
+/// [REPLY_OPENING_ROWS] ids. A state kept past the ids the next prompt repeats is one no prompt
+/// but this same one can take up.
+///
+/// A recurrent stack keeps the one state its prefill saved ([save_point]), wherever that is:
+/// moving it would cut the prefill elsewhere.
+///
+/// ```
+/// use sparkflash_runtime::tick::prompt_point;
+/// assert_eq!(prompt_point(300, 2), Some(290));
+/// assert_eq!(prompt_point(301, 2), Some(292));
+/// assert_eq!(prompt_point(10, 2), None);
+/// assert_eq!(prompt_point(5, 1), None);
+/// ```
+#[must_use]
+pub fn prompt_point(target: usize, step: usize) -> Option<usize> {
+    save_point(target.saturating_sub(REPLY_OPENING_ROWS), step, 0)
 }
 
 /// The most rows a resumed prompt may add and still keep its lane's saved point at the row it
@@ -2001,6 +2193,126 @@ mod tests {
         assert_eq!(reusable_shared(255, 1200, PREFIX_REUSE_MIN_ROWS), 0);
         assert_eq!(reusable_shared(256, 1200, PREFIX_REUSE_MIN_ROWS), 256);
         assert_eq!(reusable_shared(255, 255, PREFIX_REUSE_MIN_ROWS), 255);
+    }
+
+    /// A free lane that holds ids `0..rows` and resumes anywhere.
+    fn held_lane(rows: u32) -> HeldLane {
+        HeldLane {
+            ids: (0..rows).collect(),
+            rows: rows as usize,
+            free: true,
+            ..HeldLane::default()
+        }
+    }
+
+    /// A prompt that shares ids `0..shared` with [held_lane]'s and goes on to `target`.
+    fn sharing(shared: u32, target: u32) -> Vec<u32> {
+        (0..shared)
+            .chain(10_000 + shared..10_000 + target)
+            .collect()
+    }
+
+    fn spared(lanes: &[HeldLane], copies: bool, prompt: &[u32]) -> usize {
+        LaneTable {
+            lanes: lanes.to_vec(),
+            min_rows: 0,
+            copies,
+        }
+        .held(prompt)
+    }
+
+    #[test]
+    fn a_lane_spares_a_prompt_what_the_prompt_resumes_past() {
+        let mut lane = held_lane(1_000);
+        let one =
+            |lane: &HeldLane, prompt: &[u32]| spared(std::slice::from_ref(lane), true, prompt);
+        assert_eq!(one(&lane, &sharing(1_000, 1_400)), 1_000);
+        assert_eq!(one(&lane, &sharing(0, 400)), 0);
+        assert_eq!(one(&lane, &[]), 0);
+        // The last row runs whatever the lane holds, and a prompt resumes at a multiple of the step.
+        assert_eq!(one(&lane, &sharing(1_000, 1_000)), 999);
+        lane.resume.step = 2;
+        assert_eq!(one(&lane, &sharing(1_000, 1_000)), 998);
+        assert_eq!(one(&lane, &sharing(777, 1_400)), 776);
+
+        // Rows the prompt before skipped the decoder layers for: this one's last rows need them.
+        lane.resume.decoder = Some((900, 200));
+        assert_eq!(one(&lane, &sharing(1_000, 1_400)), 1_000);
+        assert_eq!(one(&lane, &sharing(1_000, 1_100)), 900);
+
+        // Window rings that slid past the start: the lane is started over, whatever it shares.
+        lane.resume = LaneResume {
+            step: 2,
+            floor: 800,
+            window: 300,
+            ..LaneResume::default()
+        };
+        assert_eq!(one(&lane, &sharing(1_000, 1_400)), 0);
+        lane.resume.floor = 700;
+        assert_eq!(one(&lane, &sharing(1_000, 1_400)), 1_000);
+        assert_eq!(one(&lane, &sharing(900, 1_400)), 0);
+
+        // A recurrent state goes on from the points it was kept at and from no other.
+        lane.resume = LaneResume {
+            recurrent: Some((Some(600), Some(1_000))),
+            ..LaneResume::default()
+        };
+        assert_eq!(one(&lane, &sharing(1_000, 1_400)), 1_000);
+        assert_eq!(one(&lane, &sharing(990, 1_400)), 600);
+        assert_eq!(one(&lane, &sharing(500, 1_400)), 0);
+    }
+
+    #[test]
+    fn a_prompt_counts_the_lane_it_is_placed_on_and_what_a_copy_gives() {
+        let prompt = sharing(1_000, 1_400);
+        // A running lane counts for the rows it has by now, and only where lanes are copied.
+        let mut running = held_lane(1_000);
+        running.free = false;
+        running.rows = 500;
+        assert_eq!(spared(&[running.clone()], true, &prompt), 500);
+        assert_eq!(spared(&[running.clone()], false, &prompt), 0);
+        let own = held_lane(300);
+        assert_eq!(spared(&[own.clone(), running.clone()], false, &prompt), 300);
+        assert_eq!(spared(&[own.clone(), running.clone()], true, &prompt), 500);
+        // A copy is made for [ADOPT_MIN] rows and no fewer.
+        running.rows = 300 + ADOPT_MIN - 1;
+        assert_eq!(spared(&[own.clone(), running.clone()], true, &prompt), 300);
+        running.rows += 1;
+        assert_eq!(
+            spared(&[own.clone(), running.clone()], true, &prompt),
+            300 + ADOPT_MIN
+        );
+
+        // Nothing is copied from a lane whose rings slid past the start. The lane it is placed
+        // on may have slid: that one is started over, and the copy goes onto it.
+        running.rows = 1_000;
+        running.resume.floor = 900;
+        running.resume.window = 300;
+        assert_eq!(spared(&[own.clone(), running.clone()], true, &prompt), 300);
+        running.resume.floor = 0;
+        let mut slid = own.clone();
+        slid.resume.floor = 200;
+        slid.resume.window = 300;
+        assert_eq!(spared(&[slid.clone()], true, &prompt), 0);
+        assert_eq!(spared(&[slid, running.clone()], true, &prompt), 1_000);
+        // The live recurrent state stays with the lane that ran it.
+        running.resume = LaneResume {
+            recurrent: Some((Some(700), Some(1_000))),
+            ..LaneResume::default()
+        };
+        assert_eq!(spared(&[own, running], true, &prompt), 700);
+    }
+
+    #[test]
+    fn a_match_too_short_to_spend_a_lane_on_spares_a_prompt_nothing() {
+        let table = LaneTable {
+            lanes: vec![held_lane(1_200)],
+            min_rows: PREFIX_REUSE_MIN_ROWS,
+            copies: false,
+        };
+        assert_eq!(table.held(&sharing(255, 1_400)), 0);
+        assert_eq!(table.held(&sharing(256, 1_400)), 256);
+        assert_eq!(LaneTable::default().held(&sharing(256, 1_400)), 0);
     }
 
     #[test]

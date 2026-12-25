@@ -32,11 +32,13 @@
 //! lane's word ([LANE_WORD]): the row its decoder rows start from. A lane that takes the state up
 //! holds it as its own, so it resumes where the lane that kept it would have.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use sparkflash_comm::transport::Transport;
 use sparkflash_model::backend::BackendError;
-use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateShape, StateStore};
+use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, state_ids};
+use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::{Keep, KeptSource};
 
 use super::super::DeviceLayer;
@@ -344,6 +346,18 @@ pub(super) enum KeepCall {
     Forked(usize, usize),
 }
 
+/// A lane as the scheduler hands it to a point ([GroupKeep::call]).
+pub(super) struct LaneView<'h> {
+    /// The ids whose state the lane holds, position by position.
+    pub(super) resident: &'h [u32],
+    /// The image spans that start in them.
+    pub(super) spans: &'h [ImageSpan],
+    /// Where the lane's state can be handed out ([super::kept_point]).
+    pub(super) point: Option<usize>,
+    /// The lane's word ([LANE_WORD]).
+    pub(super) word: usize,
+}
+
 /// What rank 0's [Keep] reads a lane through: each copy is the group's, every rank's share
 /// gathered to rank 0.
 struct GroupSource<'s, 'a> {
@@ -353,12 +367,9 @@ struct GroupSource<'s, 'a> {
     draft: Option<&'s StatedDraftState>,
     layout: &'s LaneStateLayout,
     lane: usize,
-    history: &'s [u32],
-    point: Option<usize>,
+    view: LaneView<'s>,
     /// Where the lane's prompt stands when it leaves a state there ([KeepCall::Forked]).
     waypoint: Option<usize>,
-    /// The lane's word ([LANE_WORD]).
-    word: usize,
 }
 
 impl GroupSource<'_, '_> {
@@ -369,7 +380,7 @@ impl GroupSource<'_, '_> {
             self.lane as u64,
             a as u64,
             b as u64,
-            self.word as u64,
+            self.view.word as u64,
             0,
         ];
         self.wire.headers(self.transport, header).map_err(failed)?;
@@ -396,12 +407,15 @@ impl GroupSource<'_, '_> {
 }
 
 impl KeptSource for GroupSource<'_, '_> {
-    fn history(&self) -> &[u32] {
-        self.history
+    fn named(&self, at: usize) -> Arc<[u32]> {
+        Arc::from(state_ids(
+            &self.view.resident[..at],
+            self.view.spans.iter().copied(),
+        ))
     }
 
     fn state_point(&self) -> Option<usize> {
-        self.point
+        self.view.point
     }
 
     fn waypoint(&self) -> Option<usize> {
@@ -564,7 +578,6 @@ impl GroupKeep {
             );
         }
         if rank == 0 {
-            crate::device_link::lanes_held_reset(lanes);
             crate::device_link::state_word(
                 lane_word.then(|| (wire.stored()[0].1, super::decoder_warm())),
             );
@@ -600,17 +613,14 @@ impl GroupKeep {
         self.keep.as_mut()
     }
 
-    /// Rank 0 says that lane `lane` now holds `tokens` ([crate::device_link::lanes_hold]).
-    pub(super) fn publish(&self, lane: usize, tokens: &[u32]) {
-        if self.keep.is_some() {
-            crate::device_link::lane_holds(lane, tokens);
-        }
+    /// Whether the drafter keeps rows of a lane beside it ([LaneStateLayout::draft]).
+    pub(super) fn drafts_beside(&self) -> bool {
+        self.layout.draft().is_some()
     }
 
-    /// Runs `call` on rank 0's keep, every rank answering its copies: rank 0 reads lane
-    /// `lane`'s `history`, whose state stands at `point` ([KeptSource]); a worker follows rank
-    /// 0's headers until it ends the point. `lane_of` gives a lane's history, point and word
-    /// ([LANE_WORD]), for the lane a [KeepCall::Pump] moves.
+    /// Runs `call` on rank 0's keep, every rank answering its copies: rank 0 reads the lane
+    /// `lane_of` shows it ([KeptSource]), the one a [KeepCall::Pump] moves among them; a worker
+    /// follows rank 0's headers until it ends the point.
     ///
     /// # Errors
     /// The transport failed: the group cannot go on.
@@ -619,7 +629,7 @@ impl GroupKeep {
         transport: &dyn Transport,
         (device, draft): (&DeviceLayer<'_>, Option<&StatedDraftState>),
         call: KeepCall,
-        lane_of: impl Fn(usize) -> (&'h [u32], Option<usize>, usize),
+        lane_of: impl Fn(usize) -> LaneView<'h>,
     ) -> Result<(), String> {
         let Self {
             keep, wire, layout, ..
@@ -634,7 +644,6 @@ impl GroupKeep {
             KeepCall::Pump(_) => keep.pumped(),
         };
         if let Some(lane) = lane {
-            let (history, point, word) = lane_of(lane);
             let mut source = GroupSource {
                 wire: &mut *wire,
                 transport,
@@ -642,13 +651,11 @@ impl GroupKeep {
                 draft,
                 layout,
                 lane,
-                history,
-                point,
+                view: lane_of(lane),
                 waypoint: match call {
                     KeepCall::Forked(_, at) => Some(at),
                     _ => None,
                 },
-                word,
             };
             match call {
                 KeepCall::Parked(_) => keep.parked(lane, &mut source),

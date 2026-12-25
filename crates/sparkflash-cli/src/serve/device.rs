@@ -557,7 +557,7 @@ impl ApiInferenceEngine for DeviceDriver {
         // queued: the device loop never waits on the network.
         let (jobs, metrics) = (self.jobs.clone(), Arc::clone(&self.metrics));
         stream::once(async move {
-            let prompt = pending.job.prompt.clone();
+            let prompt = pool_names(&pending.job);
             let found = tokio::task::spawn_blocking(move || {
                 let held = crate::device_link::lanes_hold(&prompt);
                 find_state(store.as_ref(), &prompt, held)
@@ -973,13 +973,18 @@ impl Live {
 }
 
 /// The process's state store, when it is asked for a state of `job`'s prompt: one that takes
-/// states up, for a prompt with no image and longer than a page (a shorter state saves nothing).
+/// states up, for a prompt longer than a page (a shorter state saves nothing).
 fn pool_store(job: &DeviceJob) -> Option<Arc<dyn sparkflash_model::state::StateStore>> {
     let store = sparkflash_model::state::installed()?;
-    (store.uses().resume
-        && job.images.is_empty()
-        && job.prompt.len() > sparkflash_model::state::STATE_PAGE_TOKENS)
+    (store.uses().resume && job.prompt.len() > sparkflash_model::state::STATE_PAGE_TOKENS)
         .then_some(store)
+}
+
+/// The names the store and the scheduler's lanes know the positions of `job`'s prompt by: an
+/// image's are its content's, not its placeholder's id ([sparkflash_model::state::state_ids]).
+fn pool_names(job: &DeviceJob) -> Vec<u32> {
+    let spans = job.images.iter().map(|image| image.span);
+    sparkflash_model::state::state_ids(&job.prompt, spans).into_owned()
 }
 
 /// States a lookup fetches for one prompt before it gives up: the ones that end too close to the
@@ -2159,12 +2164,12 @@ mod tests {
         (image, [400_001, placeholder, placeholder, 400_002])
     }
 
-    #[test]
-    fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
+    /// A question about [image], which stands at positions 2..7 of its eight.
+    fn image_job() -> DeviceJob {
         let mut prompt = vec![0, 5];
         prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
-        let job = DeviceJob {
+        DeviceJob {
             prompt,
             max_tokens: 8,
             temperature: 0.0,
@@ -2180,7 +2185,31 @@ mod tests {
             state_at: None,
             state: None,
             fork: None,
-        };
+        }
+    }
+
+    #[test]
+    fn a_lookup_names_an_image_by_its_content_as_the_scheduler_does() {
+        let mut job = image_job();
+        let named = pool_names(&job);
+        assert_eq!((&named[..2], &named[7..]), (&[0, 5][..], &[9][..]));
+        assert!(named[2..7].iter().all(|&name| name != PLACEHOLDER));
+        // The scheduler's sequence holds dead tokens where the image stands, and names them
+        // alike.
+        let mut seq = job.prompt.clone();
+        seq[2..7].fill(sparkflash_engine::forward::engram::HASH_SENTINEL);
+        let spans = job.images.iter().map(|image| image.span);
+        assert_eq!(sparkflash_model::state::state_ids(&seq, spans)[..], named);
+        // Another picture in its place is another prompt, and a text is its ids.
+        job.images[0].span.key = [0x5a; 32];
+        assert_ne!(pool_names(&job)[2..7], named[2..7]);
+        job.images.clear();
+        assert_eq!(pool_names(&job), job.prompt);
+    }
+
+    #[test]
+    fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
+        let job = image_job();
         assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
