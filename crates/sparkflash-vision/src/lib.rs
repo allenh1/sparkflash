@@ -43,7 +43,7 @@ pub mod resample;
 
 use thiserror::Error;
 
-pub use decode::{AlphaPolicy, DecodeLimits, ImageFormat, decode, decode_with_alpha};
+pub use decode::{AlphaPolicy, DecodeLimits, ImageFormat, decode, decode_with_alpha, dimensions};
 pub use plan::{Geometry, Grid, plan_grid};
 pub use prep::shrink_long_side;
 pub use resample::{RgbImage, resize_bicubic};

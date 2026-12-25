@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use sparkflash_vision::prep::pad_with;
 use sparkflash_vision::{
-    AlphaPolicy, DecodeLimits, Geometry, Grid, RgbImage, decode, decode_with_alpha, plan_grid,
+    AlphaPolicy, DecodeLimits, Geometry, Grid, RgbImage, decode, decode_with_alpha, dimensions,
+    plan_grid,
 };
 
 /// DeepSeek V4.1 Flash's geometry, as `models/layouts/deepseek-v41.toml` states it; the goldens
@@ -120,6 +121,8 @@ fn files_decode_to_the_recipe_pixels() {
         let img = decode(&bytes, &limits).unwrap_or_else(|e| panic!("{name}: {e}"));
         let size: (usize, usize) = (case[2].parse().unwrap(), case[3].parse().unwrap());
         assert_eq!((img.width, img.height), size, "{name}");
+        let header = dimensions(&bytes).map(|(w, h)| (w as usize, h as usize));
+        assert_eq!(header, Some(size), "{name}: the header's size");
         match case[1].as_str() {
             "exact" => assert_eq!(hex(&img.data), case[4], "{name}"),
             "lossy" => {

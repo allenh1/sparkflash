@@ -25,8 +25,14 @@
 //! expansion. Each part is fetched (an http(s) URL) or taken inline (a base64 data URL) and
 //! prepared by that front end: decoded, planned and padded exactly as the reference `load_image`
 //! does. The limits are the serving recipe's (`deepseek-recipe-image` 0.2.0 `ImageLimits`): 600
-//! images and 64 MiB a request, 32 MiB and 8192 pixels a side an image (4096 from the fifteenth
-//! image on), and a long side of 512 at `detail: "low"`.
+//! images and 64 MiB a request, 32 MiB and 8192 pixels a side an image, and a long side of 512 at
+//! `detail: "low"`.
+//!
+//! Two of the recipe's limits are not taken as they stand. From the fifteenth image on it refuses
+//! a side over 4096: a conversation sends its images again with every turn, so that rule refuses
+//! an image the server has already answered about, and every turn after it. Here an image is judged
+//! by itself. And it works on eight images at a time, whatever their size; here the bound is on
+//! the pixels being decoded (`DECODE_PIXELS`), which are what takes the memory.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -34,6 +40,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use sparkflash_model::vision::{PreparedImage, VisionCodec, VisionOptions};
+use tokio::sync::Semaphore;
 
 use crate::error::ApiError;
 use crate::multimodal::{ImagePart, parse_image_url};
@@ -47,10 +54,12 @@ pub const MAX_IMAGE_BYTES: usize = 32 << 20;
 /// Longest http(s) image URL accepted (MAX_IMAGE_URL_LEN in deepseek-recipe-core); a data URL
 /// is bounded by MAX_IMAGE_BYTES instead.
 pub const MAX_URL_LEN: usize = 8192;
-/// From this many images on, a side may be at most MAX_SIDE_MANY pixels.
-const MANY_IMAGES: usize = 15;
+/// Most pixels an image's side may have, however many images the request carries.
 const MAX_SIDE: u32 = 8192;
-const MAX_SIDE_MANY: u32 = 4096;
+/// Most pixels the server decodes at one time, over every request: one image of the largest size
+/// it takes, or as many smaller ones as fit in that.
+const DECODE_PIXELS: u32 = MAX_SIDE * MAX_SIDE;
+static DECODING: Semaphore = Semaphore::const_new(DECODE_PIXELS as usize);
 /// Long side at detail: "low".
 const LOW_DETAIL_SIDE: u32 = 512;
 /// The recipe's fetch client: 10 s to connect, 60 s in all, five redirects.
@@ -192,7 +201,8 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Fetches and prepares a request's images, each on a blocking thread.
+/// Fetches and prepares a request's images, each on a blocking thread, with at most
+/// `DECODE_PIXELS` being decoded at a time.
 ///
 /// # Errors
 ///
@@ -210,11 +220,6 @@ pub async fn prepare_images(
             images.len()
         )));
     }
-    let max_dimension = if images.len() < MANY_IMAGES {
-        MAX_SIDE
-    } else {
-        MAX_SIDE_MANY
-    };
     let mut payloads: Vec<(Arc<[u8]>, bool)> = Vec::with_capacity(images.len());
     let mut fetches = Vec::new();
     for (index, image) in images.into_iter().enumerate() {
@@ -258,18 +263,27 @@ pub async fn prepare_images(
             "the request's images are {total} bytes, over the {MAX_TOTAL_BYTES}-byte limit"
         )));
     }
-    let tasks: Vec<_> = payloads
-        .into_iter()
-        .map(|(bytes, low_detail)| {
-            let options = VisionOptions {
-                max_bytes: MAX_IMAGE_BYTES,
-                max_dimension,
-                max_long_side: low_detail.then_some(LOW_DETAIL_SIDE),
-            };
-            let vision = Arc::clone(&vision);
-            tokio::task::spawn_blocking(move || vision.prepare(&bytes, &options))
-        })
-        .collect();
+    let mut tasks = Vec::with_capacity(payloads.len());
+    for (bytes, low_detail) in payloads {
+        let options = VisionOptions {
+            max_bytes: MAX_IMAGE_BYTES,
+            max_dimension: MAX_SIDE,
+            max_long_side: low_detail.then_some(LOW_DETAIL_SIDE),
+        };
+        // An image over the limits, or with no readable size, is refused before it is decoded.
+        let pixels = sparkflash_vision::dimensions(&bytes)
+            .map_or(0, |(width, height)| width.saturating_mul(height))
+            .min(DECODE_PIXELS);
+        let decoding = DECODING
+            .acquire_many(pixels)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let vision = Arc::clone(&vision);
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let _decoding = decoding;
+            vision.prepare(&bytes, &options)
+        }));
+    }
     let mut prepared = Vec::with_capacity(tasks.len());
     for (index, task) in tasks.into_iter().enumerate() {
         let image = task
@@ -307,8 +321,10 @@ pub fn place_images(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
-    use sparkflash_model::vision::ImageGrid;
+    use sparkflash_model::vision::{ImageGrid, ImageSpan, VisionError};
     use sparkflash_vision::front_end::ImageFrontEnd;
 
     /// A 1x1 PNG, base64.
@@ -390,6 +406,113 @@ mod tests {
             .tokens(),
             4
         );
+    }
+
+    /// A PNG that declares this size, with its pixels when `grey` gives them a level.
+    fn png(width: u32, height: u32, grey: Option<u8>) -> Arc<[u8]> {
+        let mut bytes = Vec::new();
+        let mut writer = png::Encoder::new(&mut bytes, width, height)
+            .write_header()
+            .unwrap();
+        if let Some(level) = grey {
+            let pixels = vec![level; width as usize * height as usize];
+            writer.write_image_data(&pixels).unwrap();
+        }
+        drop(writer);
+        bytes.into()
+    }
+
+    fn inline(bytes: &Arc<[u8]>) -> ChatImage {
+        ChatImage {
+            part: ImagePart::Data {
+                media_type: "image/png".to_owned(),
+                bytes: Arc::clone(bytes),
+            },
+            low_detail: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_is_judged_by_itself_however_many_the_request_carries() {
+        let (small, strip) = (png(8, 8, Some(90)), png(5120, 60, Some(200)));
+        let alone = prepare_images(vec![inline(&strip)], false, vision())
+            .await
+            .unwrap();
+        for count in [14, 15, 40] {
+            let mut images = vec![inline(&small); count];
+            images[5] = inline(&strip);
+            let prepared = prepare_images(images, false, vision()).await.unwrap();
+            assert_eq!(prepared.len(), count);
+            assert_eq!(prepared[5], alone[0], "{count} images");
+        }
+        // Over the limit an image is refused by its header at any count, and one that declares
+        // more pixels than the server decodes at a time does not wait for them.
+        let huge = png(30_000, 30_000, None);
+        for count in [1, 15] {
+            let mut images = vec![inline(&small); count];
+            images[count - 1] = inline(&huge);
+            let error = prepare_images(images, false, vision()).await.unwrap_err();
+            let want = format!(
+                "image {count}: the image is 30000x30000 pixels; neither side may exceed 8192"
+            );
+            assert!(error.to_string().contains(&want), "{error}");
+        }
+    }
+
+    /// A front end that keeps the most pixels it was given at one time.
+    #[derive(Default)]
+    struct Meter {
+        now: AtomicU64,
+        most: AtomicU64,
+    }
+
+    impl VisionCodec for Meter {
+        fn image_token_id(&self) -> u32 {
+            0
+        }
+
+        fn prepare(
+            &self,
+            bytes: &[u8],
+            _options: &VisionOptions,
+        ) -> Result<PreparedImage, VisionError> {
+            let (width, height) = sparkflash_vision::dimensions(bytes).unwrap();
+            let pixels = u64::from(width) * u64::from(height);
+            let now = self.now.fetch_add(pixels, Ordering::SeqCst) + pixels;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            self.now.fetch_sub(pixels, Ordering::SeqCst);
+            vision().prepare(&png(8, 8, Some(0)), &OPTIONS)
+        }
+
+        fn expand(
+            &self,
+            _prompt: &[u32],
+            _images: &[PreparedImage],
+        ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
+            unreachable!("the test places no image")
+        }
+    }
+
+    const OPTIONS: VisionOptions = VisionOptions {
+        max_bytes: MAX_IMAGE_BYTES,
+        max_dimension: MAX_SIDE,
+        max_long_side: None,
+    };
+
+    #[tokio::test]
+    async fn the_pixels_decoded_at_a_time_stay_within_one_image_of_the_largest_size() {
+        let meter = Arc::new(Meter::default());
+        // Two requests at once: screenshots of a 5K display, and images of the largest size.
+        let (screen, largest) = (png(5120, 2880, None), png(8192, 8192, None));
+        let requests = [vec![inline(&screen); 30], vec![inline(&largest); 3]];
+        let [screens, largests] = requests.map(|images| {
+            let meter: Arc<dyn VisionCodec> = Arc::clone(&meter) as _;
+            prepare_images(images, false, meter)
+        });
+        let (screens, largests) = tokio::join!(screens, largests);
+        assert_eq!((screens.unwrap().len(), largests.unwrap().len()), (30, 3));
+        assert_eq!(meter.most.load(Ordering::SeqCst), u64::from(DECODE_PIXELS));
     }
 
     #[tokio::test]

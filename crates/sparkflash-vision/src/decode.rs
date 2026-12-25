@@ -31,6 +31,10 @@ use std::fmt;
 use std::io::Cursor;
 use std::num::NonZeroU64;
 
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::DecoderOptions;
+
 use crate::VisionError;
 use crate::resample::RgbImage;
 
@@ -136,6 +140,31 @@ impl fmt::Display for ImageFormat {
             Self::Gif => "GIF",
             Self::WebP => "WebP",
         })
+    }
+}
+
+/// The width and height the file's header declares, read without decoding a pixel: what decoding
+/// the file will cost. `None` for a file [`decode`] refuses before it reaches the size.
+#[must_use]
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let file = Cursor::new(bytes);
+    match ImageFormat::sniff(bytes)? {
+        ImageFormat::Png => {
+            let mut decoder = png::Decoder::new(file);
+            let info = decoder.read_header_info().ok()?;
+            Some((info.width, info.height))
+        }
+        ImageFormat::Jpeg => {
+            let mut decoder = jpeg_decoder(bytes);
+            decoder.decode_headers().ok()?;
+            let info = decoder.info()?;
+            Some((info.width.into(), info.height.into()))
+        }
+        ImageFormat::Gif => {
+            let decoder = gif::DecodeOptions::new().read_info(file).ok()?;
+            Some((decoder.width().into(), decoder.height().into()))
+        }
+        ImageFormat::WebP => Some(image_webp::WebPDecoder::new(file).ok()?.dimensions()),
     }
 }
 
@@ -322,22 +351,22 @@ fn png_rgb(
     Ok(to_rgb(w, h, channels, &samples, alpha))
 }
 
+fn jpeg_decoder(bytes: &[u8]) -> zune_jpeg::JpegDecoder<ZCursor<&[u8]>> {
+    // The decoder's own size cap sits above ours so that ours reports the error.
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::RGB)
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX));
+    zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options)
+}
+
 fn jpeg_rgb(
     bytes: &[u8],
     limits: &DecodeLimits,
     alpha: AlphaPolicy,
     fail: &dyn Fn(String) -> VisionError,
 ) -> Result<RgbImage, VisionError> {
-    use zune_core::bytestream::ZCursor;
-    use zune_core::colorspace::ColorSpace;
-    use zune_core::options::DecoderOptions;
-
-    // The decoder's own size cap sits above ours so that ours reports the error.
-    let options = DecoderOptions::default()
-        .jpeg_set_out_colorspace(ColorSpace::RGB)
-        .set_max_width(usize::from(u16::MAX))
-        .set_max_height(usize::from(u16::MAX));
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let mut decoder = jpeg_decoder(bytes);
     decoder.decode_headers().map_err(|e| fail(e.to_string()))?;
     let info = decoder
         .info()
