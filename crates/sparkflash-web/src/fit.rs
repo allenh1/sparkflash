@@ -1205,10 +1205,10 @@ mod tests {
     }
 
     #[test]
-    fn a_bf16_qwen36_names_the_expert_kernel_it_is_missing() {
-        // The same family with no quantization block stores BF16 routed experts. No release is
-        // that layout and no expert kernel reads it, so the browser names the missing kernel
-        // rather than offering the CPU host reference for a released family.
+    fn a_bf16_qwen36_names_the_layout_it_is_missing() {
+        // The same family with no quantization block stores BF16 routed experts. No shipped
+        // layout describes that document (qwen36 is the FP8 release), so the browser names the
+        // missing engine rather than offering the CPU host reference for a released family.
         let mut document: Value = serde_json::from_str(QWEN36).expect("the carried document");
         document
             .as_object_mut()
@@ -1228,12 +1228,12 @@ mod tests {
         );
         assert_eq!(fit.verdict, Verdict::Missing, "{fit:#?}");
         assert!(!fit.host_reference);
-        let tp1 = of(&fit, 1);
         assert!(
-            tp1.reasons
-                .iter()
-                .any(|reason| reason.starts_with("moe ") && reason.contains("BF16")),
-            "{tp1:#?}"
+            fit.missing.iter().any(
+                |reason| reason.contains("no shipped layout") && reason.contains("qwen3_5_moe")
+            ),
+            "{:?}",
+            fit.missing
         );
     }
 

@@ -909,6 +909,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             deepseek_sym("opt_head_screen_build", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_head_screen_exact", &[Precision::Bf16]),
             deepseek_sym("opt_head_screen_mma", &[Precision::Bf16]),
+            deepseek_sym("opt_head_screen_mma_m8", &[Precision::Bf16]),
             deepseek_sym("opt_head_screen_rows", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_rows_topc", &[Precision::F32]),
             // The device reduction the forward's uncertified head path launches when the

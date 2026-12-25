@@ -32,6 +32,7 @@
 | [engine/06-base-reads-description.md](engine/06-base-reads-description.md) | Milestone 2 of plan 05 in detail: what DeepSeek's forward is built from today, the rule that it opens from what the scan resolved, the proofs, and the four pieces of work |
 | [engine/07-base-ranks-formats-seam.md](engine/07-base-ranks-formats-seam.md) | Milestone 3 of plan 05 in detail: the base at one, two and four ranks, stored format as a fact the engine chooses by, and the seam for parts it has no body for |
 | [engine/11-no-model-dispatch.md](engine/11-no-model-dispatch.md) | Milestone 6 of plan 05: one serving path and one weight path with no model dispatch; the prompt from the checkpoint's own template, parsers by format, defaults from `generation_config.json`, one converter, one server construction, and milestone 5's carried Qwen and dense moves |
+| [engine/12-laguna.md](engine/12-laguna.md) | Milestone 7 of plan 05: Laguna-S-2.1 and its DFlash drafter on the base; the layout, the per-layer query heads, output gate, sliding window, rotary, BF16 experts and drafter parts |
 | [../reference/](../reference/) | Upstream model card, configuration, tokenizer and encoding reference |
 
 `build/` holds data files that tests and scripts read (tokenizer parity evidence, frozen

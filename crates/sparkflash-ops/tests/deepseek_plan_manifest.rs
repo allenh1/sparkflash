@@ -250,6 +250,8 @@ fn the_plan_reproduces_the_deepseek_baseline_manifest() {
         // them.
         ("opt_mma_index_scores_cert", Part::SparseIndexer),
         ("opt_moe_scale_records_sm121", Part::Moe),
+        // The decode-specialized head screen (rows <= 8) on the same LmHead part.
+        ("opt_head_screen_mma_m8", Part::LmHead),
     ]
     .into_iter()
     .map(|(symbol, _part)| symbol)

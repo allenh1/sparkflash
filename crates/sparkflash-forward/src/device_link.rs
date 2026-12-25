@@ -306,6 +306,7 @@ pub fn state_resumes(state: &sparkflash_model::state::StateImage, target: usize)
 
 /// Rank 0's scheduler resumes a state by the word that ends the point's first `end` bytes, its
 /// decoder layers needing `warm` rows; None when it keeps no word ([state_resumes]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn state_word(word: Option<(usize, usize)>) {
     if let Ok(mut held) = STATE_WORD.lock() {
         *held = word;
@@ -313,6 +314,7 @@ pub(crate) fn state_word(word: Option<(usize, usize)>) {
 }
 
 /// Rank 0's scheduler shows what its lanes hold now ([lanes_hold]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn show_lanes(lanes: LaneTable) {
     if let Ok(mut shown) = LANES.lock() {
         *shown = Some(lanes);

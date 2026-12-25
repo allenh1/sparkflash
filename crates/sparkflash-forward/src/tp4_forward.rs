@@ -12369,6 +12369,7 @@ struct OptSelect {
     scratch_words: usize,
     /// The decode rows' tensor-core scorer over the lanes' packed index keys
     /// (diagnostics.index_mma), with its query scratch.
+    #[cfg(feature = "cuda")]
     index_mma: Option<rows::IndexMma>,
 }
 

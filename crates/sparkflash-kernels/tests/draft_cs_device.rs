@@ -925,7 +925,7 @@ fn d14a_rescore_restores_exact_bf16_topk_logits() {
 
     // Inject deliberate near-tie candidates with inverted noisy FP4 screening order.
     let mut logits = vec![0.0f32; N_ROWS * VOCAB];
-    let mut true_top1 = vec![0usize; N_ROWS];
+    let mut true_top1 = [0usize; N_ROWS];
     for r in 0..N_ROWS {
         let runner = (r * 977 + 13) % VOCAB;
         let winner = (r * 1301 + 4099) % VOCAB;
@@ -999,8 +999,10 @@ fn d14a_rescore_restores_exact_bf16_topk_logits() {
         let cnt = u32::from_le_bytes(cnt_bytes[r * 4..r * 4 + 4].try_into().unwrap()) as usize;
         assert_eq!(cnt, K_MAX, "row {r} should collect full top-{K_MAX}");
         let row_out: Vec<f32> = out_logits_bytes[r * VOCAB * 4..(r + 1) * VOCAB * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let best = row_out
             .iter()
@@ -1085,8 +1087,10 @@ fn d14a_topk_cut_bin_fills_lowest_index_first() {
             let count = u32::from_le_bytes(cnt[row * 4..row * 4 + 4].try_into().unwrap()) as usize;
             assert_eq!(count, K_MAX, "run {run} row {row}: count");
             let mut got: Vec<u32> = idx[row * K_MAX * 4..(row + 1) * K_MAX * 4]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect();
             got.sort_unstable();
             assert_eq!(
@@ -1214,12 +1218,12 @@ fn d14a_post_rescore_with_global_lb_exchange_matches_bf16() {
             .collect::<Vec<_>>(),
         &mut total,
     );
-    let d_params = upload(&cuda, &vec![0u8; SEQS * 16], &mut total);
-    let d_done = upload(&cuda, &vec![0u8; 32], &mut total);
+    let d_params = upload(&cuda, &[0u8; SEQS * 16], &mut total);
+    let d_done = upload(&cuda, &[0u8; 32], &mut total);
     // [world=4][SEQS] global lb buffer; rank 0 writes into [0..SEQS], ranks 1..3 hold -5.0
-    let mut glb_init = vec![-5.0f32; 4 * SEQS];
-    for g in 0..SEQS {
-        glb_init[g] = -999.0;
+    let mut glb_init = [-5.0f32; 4 * SEQS];
+    for value in &mut glb_init[..SEQS] {
+        *value = -999.0;
     }
     let d_glb = upload(
         &cuda,

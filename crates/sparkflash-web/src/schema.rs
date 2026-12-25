@@ -118,7 +118,7 @@ pub fn facts(config: &SparkConfig) -> Vec<&'static str> {
     }
     if config
         .serving()
-        .is_some_and(|serving| serving.model_type == "deepseek_v41")
+        .is_some_and(|serving| serving.host_reference)
     {
         facts.push("deepseek");
     }

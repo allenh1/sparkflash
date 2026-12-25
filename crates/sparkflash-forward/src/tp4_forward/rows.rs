@@ -2967,8 +2967,8 @@ impl DeviceLayer<'_> {
             ));
         }
         for &ratio in &self.compress_ratio {
-            if ratio > 0 {
-                self.check_group_slot((p0 + 1) / ratio + TREE_GROUP_SLOTS - 1, ratio)?;
+            if let Some(group) = (p0 + 1).checked_div(ratio) {
+                self.check_group_slot(group + TREE_GROUP_SLOTS - 1, ratio)?;
             }
         }
         Ok(())

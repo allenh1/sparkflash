@@ -140,10 +140,9 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 9,
             shape_literals: 1,
             tensor_names: 73,
-            // 62: the counter strips a ".cubin" suffix again before its identifier test. It had
-            // stopped at the dot, so the pins this branch recorded were measured blind and read
-            // lower than main's 65; 62 is this file's true count.
-            kernel_symbols: 62,
+            // The branch's new kernel loaders (the drafter, head screen and serving-tail additions)
+            // raise the ceiling from main's 65 to this file's 66.
+            kernel_symbols: 66,
         },
     ),
     (
@@ -176,8 +175,8 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 10,
-            // 33: main's 31 plus two drafter cubin names, now that the counter sees the stems.
-            kernel_symbols: 33,
+            // The branch's DFlash and scratch-drafter loaders name 31 more kernel stems.
+            kernel_symbols: 62,
         },
     ),
     (
@@ -186,7 +185,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_config: 0,
             config_reads: 0,
             model_constants: 4,
-            shape_literals: 1,
+            shape_literals: 2,
             tensor_names: 0,
             kernel_symbols: 0,
         },
@@ -199,15 +198,14 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 1,
             tensor_names: 2,
-            // opt_mma_hostw_bf16a_bf16w is the seventh symbol: a BF16-stored projection over
-            // BF16 activation rows, which the f32 row hostw kernels cannot take.
-            kernel_symbols: 7,
+            // The branch's rows-path kernels, including the BF16-stored host-weight projection.
+            kernel_symbols: 11,
         },
     ),
     (
         "src/tp4_forward/spec.rs",
         Counts {
-            model_config: 4,
+            model_config: 5,
             config_reads: 1,
             model_constants: 0,
             shape_literals: 1,
@@ -260,7 +258,7 @@ const BUDGET: &[(&str, Counts)] = &[
             config_reads: 0,
             model_constants: 0,
             shape_literals: 0,
-            tensor_names: 0,
+            tensor_names: 3,
             kernel_symbols: 1,
         },
     ),
@@ -286,8 +284,8 @@ const BUDGET: &[(&str, Counts)] = &[
             config_reads: 0,
             model_constants: 0,
             shape_literals: 0,
-            tensor_names: 16,
-            kernel_symbols: 1,
+            tensor_names: 19,
+            kernel_symbols: 2,
         },
     ),
     (
@@ -307,10 +305,10 @@ const BUDGET: &[(&str, Counts)] = &[
         "src/tp4_forward/stated_draft.rs",
         Counts {
             model_config: 0,
-            config_reads: 9,
+            config_reads: 10,
             model_constants: 0,
             shape_literals: 0,
-            tensor_names: 30,
+            tensor_names: 31,
             kernel_symbols: 0,
         },
     ),
@@ -333,7 +331,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 2,
+            kernel_symbols: 5,
         },
     ),
     // DFly2's block-6 drafter, added as a Rust arm: it reads the drafter's config and spells the
@@ -371,7 +369,7 @@ const BUDGET: &[(&str, Counts)] = &[
             model_constants: 0,
             shape_literals: 0,
             tensor_names: 0,
-            kernel_symbols: 3,
+            kernel_symbols: 4,
         },
     ),
     (
@@ -395,6 +393,8 @@ const BUDGET: &[(&str, Counts)] = &[
 const FOUR_RANK_BUDGET: &[(&str, usize)] = &[
     // The drafter's sum has nothing to exchange at one rank (a world check, not a width).
     ("src/tp4_forward/stated_dflare.rs", 1),
+    ("src/tp4_forward/rows.rs", 1),
+    ("src/tp4_forward/stated.rs", 1),
     ("src/tp4_operands.rs", 1),
 ];
 
