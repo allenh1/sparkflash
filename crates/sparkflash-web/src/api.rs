@@ -3512,7 +3512,7 @@ mod tests {
         // sleep's length.
         let spec = CommandSpec {
             program: "bash".to_owned(),
-            args: vec!["-c".to_owned(), format!("sleep 30; # {scope}")],
+            args: vec!["-c".to_owned(), format!("sleep 600; # {scope}")],
             env: BTreeMap::new(),
             cwd: None,
             label: format!("Prepare {} on rank 0", release_id("glm5-next-fp8")),
