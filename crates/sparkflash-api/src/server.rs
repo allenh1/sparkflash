@@ -6964,6 +6964,7 @@ fn model_card(state: &AppState, created: u64) -> Value {
     let checkpoint = state.served_checkpoint();
     let mut card = json!({
         "id": state.model_id(),
+        "aliases": state.model_aliases(),
         "object": "model",
         "created": created,
         "owned_by": MODEL_OWNED_BY,

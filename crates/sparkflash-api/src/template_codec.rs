@@ -995,6 +995,51 @@ mod tests {
     }
 
     #[test]
+    fn prompt_plan_accepts_the_codec_consumed_template_keys() {
+        let codec = TemplateCodec::from_parts(
+            templates(
+                "{% for m in messages %}{{ m.role }}:{{ m.content }} {% endfor %}",
+                &[("tool_use", "U{{ messages | length }}")],
+            ),
+            None,
+            tokenizer(&WORDS, &MARKERS),
+            TemplateOptions::default(),
+        )
+        .unwrap();
+        let reply = crate::reply::Reply::router_default();
+        let named = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"chat_template": "tool_use"}
+        });
+        assert_eq!(
+            crate::prompt_plan::chat_prompt(&codec, &named, false, &reply).unwrap(),
+            ids(&codec, "U1")
+        );
+        let continued = json!({
+            "model": "m",
+            "messages": [{"role": "assistant", "content": "hi"}],
+            "chat_template_kwargs": {
+                "continue_final_message": true,
+                "add_generation_prompt": false
+            }
+        });
+        assert_eq!(
+            crate::prompt_plan::chat_prompt(&codec, &continued, false, &reply).unwrap(),
+            ids(&codec, "assistant:hi ")
+        );
+        let no_generation = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"add_generation_prompt": false}
+        });
+        assert_eq!(
+            crate::prompt_plan::chat_prompt(&codec, &no_generation, false, &reply).unwrap(),
+            ids(&codec, "user:hi ")
+        );
+    }
+
+    #[test]
     fn close_thinking_replaces_the_generation_suffix_when_the_switch_only_changes_it() {
         let options = TemplateOptions {
             thinking_switch: Some("enable_thinking".into()),

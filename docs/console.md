@@ -102,7 +102,8 @@ several (`limits.max_tokens_per_user`), and each carries its own:
 
 - scope (Inference or Full) and optional expiry;
 - calls a minute, and tokens a day and a month;
-- list of models it may ask for;
+- list of models it may ask for, matched like the serving node's model names (the served id, its
+  last path segment, a `model[1m]` suffix and configured aliases);
 - note, and usage: today, this month, all time, last use and where from.
 
 A revocation, a rotation or a changed limit takes effect at once: the gateway remembers a token

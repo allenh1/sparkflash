@@ -91,6 +91,15 @@ pub(crate) fn suppress_thinking(
 /// one is false), so a template that does not read them still honours them where it can close.
 const SERVER_THINKING_KEYS: [&str; 2] = ["enable_thinking", "thinking"];
 
+/// The template selection and generation flags the template codec consumes before it renders
+/// (`TemplateCodec::inputs`); they are not template variables, so a template that does not name
+/// them still reads them from the request.
+const CODEC_CONSUMED_KEYS: [&str; 3] = [
+    "chat_template",
+    "add_generation_prompt",
+    "continue_final_message",
+];
+
 /// Refuses a request option the checkpoint's template would ignore (doc 11 P5b): a
 /// `chat_template_kwargs` key it never reads, a thinking switch where the template has none and
 /// a turn's thinking cannot be closed, and `documents` where the template does not read them.
@@ -122,6 +131,7 @@ pub(crate) fn check_template_kwargs(
         for key in kwargs.keys() {
             if controls.variables.contains(key)
                 || (switchable && SERVER_THINKING_KEYS.contains(&key.as_str()))
+                || CODEC_CONSUMED_KEYS.contains(&key.as_str())
             {
                 continue;
             }

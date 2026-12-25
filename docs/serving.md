@@ -110,6 +110,8 @@ asked for. `root` is the `--checkpoint` path when one was declared (and the mode
 `checkpoint` carries the same value as its own member, and `build` carries the package version
 plus `SPARKFLASH_BUILD_ID` when an operator set one. A finetune served under the released model's
 id is therefore distinguishable from the released weights (vLLM parity only on the same weights, D38; the card names the weights that answered, D61).
+`aliases` lists the other ids the server answers to (`SPARKFLASH_MODEL_ALIASES`), so a gateway
+can check a token's allowed models against the same names the server accepts.
 
 The `capabilities` block names the modes the server actually enforces, so an unsupported mode is
 visible before a request rather than as a typed 400 mid-run. On the device path, where the head can

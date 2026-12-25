@@ -53,6 +53,42 @@ pub struct Caller {
     pub hash: [u8; 32],
 }
 
+/// The model the serving node answers to, as its `/v1/models` card states it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServedModel {
+    /// The served id.
+    pub id: String,
+    /// The other ids the server answers to (`SPARKFLASH_MODEL_ALIASES`).
+    pub aliases: Vec<String>,
+}
+
+/// The bare model id a client named, without a protocol suffix (`model[1m]`).
+fn without_model_suffix(requested: &str) -> &str {
+    match requested.strip_suffix(']') {
+        Some(stem) => match stem.rfind('[') {
+            Some(open) => stem[..open].trim_end(),
+            None => requested,
+        },
+        None => requested,
+    }
+}
+
+/// Whether `requested` names `engine_id` the way the serving node accepts it: the id, its last
+/// path segment, a trailing context suffix, or one of `aliases`, case-insensitively.
+#[must_use]
+pub(crate) fn model_matches(requested: &str, engine_id: &str, aliases: &[String]) -> bool {
+    let requested = without_model_suffix(requested.trim());
+    if requested.eq_ignore_ascii_case(engine_id) {
+        return true;
+    }
+    let requested_leaf = requested.rsplit('/').next().unwrap_or(requested);
+    let engine_leaf = engine_id.rsplit('/').next().unwrap_or(engine_id);
+    requested_leaf.eq_ignore_ascii_case(engine_leaf)
+        || aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(requested))
+}
+
 /// Why a presented token is not served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -194,11 +230,24 @@ impl TokenCache {
     }
 
     /// Whether `caller` may make one more call now, for `model`, and counts it when it may.
-    pub fn admit(&self, caller: &Caller, model: &str) -> Result<(), Refusal> {
+    /// `served` is the serving node's model card, when the gateway resolved it, so a token's
+    /// allowed list matches the same names the server accepts.
+    pub fn admit(
+        &self,
+        caller: &Caller,
+        model: &str,
+        served: Option<&ServedModel>,
+    ) -> Result<(), Refusal> {
         let token = &caller.token;
         if !token.allowed_models.is_empty()
             && !model.is_empty()
-            && !token.allowed_models.iter().any(|allowed| allowed == model)
+            && !token.allowed_models.iter().any(|allowed| {
+                model_matches(model, allowed, &[])
+                    || served.is_some_and(|served| {
+                        model_matches(model, &served.id, &served.aliases)
+                            && model_matches(allowed, &served.id, &served.aliases)
+                    })
+            })
         {
             return Err(Refusal::Forbidden(format!(
                 "this API token may not call model {model:?}; it is limited to {}",
@@ -516,10 +565,10 @@ mod tests {
     #[test]
     fn a_rate_limit_refuses_the_call_past_it() {
         let (cache, caller) = caller(Some(2), None, &[]);
-        assert!(cache.admit(&caller, "m").is_ok());
-        assert!(cache.admit(&caller, "m").is_ok());
+        assert!(cache.admit(&caller, "m", None).is_ok());
+        assert!(cache.admit(&caller, "m", None).is_ok());
         let refusal = cache
-            .admit(&caller, "m")
+            .admit(&caller, "m", None)
             .expect_err("the third call in a minute");
         assert_eq!(refusal.status(), 429);
     }
@@ -527,11 +576,11 @@ mod tests {
     #[test]
     fn a_daily_budget_counts_what_was_used_since_the_row_was_read() {
         let (cache, caller) = caller(None, Some(100), &[]);
-        assert!(cache.admit(&caller, "m").is_ok(), "90 of 100 used");
+        assert!(cache.admit(&caller, "m", None).is_ok(), "90 of 100 used");
         cache.used(&caller.hash, 10);
         assert_eq!(
             cache
-                .admit(&caller, "m")
+                .admit(&caller, "m", None)
                 .expect_err("100 of 100 used")
                 .status(),
             429
@@ -541,13 +590,49 @@ mod tests {
     #[test]
     fn a_token_limited_to_models_is_refused_another() {
         let (cache, caller) = caller(None, None, &["a"]);
-        assert!(cache.admit(&caller, "a").is_ok());
+        assert!(cache.admit(&caller, "a", None).is_ok());
         assert_eq!(
             cache
-                .admit(&caller, "b")
+                .admit(&caller, "b", None)
                 .expect_err("not its model")
                 .status(),
             403
+        );
+    }
+
+    #[test]
+    fn a_model_limited_token_matches_the_servers_model_spellings_and_aliases() {
+        let served = ServedModel {
+            id: "Qwen/Qwen3.8-Flash-Next-NVFP4".to_owned(),
+            aliases: vec!["claude-sonnet-4".to_owned()],
+        };
+        let (cache, canonical_caller) = caller(None, None, &["Qwen/Qwen3.8-Flash-Next-NVFP4"]);
+        for model in [
+            "Qwen/Qwen3.8-Flash-Next-NVFP4",
+            "Qwen3.8-Flash-Next-NVFP4",
+            "qwen/qwen3.8-flash-next-nvfp4[1m]",
+            "claude-sonnet-4",
+            "claude-sonnet-4[1m]",
+        ] {
+            assert!(
+                cache.admit(&canonical_caller, model, Some(&served)).is_ok(),
+                "{model}"
+            );
+        }
+        let (cache, alias_caller) = caller(None, None, &["claude-sonnet-4"]);
+        assert!(
+            cache
+                .admit(
+                    &alias_caller,
+                    "Qwen/Qwen3.8-Flash-Next-NVFP4",
+                    Some(&served)
+                )
+                .is_ok(),
+            "an alias allowance covers the served id"
+        );
+        assert!(
+            cache.admit(&alias_caller, "", Some(&served)).is_ok(),
+            "the gateway resolves an empty model before admission"
         );
     }
 

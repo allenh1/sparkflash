@@ -1332,6 +1332,12 @@ async fn a_model_id_carries_a_context_suffix_and_a_configured_alias() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let (status, _, bytes) = send(aliased.clone(), get_request("/v1/models")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body_json(&bytes)["data"][0]["aliases"],
+        json!(["deepseek-flash"])
+    );
     // The served id keeps its own suffix handling without an alias.
     let body =
         json!({"model": format!("{MODEL}[1m]"), "messages": [{"role": "user", "content": "hi"}]});

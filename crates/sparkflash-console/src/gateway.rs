@@ -24,7 +24,8 @@
 //! need an administrator's token.
 
 use crate::db::CallRecord;
-use crate::state::{App, Caller, Refusal};
+use crate::remote;
+use crate::state::{App, Caller, Refusal, ServedModel};
 use crate::usage::{Reading, SseScan};
 use axum::Router;
 use axum::body::Body;
@@ -91,6 +92,31 @@ pub fn presented_token(headers: &HeaderMap) -> Option<&str> {
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
     })
+}
+
+/// The serving node's model card, when it answers: the served id and the aliases it accepts.
+async fn served_model(app: &Arc<App>) -> Option<ServedModel> {
+    let reply = remote::serving(app, "/v1/models", Duration::from_secs(5))
+        .await
+        .ok()?;
+    if !reply.status.is_success() {
+        return None;
+    }
+    let body = reply.json()?;
+    let card = body.get("data")?.as_array()?.first()?;
+    let id = card.get("id")?.as_str()?.to_owned();
+    let aliases = card
+        .get("aliases")
+        .and_then(Value::as_array)
+        .map(|aliases| {
+            aliases
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ServedModel { id, aliases })
 }
 
 /// An error in the dialect the path speaks, so a client's own library reads it.
@@ -368,6 +394,10 @@ pub async fn serve(app: &Arc<App>, mut call: Call, caller: Option<Caller>) -> Re
     }
 
     // What the call asks for, and the usage chunk asked for on its behalf.
+    let model_path = matches!(
+        path.as_str(),
+        "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages"
+    );
     let mut model = String::new();
     let mut stream = false;
     let mut strip_usage_chunk = false;
@@ -401,8 +431,39 @@ pub async fn serve(app: &Arc<App>, mut call: Call, caller: Option<Caller>) -> Re
             }
         }
     }
+    let restricted = caller
+        .as_ref()
+        .is_some_and(|caller| !caller.token.allowed_models.is_empty());
+    let direct_model = caller.as_ref().is_some_and(|caller| {
+        caller.token.allowed_models.is_empty()
+            || caller
+                .token
+                .allowed_models
+                .iter()
+                .any(|allowed| crate::state::model_matches(&model, allowed, &[]))
+    });
+    let needs_served = restricted
+        && ((model_path && model.trim().is_empty()) || (!model.trim().is_empty() && !direct_model));
+    let served = if needs_served {
+        served_model(app).await
+    } else {
+        None
+    };
+    if restricted && model_path && model.trim().is_empty() {
+        match served.as_ref() {
+            Some(served) => model.clone_from(&served.id),
+            None => {
+                let refusal = Refusal::Unavailable(
+                    "this API token is limited to models, and the gateway could not resolve \
+                     the served model to check it"
+                        .to_owned(),
+                );
+                return refuse(app, &call, caller.clone(), &refusal);
+            }
+        }
+    }
     if let Some(caller) = &caller
-        && let Err(refusal) = app.tokens.admit(caller, &model)
+        && let Err(refusal) = app.tokens.admit(caller, &model, served.as_ref())
     {
         return refuse(app, &call, Some(caller.clone()), &refusal);
     }
